@@ -3,6 +3,7 @@
 const $ = id => document.getElementById(id);
 const kinds = {
   deep_focus: "深水区 ≥20m",
+  focused_work: "沉浸段 2–20m",
   normal_work: "常规推进",
   thrashing_burst: "高频闪切簇",
   distraction_glance: "干扰闪看",
@@ -25,7 +26,7 @@ const metricKeys = ["deep_focus_minutes", "distraction_opens", "escape_rate_60s"
 const state = {
   dates: null, day: null, reports: new Map(), history: new Map(),
   request: 0, loading: false, saving: false, refreshing: false,
-  sessionFilter: "top",
+  sessionFilter: "top", loadedAt: 0,
 };
 const query = new URLSearchParams(location.search);
 const instantMotion = query.get("instant") === "1";
@@ -200,6 +201,7 @@ async function load(date, refreshDates = false, restoreDayFocus = false) {
     if (state.day?.date !== day?.date) state.sessionFilter = "top";
     state.day = day;
     state.reports = reports;
+    state.loadedAt = Date.now();
     if (refreshDates && !state.saving) state.history.clear();
     if (day) state.history.set(day.date, day.kpis);
     render();
@@ -376,8 +378,10 @@ function buildGauge() {
 }
 
 function renderKpis(data) {
+  const focusDetail = number(data.deep_focus_blocks, 0) + " 段 ≥20m"
+    + (data.focused_work_minutes ? " · 沉浸段 " + number(data.focused_work_minutes) + "m" : "");
   const cards = [
-    ["深水区心流", "focus", "分钟", number(data.deep_focus_blocks, 0) + " 段 ≥20 分钟", "分钟", 1],
+    ["深水区心流", "focus", "分钟", focusDetail, "分钟", 1],
     ["微逃避闪看", "rose", "次", "中位 " + number(data.median_distraction_seconds) + " 秒 · 短看 " + percent(data.short_glance_rate), "次", 0],
     ["Agent 等待期逃避", "purple", "%", "60 秒内 · " + number(data.agent_prompts, 0) + " 次提交", "百分点", 1],
     ["上下文闪切密度", "amber", "/ 小时", percent(data.micro_switch_ratio) + " 停留 <15 秒", "次/小时", 1],
@@ -855,8 +859,8 @@ function renderTimeline(data, hourly) {
     choice.dataset.start = segment.start;
     choice.style.left = left + "%";
     choice.style.width = (right - left) + "%";
-    if (right - left > 4.5 && segment.kind === "deep_focus") {
-      choice.append(element("span", "segment-duration", number(segment.duration_seconds / 60, 0) + "m"));
+    if (right - left > 4.5 && (segment.kind === "deep_focus" || segment.kind === "focused_work")) {
+      choice.append(element("span", "segment-duration", number(segment.duration_seconds / 60, segment.duration_seconds >= 600 ? 0 : 1) + "m"));
     }
     choice.setAttribute("aria-controls", "segment-popover");
     choice.setAttribute("aria-expanded", "false");
@@ -955,7 +959,8 @@ function setSessionFilter(filter) {
   renderSessions(state.day?.ai_sessions || []);
 }
 
-const sessionFilters = ["top", "polling", "all"].map(filter => {
+const sessionFilterKeys = ["top", "work", "ai", "polling", "all"];
+const sessionFilters = sessionFilterKeys.map(filter => {
   const choice = button(null, "", () => setSessionFilter(filter));
   choice.setAttribute("aria-controls", "session-table");
   return choice;
@@ -963,30 +968,58 @@ const sessionFilters = ["top", "polling", "all"].map(filter => {
 $("session-filters").append(...sessionFilters);
 $("session-toggle").addEventListener("click", () => setSessionFilter(state.sessionFilter === "all" ? "top" : "all"));
 
+function sessionBadge(session) {
+  if (session.over_polling) return ["rose", "⚠ 高频轮询", "打地鼠轮询 · 至少 5 段，平均停留少于 15 秒"];
+  if (session.category === "work") {
+    const reading = ["Obsidian", "WPS Office", "Chrome", "Edge", "Notion"].includes(session.host);
+    if (session.avg_dwell_seconds >= 45) return ["focus", reading ? "● 沉浸阅读" : "● 沉浸创作", "单段平均驻留 ≥ 45 秒"];
+    return ["neutral", reading ? "● 阅读浏览" : "● 常规创作", ""];
+  }
+  if (session.avg_dwell_seconds >= 45) return ["focus", "● 心流稳态", "AI 协作节奏平稳"];
+  return ["neutral", "● 常规协作", ""];
+}
+
 function renderSessions(sessions) {
   const root = $("sessions");
   const scrolling = $("session-table");
   const previousWidths = new Map([...root.querySelectorAll(".session-bar i")]
     .map(bar => [bar.dataset.session, bar.style.getPropertyValue("--width")]));
+  const workSessions = sessions.filter(session => session.category === "work");
+  const aiList = sessions.filter(session => session.category !== "work");
   const polling = sessions.filter(session => session.over_polling);
   const pollingCount = polling.length;
   const filter = state.sessionFilter, all = filter === "all";
-  const visible = all ? sessions : filter === "polling" ? polling : sessions.slice(0, 8);
-  root.style.setProperty("--session-count", Math.max(1, visible.length));
-  $("session-total").textContent = sessions.length ? sessions.length + " 条会话 · " + pollingCount + " 条高频轮询" : "";
+  const visible = all ? sessions
+    : filter === "work" ? workSessions
+    : filter === "ai" ? aiList
+    : filter === "polling" ? polling
+    : sessions.slice(0, 8);
+  root.style.setProperty("--session-count", Math.max(1, Math.min(8, visible.length)));
+  $("session-total").textContent = sessions.length
+    ? workSessions.length + " 项阅读/创作 · " + aiList.length + " 条 AI 会话 · " + pollingCount + " 条高频轮询" : "";
   $("session-filters").hidden = !sessions.length;
   $("session-footer").hidden = sessions.length <= 8;
-  const labels = ["主力 Top 8", "高频轮询 (" + pollingCount + ")", "全部 (" + sessions.length + ")"];
+  const labels = [
+    "主力 Top 8",
+    "阅读/创作 (" + workSessions.length + ")",
+    "AI 会话 (" + aiList.length + ")",
+    "高频轮询 (" + pollingCount + ")",
+    "全部 (" + sessions.length + ")",
+  ];
   sessionFilters.forEach((choice, index) => {
     choice.textContent = labels[index];
-    choice.setAttribute("aria-pressed", String(filter === ["top", "polling", "all"][index]));
+    choice.setAttribute("aria-pressed", String(filter === sessionFilterKeys[index]));
   });
   const toggle = $("session-toggle");
-  toggle.textContent = all ? "收起至 Top 8" : "展开全部 " + sessions.length + " 条会话";
+  toggle.textContent = all ? "收起至 Top 8" : "展开全部 " + sessions.length + " 项任务与会话";
   toggle.setAttribute("aria-expanded", String(all));
   scrolling.scrollTop = 0;
   if (!visible.length) {
-    const cell = element("td", "empty-cell", sessions.length ? "当天暂无高频轮询会话" : "当天暂无 AI 会话记录");
+    const emptyMsg = !sessions.length ? "当天暂无专注任务或 AI 会话记录"
+      : filter === "work" ? "当天暂无阅读 / 创作任务记录"
+      : filter === "ai" ? "当天暂无 AI 会话记录"
+      : "当天暂无高频轮询会话";
+    const cell = element("td", "empty-cell", emptyMsg);
     cell.colSpan = 5;
     const row = element("tr");
     row.append(cell);
@@ -1013,7 +1046,7 @@ function renderSessions(sessions) {
     const spent = element("span", "session-spent", number(session.active_minutes) + "m");
     spent.append(element("small", "", " · " + percent(session.share_percent)));
     const bar = element("div", "session-bar");
-    bar.title = percent(session.share_percent) + " 的会话活跃时长";
+    bar.title = percent(session.share_percent) + " 的专注与会话活跃时长";
     const fill = element("i");
     fill.dataset.session = JSON.stringify([session.host, session.task]);
     fill.style.setProperty("--previous-width", previousWidths.get(fill.dataset.session) || "0%");
@@ -1021,9 +1054,9 @@ function renderSessions(sessions) {
     bar.append(fill);
     minutes.append(spent, bar);
     const dwell = element("td");
-    const badge = element("span", "badge session-status " + (session.over_polling ? "rose" : "neutral"),
-      session.over_polling ? "⚠ 高频轮询" : "● 心流稳态");
-    if (session.over_polling) badge.title = "打地鼠轮询 · 至少 5 段，平均停留少于 15 秒";
+    const [badgeTone, badgeText, badgeTitle] = sessionBadge(session);
+    const badge = element("span", "badge session-status " + badgeTone, badgeText);
+    if (badgeTitle) badge.title = badgeTitle;
     dwell.append(badge, element("span", "session-dwell", number(session.avg_dwell_seconds) + "s/次"));
     row.append(host, task, minutes, element("td", "session-visits", number(session.segments, 0)), dwell);
     return row;
@@ -1174,4 +1207,12 @@ document.addEventListener("keydown", event => {
     selectDate(next.date, $("dates").contains(document.activeElement));
   }
 });
+function maybeAutoRefresh() {
+  if (instantMotion || document.hidden || state.loading || state.saving || state.refreshing) return;
+  if (state.dates?.mode !== "live" || !$("segment-popover").hidden) return;
+  if (Date.now() - state.loadedAt > 5000) load(state.day?.date, true);
+}
+document.addEventListener("visibilitychange", maybeAutoRefresh);
+window.addEventListener("focus", maybeAutoRefresh);
+if (!instantMotion) setInterval(maybeAutoRefresh, 30000);
 load(null, true);

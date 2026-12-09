@@ -162,6 +162,55 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertIsNotNone(rearmed)
         self.assertEqual(rearmed.seconds, 2.5)
 
+    def test_obsidian_reading_session_and_focused_work_tier(self):
+        import analyzer
+
+        dataset = {
+            "buckets": {
+                "aw-watcher-window_test": {
+                    "hostname": "test",
+                    "events": [
+                        {
+                            "timestamp": "2026-12-09T07:48:33+00:00",
+                            "duration": 337.0,
+                            "data": {
+                                "app": "Obsidian.exe",
+                                "title": "Building effective AI agents - knowledge-vault - Obsidian 1.15.1",
+                            },
+                        },
+                        {
+                            "timestamp": "2026-12-09T07:54:26+00:00",
+                            "duration": 175.0,
+                            "data": {
+                                "app": "Obsidian.exe",
+                                "title": "Building effective AI agents - knowledge-vault - Obsidian 1.15.1",
+                            },
+                        },
+                    ],
+                },
+                "aw-watcher-afk_test": {
+                    "hostname": "test",
+                    "events": [
+                        {
+                            "timestamp": "2026-12-09T07:45:00+00:00",
+                            "duration": 900.0,
+                            "data": {"status": "not-afk"},
+                        }
+                    ],
+                },
+            }
+        }
+        report = analyzer.Analyzer(dataset).day("2026-12-09")
+        self.assertGreater(report["kpis"]["focused_work_minutes"], 8.0)
+        self.assertEqual(report["kpis"]["focused_work_blocks"], 2)
+        kinds = [seg["kind"] for seg in report["timeline"]["segments"]]
+        self.assertEqual(kinds, ["focused_work", "focused_work"])
+        sessions = report["ai_sessions"]
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["category"], "work")
+        self.assertEqual(sessions[0]["host"], "Obsidian")
+        self.assertEqual(sessions[0]["task"], "knowledge-vault / Building effective AI agents")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(AwAgentFocusSmokeSuite)

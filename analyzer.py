@@ -44,13 +44,16 @@ BROWSERS = {"browser", "chrome", "google chrome", "edge", "msedge", "microsoft e
 WORK_APPS = {"code", "visual studio code", "devenv", "idea", "idea64", "pycharm", "pycharm64",
              "terminal", "windowsterminal", "windows terminal", "wt", "pwsh", "powershell",
              "iterm2", "gnome-terminal", "vim", "nvim", "obsidian", "notion", "winword",
-             "pages", "libreoffice", "soffice", "docs", "document"}
+             "wps", "wpspdf", "pages", "libreoffice", "soffice", "docs", "document"}
 SHELL_TITLES = {"", "系统托盘溢出窗口。", "系统托盘溢出窗口", "任务栏", "taskbar",
                 "system tray", "notification area", "新通知"}
 WEB_AI = re.compile(r"\b(?:ChatGPT|Claude|Gemini|DeepSeek|Grok|Copilot|Perplexity)\b", re.I)
 WEB_DISTRACTION = re.compile(r"(?:^|/\s*)(?:X|Twitter)$|\bTwitter$", re.I)
 WEB_WORK = re.compile(r"\b(?:Google Docs|Notion|GitHub|Documentation|Stack Overflow)\b", re.I)
 BROWSER_SUFFIX = re.compile(r"\s+-\s+(?:Google Chrome|Microsoft Edge|Mozilla Firefox|Brave|Safari)$", re.I)
+OBSIDIAN_SUFFIX = re.compile(r"\s+-\s+Obsidian(?:\s+v?[\d.]+.*)?$", re.I)
+VSCODE_SUFFIX = re.compile(r"\s+-\s+Visual Studio Code(?:\s+-\s+Insiders)?$", re.I)
+WPS_SUFFIX = re.compile(r"\s+-\s+WPS(?:\s+Office|\s+PDF)?$", re.I)
 URL = re.compile(r"https?://\S+", re.I)
 PHASES = {
     "userpromptsubmit": "thinking_start", "beforesubmitprompt": "thinking_start",
@@ -258,6 +261,29 @@ def label(at, seconds=True):
     return datetime.fromtimestamp(at).strftime("%H:%M:%S" if seconds else "%H:%M")
 
 
+def format_task_title(app_type, title, browser):
+    task = BROWSER_SUFFIX.sub("", title) if browser else title
+    if app_type == "obsidian":
+        stripped = OBSIDIAN_SUFFIX.sub("", task).strip()
+        note, sep, vault = stripped.rpartition(" - ")
+        if sep and note.strip() and vault.strip():
+            return f"{vault.strip()} / {note.strip()}"
+        task = stripped
+    elif app_type in {"code", "visual studio code"}:
+        stripped = VSCODE_SUFFIX.sub("", task).strip()
+        if " / " not in stripped:
+            item, sep, workspace = stripped.rpartition(" - ")
+            if sep and item.strip() and workspace.strip():
+                return f"{workspace.strip()} / {item.strip()}"
+        task = stripped
+    elif app_type in {"wps", "wpspdf"}:
+        task = WPS_SUFFIX.sub("", task).strip()
+    project, divider, topic = task.partition(" / ")
+    if divider and project.strip() and topic.strip():
+        return f"{project.strip()} / {topic.strip()}"
+    return task
+
+
 @dataclass
 class Window:
     start: float
@@ -267,7 +293,7 @@ class Window:
     raw_title: str
     work: bool
     distraction: bool
-    ai_task: tuple[str, str] | None
+    ai_task: tuple[str, str, str] | None
     opening: bool = True
 
     @property
@@ -299,14 +325,17 @@ def active_windows(events, start, end, pauses, distractions):
         distraction = key in distractions or app_type in distractions or web_distraction
         host = AI_HOSTS.get(app_type)
         if browser and WEB_AI.search(title):
-            host = f"{raw_app.removesuffix('.exe')} (Web AI)"
-        app = "X" if web_distraction else DISTRACTION_LABELS.get(app_type, AI_HOSTS.get(app_type, raw_app))
-        task = BROWSER_SUFFIX.sub("", title) if browser else title
-        project, divider, topic = task.partition(" / ")
-        if divider and project.strip() and topic.strip():
-            task = f"{project.strip()} / {topic.strip()}"
-        ai_task = (host, task or host) if host else None
+            host = f"{FLOW_APP_NAMES.get(app_type, raw_app.removesuffix('.exe'))} (Web AI)"
+        app = ("X" if web_distraction else
+               DISTRACTION_LABELS.get(app_type, AI_HOSTS.get(app_type, FLOW_APP_NAMES.get(app_type, raw_app))))
+        task = format_task_title(app_type, title, browser)
         work = bool(host or app_type in WORK_APPS or (browser and WEB_WORK.search(title))) and not distraction
+        if host:
+            ai_task = ("ai", host, task or host)
+        elif work and (task or app):
+            ai_task = ("work", app, task or app)
+        else:
+            ai_task = None
         window = Window(left, right, app, title, raw_title, work, distraction, ai_task)
         if windows and windows[-1].context == window.context and left - windows[-1].end < 1:
             windows[-1].end = max(windows[-1].end, right)
@@ -427,6 +456,8 @@ def work_segments(windows, switches, bursts, annotated, pauses):
                 kind = "thrashing_burst"
             elif window.work and right - left >= 1200:
                 kind = "deep_focus"
+            elif window.work and right - left >= 120:
+                kind = "focused_work"
             else:
                 kind = "normal_work"
             switched = int(index in switches and left == window.start)
@@ -440,7 +471,7 @@ def work_segments(windows, switches, bursts, annotated, pauses):
                 same_context = (previous["app"], previous["title"]) == (app, title)
                 distance = left - previous["end"]
                 merge = (0 <= distance <= SWITCH_GAP if kind == "thrashing_burst" else
-                         0 <= distance <= 1 and kind != "deep_focus" and same_context)
+                         0 <= distance <= 1 and kind not in {"deep_focus", "focused_work"} and same_context)
                 if clear and merge:
                     previous["end"] = right
                     previous["switches"] += switched
@@ -546,13 +577,13 @@ def sankey_data(triggers, total):
 def ai_sessions(durations):
     total = sum(sum(values) for values in durations.values())
     sessions = []
-    for (host, task), values in sorted(durations.items(), key=lambda pair: (-sum(pair[1]), pair[0])):
+    for (category, host, task), values in sorted(durations.items(), key=lambda pair: (-sum(pair[1]), pair[0])):
         spent = sum(values)
         average = spent / len(values)
-        sessions.append(dict(host=host, task=task, active_minutes=minutes(spent),
+        sessions.append(dict(category=category, host=host, task=task, active_minutes=minutes(spent),
                              share_percent=percent(spent, total), segments=len(values),
                              avg_dwell_seconds=round(average, 1),
-                             over_polling=len(values) >= 5 and average < 15))
+                             over_polling=category == "ai" and len(values) >= 5 and average < 15))
     return sessions
 
 
@@ -651,7 +682,9 @@ class Analyzer:
             row.update(duration_seconds=round(row["end"] - row["start"], 1),
                        start_label=label(row["start"]), end_label=label(row["end"]))
         deep = [row for row in segments if row["kind"] == "deep_focus"]
+        focused = [row for row in segments if row["kind"] == "focused_work"]
         deep_intervals = union((row["start"], row["end"]) for row in deep)
+        focused_intervals = union((row["start"], row["end"]) for row in focused)
         # UTC hour steps preserve elapsed time on 23- and 25-hour local days.
         at = start
         while at < end:
@@ -677,7 +710,8 @@ class Analyzer:
                     hourly[datetime.fromtimestamp(at).hour]["oom_warning"] = True
         kpis = dict(
             active_minutes=minutes(active_seconds), deep_focus_minutes=minutes(covers(deep_intervals, start, end)),
-            deep_focus_blocks=len(deep), distraction_opens=len(glances),
+            deep_focus_blocks=len(deep), focused_work_minutes=minutes(covers(focused_intervals, start, end)),
+            focused_work_blocks=len(focused), distraction_opens=len(glances),
             distraction_minutes=minutes(distraction_seconds), median_distraction_seconds=midpoint(glances),
             short_glance_rate=percent(sum(duration < 15 for duration in glances), len(glances)),
             switches_per_hour=round(switches * 3600 / active_seconds, 1) if active_seconds else 0.0,
@@ -690,8 +724,12 @@ class Analyzer:
             guard_circuit_breaks=guard["breaks"],
         )
         if active_seconds:
-            diagnosis = (f"每小时切换 {kpis['switches_per_hour']:g} 次，打开干扰应用 {len(glances)} 次，"
-                         f"形成 {len(deep)} 段深度专注。")
+            focus_tail = (f"形成 {len(deep)} 段深水区专注。"
+                          if deep else
+                          f"形成 0 段 ≥20 分钟深水区（另有 {len(focused)} 段 2–20 分钟沉浸专注，共 {kpis['focused_work_minutes']:g} 分钟）。"
+                          if focused else
+                          "形成 0 段深度专注。")
+            diagnosis = f"每小时切换 {kpis['switches_per_hour']:g} 次，打开干扰应用 {len(glances)} 次，{focus_tail}"
             if prompt_count:
                 diagnosis += f"提交提示词后 60 秒内切离工作应用的比例为 {kpis['escape_rate_60s']:g}%。"
         else:

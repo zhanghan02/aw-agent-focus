@@ -364,6 +364,7 @@ main.shell { padding-block: 15px 34px; }
 .spectrum-key { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 5px 14px; margin-block: 5px 10px; }
 .spectrum-key i { width: 9px; height: 8px; border-radius: 2px; }
 .deep_focus { --activity: var(--focus); }
+.focused_work { --activity: var(--cyan); }
 .normal_work { --activity: var(--work); }
 .thrashing_burst { --activity: var(--amber); }
 .distraction_glance { --activity: var(--rose); }
@@ -398,6 +399,7 @@ main.shell { padding-block: 15px 34px; }
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .24);
 }
 .segment.deep_focus { box-shadow: inset 0 1px 0 #bdfff780, 0 0 13px -4px var(--focus); }
+.segment.focused_work { box-shadow: inset 0 1px 0 rgba(186, 250, 255, .45), 0 0 10px -4px var(--cyan); }
 .segment.normal_work { opacity: .6; }
 .segment.thrashing_burst { background: color-mix(in srgb, var(--amber) 73%, var(--shade)); }
 .segment.distraction_glance { top: 0; height: 34px; min-width: 2px; z-index: 1; box-shadow: 0 0 6px var(--rose); }
