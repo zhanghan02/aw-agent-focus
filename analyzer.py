@@ -19,9 +19,21 @@ from urllib.request import urlopen
 
 
 DEFAULT_AW_URL = "http://127.0.0.1:5600"
-DEFAULT_DISTRACTIONS = "weixin.exe,wechat.exe,wechatappex.exe,telegram.exe,discord.exe"
-DISTRACTION_LABELS = dict.fromkeys(("weixin.exe", "wechat.exe", "wechatappex.exe"), "WeChat")
-DISTRACTION_LABELS.update({"telegram.exe": "Telegram", "discord.exe": "Discord"})
+DISTRACTION_LABELS = {
+    "wechat": "WeChat", "weixin": "WeChat", "wechatappex": "WeChat",
+    "telegram": "Telegram", "discord": "Discord", "x": "X",
+    "twitter": "X", "x / twitter": "X", "x/twitter": "X",
+}
+DEFAULT_DISTRACTIONS = ",".join(DISTRACTION_LABELS)
+FLOW_DISTRACTIONS = set(DISTRACTION_LABELS.values())
+FLOW_HELPERS = {"pythonw", "screenclippinghost", "searchhost", "credentialuibroker"}
+FLOW_APP_NAMES = {
+    "chrome": "Chrome", "google chrome": "Chrome", "msedge": "Edge", "edge": "Edge",
+    "microsoft edge": "Edge", "obsidian": "Obsidian", "wps": "WPS Office", "wpspdf": "WPS Office",
+    "clash-verge": "Clash Verge", "code": "VS Code", "visual studio code": "VS Code",
+    "wt": "Terminal", "windowsterminal": "Terminal", "windows terminal": "Terminal",
+    "terminal": "Terminal", "powershell": "PowerShell", "pwsh": "PowerShell", "explorer": "Explorer",
+}
 AI_HOSTS = {label.casefold(): label for label in (
     "T3 Code", "Codex", "Claude", "Cage", "Cursor", "Grok Bot",
     "DeepSeek Harness", "ChatGPT", "Magpie",
@@ -36,7 +48,7 @@ WORK_APPS = {"code", "visual studio code", "devenv", "idea", "idea64", "pycharm"
 SHELL_TITLES = {"", "系统托盘溢出窗口。", "系统托盘溢出窗口", "任务栏", "taskbar",
                 "system tray", "notification area", "新通知"}
 WEB_AI = re.compile(r"\b(?:ChatGPT|Claude|Gemini|DeepSeek|Grok|Copilot|Perplexity)\b", re.I)
-WEB_DISTRACTION = re.compile(r"(?:/\s*X\s*-\s*Google Chrome|\bTwitter)$", re.I)
+WEB_DISTRACTION = re.compile(r"(?:^|/\s*)(?:X|Twitter)$|\bTwitter$", re.I)
 WEB_WORK = re.compile(r"\b(?:Google Docs|Notion|GitHub|Documentation|Stack Overflow)\b", re.I)
 BROWSER_SUFFIX = re.compile(r"\s+-\s+(?:Google Chrome|Microsoft Edge|Mozilla Firefox|Brave|Safari)$", re.I)
 URL = re.compile(r"https?://\S+", re.I)
@@ -279,16 +291,16 @@ def active_windows(events, start, end, pauses, distractions):
             right = min(right, ordered[index + 1][0])
         if right < start or left >= end or not key or key == "lockapp.exe":
             continue
-        if app_type in {"explorer", "shellexperiencehost"} and right - left < 3 and raw_title.casefold() in SHELL_TITLES:
+        if app_type in {"explorer", "shellexperiencehost"} and right - left < 5 and raw_title.casefold() in SHELL_TITLES:
             continue
         title = clean(raw_title)
         browser = app_type in BROWSERS
-        web_distraction = browser and bool(WEB_DISTRACTION.search(raw_title))
+        web_distraction = browser and bool(WEB_DISTRACTION.search(BROWSER_SUFFIX.sub("", raw_title)))
         distraction = key in distractions or app_type in distractions or web_distraction
         host = AI_HOSTS.get(app_type)
         if browser and WEB_AI.search(title):
             host = f"{raw_app.removesuffix('.exe')} (Web AI)"
-        app = DISTRACTION_LABELS.get(key, "X" if web_distraction else AI_HOSTS.get(app_type, raw_app))
+        app = "X" if web_distraction else DISTRACTION_LABELS.get(app_type, AI_HOSTS.get(app_type, raw_app))
         task = BROWSER_SUFFIX.sub("", title) if browser else title
         project, divider, topic = task.partition(" / ")
         if divider and project.strip() and topic.strip():
@@ -502,11 +514,23 @@ def idle_lags(pins, windows, pauses, annotated, switches):
                at, returned, offline)
 
 
+def sankey_source(app):
+    key = app.casefold().removesuffix(".exe")
+    return FLOW_APP_NAMES.get(key, re.sub(r"[-_]+", " ", app[:-4]).title() if app.casefold().endswith(".exe") else app)
+
+
 def sankey_data(triggers, total):
+    sources = Counter()
+    for (app, _), samples in triggers.items():
+        sources[app] += len(samples)
+    ranked = sorted(sources, key=lambda app: (-sources[app], app))
+    tail = set(ranked[6:])
+    grouped = defaultdict(list)
+    for (app, target), samples in triggers.items():
+        grouped[("src:__other__" if app in tail else "src:" + app, "dst:" + target)].extend(samples)
     nodes = Counter()
     links = []
-    for (app, target), samples in sorted(triggers.items(), key=lambda pair: (-len(pair[1]), pair[0])):
-        source, destination = "src:" + app, "dst:" + target
+    for (source, destination), samples in sorted(grouped.items(), key=lambda pair: (-len(pair[1]), pair[0])):
         count = len(samples)
         nodes[source] += count
         nodes[destination] += count
@@ -514,7 +538,7 @@ def sankey_data(triggers, total):
                           share_percent=percent(count, total),
                           median_preceding_seconds=midpoint([dwell for dwell, _ in samples]),
                           within_30s_of_prompt=sum(near for _, near in samples)))
-    return dict(nodes=[dict(id=identifier, label=identifier[4:],
+    return dict(nodes=[dict(id=identifier, label=f"其他应用 ({len(tail)})" if identifier == "src:__other__" else identifier[4:],
                             side="source" if identifier.startswith("src:") else "target", value=value)
                        for identifier, value in nodes.items()], links=links)
 
@@ -568,6 +592,8 @@ class Analyzer:
             rolling = deque()
             rolling_switches = rolling_opens = 0
             task_session = None
+            flow_previous = None
+            pause_ends = [right for _, right in pauses]
             for index, window in enumerate(windows):
                 active.append((window.start, window.end))
                 if window.distraction:
@@ -578,6 +604,20 @@ class Analyzer:
                     task_durations[window.ai_task][-1] += window.duration
                 task_session = window.ai_task
                 changed, opening = index in switched, index in opening_indices
+                if flow_previous is not None:
+                    pause = bisect_right(pause_ends, flow_previous.end)
+                    if window.start - flow_previous.end > SWITCH_GAP or (pause < len(pauses) and pauses[pause][0] < window.start):
+                        flow_previous = None
+                if (opening and changed and flow_previous is not None
+                        and not flow_previous.distraction and flow_previous.app not in FLOW_DISTRACTIONS):
+                    earlier = bisect_right(prompts, window.start)
+                    near = earlier > 0 and window.start - prompts[earlier - 1] <= 30
+                    triggers[(sankey_source(flow_previous.app), window.app)].append((flow_previous.duration, near))
+                app_type = window.app.casefold().removesuffix(".exe")
+                if app_type not in FLOW_HELPERS:
+                    flow_previous = window
+                elif app_type == "screenclippinghost" and window.duration >= 5:
+                    flow_previous = None
                 if not (changed or opening):
                     continue
                 hour = hourly[datetime.fromtimestamp(window.start).hour]
@@ -593,18 +633,11 @@ class Analyzer:
                     rolling_opens -= old_open
                 if rolling_switches >= 35 and rolling_opens >= 4:
                     hour["oom_warning"] = True
-            for index, duration in opened:
-                glances.append(duration)
-                if index in switched:
-                    window, previous = windows[index], windows[index - 1]
-                    earlier = bisect_right(prompts, window.start)
-                    near = earlier > 0 and window.start - prompts[earlier - 1] <= 30
-                    triggers[(previous.app, window.app)].append((previous.duration, near))
+            glances.extend(duration for _, duration in opened)
             for at in prompts:
                 index = bisect_left(departures, at)
                 if index < len(departures) and departures[index] - at <= 60:
                     escapes.append(departures[index] - at)
-            pause_ends = [right for _, right in pauses]
             for episode, left, right, offline in idle_lags(local_pins, windows, pauses, annotated, switched):
                 lag_episodes.append((left, episode))
                 if offline:

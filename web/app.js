@@ -9,9 +9,10 @@ const kinds = {
   offline_meeting: "线下讨论",
 };
 const appColors = {
-  "T3 Code": "var(--cyan)", Claude: "var(--purple)", Code: "var(--blue)",
+  "T3 Code": "var(--cyan)", Claude: "var(--purple)", Code: "var(--blue)", "VS Code": "var(--blue)",
   Cursor: "var(--indigo)", Terminal: "var(--slate)", WeChat: "var(--rose)",
-  X: "var(--amber)", Discord: "var(--fuchsia)",
+  X: "var(--amber)", Discord: "var(--fuchsia)", Telegram: "var(--blue)",
+  Chrome: "var(--cyan)", Edge: "var(--blue)", Obsidian: "var(--purple)", "WPS Office": "var(--indigo)",
 };
 const icons = {
   focus: "M2 12h4l2-5 4 10 3-8 2 3h5",
@@ -24,7 +25,12 @@ const metricKeys = ["deep_focus_minutes", "distraction_opens", "escape_rate_60s"
 const state = {
   dates: null, day: null, reports: new Map(), history: new Map(),
   request: 0, loading: false, saving: false, refreshing: false,
+  sessionFilter: "top",
 };
+const query = new URLSearchParams(location.search);
+const instantMotion = query.get("instant") === "1";
+const motion = matchMedia("(prefers-reduced-motion: reduce)");
+const animations = new WeakMap();
 const number = (value, digits = 1) => Number.isFinite(value)
   ? value.toLocaleString("zh-CN", { maximumFractionDigits: digits }) : "—";
 const percent = value => Number.isFinite(value) ? number(value) + "%" : "—";
@@ -95,14 +101,35 @@ function area(points, baseline) {
   return spline(points) + " L " + points.at(-1).x + " " + baseline + " H " + points[0].x + " Z";
 }
 
+function animateValue(node, target, duration, draw) {
+  const previous = animations.get(node);
+  if (previous && previous.target === target && (!motion.matches || !previous.frame)) return;
+  if (previous?.frame) cancelAnimationFrame(previous.frame);
+  const from = previous?.value ?? 0;
+  const animation = { target, value: from, frame: 0 };
+  animations.set(node, animation);
+  if (instantMotion || motion.matches || !Number.isFinite(target) || from === target) {
+    draw(animation.value = target);
+    return;
+  }
+  const start = performance.now();
+  const tick = now => {
+    const progress = cap((now - start) / duration, 0, 1);
+    draw(animation.value = progress === 1 ? target : from + (target - from) * (1 - (1 - progress) ** 5));
+    animation.frame = progress < 1 ? requestAnimationFrame(tick) : 0;
+  };
+  draw(from);
+  animation.frame = requestAnimationFrame(tick);
+}
+
 function hideTooltip() {
-  $("tooltip").hidden = true;
+  $("tooltip").setAttribute("aria-hidden", "true");
 }
 
 function showTooltip(lines, x, y) {
   const tip = $("tooltip");
-  tip.textContent = lines;
-  tip.hidden = false;
+  if (tip.textContent !== lines) tip.textContent = lines;
+  tip.setAttribute("aria-hidden", "false");
   tip.style.left = cap(x, 8, innerWidth - tip.offsetWidth - 8) + "px";
   tip.style.top = cap(y, 8, innerHeight - tip.offsetHeight - 8) + "px";
 }
@@ -111,7 +138,8 @@ function tooltipFor(target, lines, highlight) {
   const show = event => {
     const anchor = target.getBoundingClientRect();
     const pointer = event.type.startsWith("pointer");
-    showTooltip(lines, pointer ? event.clientX + 14 : anchor.left, pointer ? event.clientY + 16 : anchor.bottom + 8);
+    showTooltip(target.dataset.tooltip || lines,
+      pointer ? event.clientX + 14 : anchor.left, pointer ? event.clientY + 16 : anchor.bottom + 8);
     highlight?.(true);
   };
   const hide = () => {
@@ -169,6 +197,7 @@ async function load(date, refreshDates = false, restoreDayFocus = false) {
     const day = selected ? await getReport(selected, reports) : null;
     if (request !== state.request) return false;
     state.dates = dates;
+    if (state.day?.date !== day?.date) state.sessionFilter = "top";
     state.day = day;
     state.reports = reports;
     if (refreshDates && !state.saving) state.history.clear();
@@ -297,50 +326,70 @@ function renderHero(day, dailySummary, baseline) {
   recovery.replaceChildren(icon("shield"), element("span", "", "估算挽回"),
     element("strong", "", number(saves * 4, 0) + " 分钟"), element("small", "", "Esc × 4 分钟/次"));
 
-  const svg = svgChart(180, 155, "注意力稳态指数 " + number(score, 0) + " / 100");
-  svg.classList.add(tone);
+  const svg = $("gauge").firstElementChild || buildGauge();
+  svg.setAttribute("aria-label", "注意力稳态指数 " + number(score, 0) + " / 100");
+  svg.setAttribute("class", tone);
+  const arc = svg.querySelector(".gauge-fill"), head = svg.querySelector(".gauge-head");
+  const value = svg.querySelector(".gauge-number"), ticks = svg.querySelectorAll("line");
+  animateValue(svg, score, 550, current => {
+    const progress = current ?? 0;
+    const [cx, cy] = gaugePoint(70, 135 + 2.7 * progress);
+    arc.setAttribute("stroke-dasharray", progress + " 100");
+    head.setAttribute("cx", cx);
+    head.setAttribute("cy", cy);
+    arc.style.visibility = head.style.visibility = progress > 0 ? "visible" : "hidden";
+    value.textContent = number(current, 0);
+    ticks.forEach((tick, index) => tick.classList.toggle("gauge-lit", current != null && index <= current / 2.5));
+  });
+}
+
+function gaugePoint(radius, angle) {
+  return [90 + radius * Math.cos(angle * Math.PI / 180), 83 + radius * Math.sin(angle * Math.PI / 180)];
+}
+
+function buildGauge() {
+  const svg = svgChart(180, 155, "注意力稳态指数");
   const defs = graphic("defs", {});
   const fill = svgGradient(defs, "score-ink", [["var(--tone)"], ["var(--tone-end)"]]);
   svg.append(defs);
-  const point = (radius, angle) => [90 + radius * Math.cos(angle * Math.PI / 180),
-    83 + radius * Math.sin(angle * Math.PI / 180)];
   for (let index = 0; index <= 40; index++) {
-    const inner = point(index % 5 === 0 ? 77 : 79, 135 + index * 6.75);
-    const outer = point(82, 135 + index * 6.75);
+    const inner = gaugePoint(index % 5 === 0 ? 77 : 79, 135 + index * 6.75);
+    const outer = gaugePoint(82, 135 + index * 6.75);
     svg.append(graphic("line", { x1: inner[0], y1: inner[1], x2: outer[0], y2: outer[1],
-      stroke: index <= (score ?? -1) / 2.5 ? "var(--tone)" : "var(--line-strong)",
       opacity: index % 5 === 0 ? .85 : .44 }));
   }
   for (const radius of [70, 56]) {
-    const [startX, startY] = point(radius, 135);
-    const [endX, endY] = point(radius, 405);
+    const [startX, startY] = gaugePoint(radius, 135);
+    const [endX, endY] = gaugePoint(radius, 405);
     const path = "M " + startX + " " + startY + " A " + radius + " " + radius + " 0 1 1 " + endX + " " + endY;
     svg.append(graphic("path", { d: path, class: radius === 70 ? "gauge-rail" : "gauge-inner" }));
-    if (radius === 70 && score > 0) {
-      svg.append(graphic("path", { d: path, class: "gauge-fill", stroke: fill, pathLength: 100,
-        "stroke-dasharray": score + " 100" }));
-      const [cx, cy] = point(radius, 135 + 2.7 * score);
-      svg.append(graphic("circle", { cx, cy, r: 3.1, fill: "var(--tone-end)" }));
+    if (radius === 70) {
+      svg.append(graphic("path", { d: path, class: "gauge-fill", stroke: fill, pathLength: 100 }),
+        graphic("circle", { r: 3.1, class: "gauge-head" }));
     }
   }
-  svg.append(graphic("text", { x: 90, y: 95, class: "gauge-number", "text-anchor": "middle" }, number(score, 0)),
+  svg.append(graphic("text", { x: 90, y: 95, class: "gauge-number", "text-anchor": "middle" }),
     graphic("text", { x: 90, y: 113, class: "gauge-scale", "text-anchor": "middle" }, "/ 100"));
   svg.append(graphic("title", {}, "综合专注时长、干扰打开、切换密度、闪切比例与过载小时"));
   $("gauge").replaceChildren(svg);
+  return svg;
 }
 
 function renderKpis(data) {
   const cards = [
-    ["深水区心流", "focus", "分钟", number(data.deep_focus_blocks) + " 段 ≥20 分钟", "分钟"],
-    ["微逃避闪看", "rose", "次", "中位 " + number(data.median_distraction_seconds) + " 秒 · 短看 " + percent(data.short_glance_rate), "次"],
-    ["Agent 等待期逃避", "purple", "%", "60 秒内 · " + number(data.agent_prompts) + " 次提交", "百分点"],
-    ["上下文闪切密度", "amber", "/ 小时", percent(data.micro_switch_ratio) + " 停留 <15 秒", "次/小时"],
-    ["微摩擦护盾战绩", "shield", "次", "Esc 挽回 · " + number(data.guard_allowed) + " 次放行", "次"],
+    ["深水区心流", "focus", "分钟", number(data.deep_focus_blocks, 0) + " 段 ≥20 分钟", "分钟", 1],
+    ["微逃避闪看", "rose", "次", "中位 " + number(data.median_distraction_seconds) + " 秒 · 短看 " + percent(data.short_glance_rate), "次", 0],
+    ["Agent 等待期逃避", "purple", "%", "60 秒内 · " + number(data.agent_prompts, 0) + " 次提交", "百分点", 1],
+    ["上下文闪切密度", "amber", "/ 小时", percent(data.micro_switch_ratio) + " 停留 <15 秒", "次/小时", 1],
+    ["微摩擦护盾战绩", "shield", "次", "Esc 挽回 · " + number(data.guard_allowed, 0) + " 次放行", "次", 0],
   ];
   const days = state.dates.days;
   const selected = days.findIndex(day => day.date === state.day?.date);
   const firstActive = days.findIndex(day => day.active_minutes > 0);
-  $("kpis").replaceChildren(...cards.map(([name, color, unit, detail, deltaUnit], index) => {
+  const root = $("kpis");
+  const existing = [...root.querySelectorAll(".kpi-number")];
+  root.classList.toggle("initial-kpis", !existing.length);
+  root.replaceChildren(...cards.map(([name, color, unit, detail, deltaUnit, digits], index) => {
     const key = metricKeys[index];
     const value = data[key];
     const series = days.map(day => day.active_minutes ? state.history.get(day.date)?.[key] ?? day[key] : null);
@@ -350,9 +399,11 @@ function renderKpis(data) {
     const mark = element("span", "kpi-icon");
     mark.append(icon(color));
     heading.append(mark, element("h3", "", name));
-    const metric = element("div", "kpi-value", number(value));
-    metric.append(element("small", "", unit));
-    const baseline = diff == null ? "暂无首日对比" : diff === 0 ? "较首日持平" : signed(diff) + " " + deltaUnit;
+    const metric = element("div", "kpi-value");
+    const digit = existing[index] || element("span", "kpi-number");
+    animateValue(digit, value, 450, current => { digit.textContent = number(current, digits); });
+    metric.append(digit, element("small", "", unit));
+    const baseline = diff == null ? "暂无首日对比" : diff === 0 ? "较首日持平" : signed(diff, digits) + " " + deltaUnit;
     const favorable = (index === 0 || index === 4) ? diff > 0 : diff < 0;
     const change = element("span", "badge kpi-delta " + (diff ? favorable ? "focus" : "rose" : "neutral"), baseline);
     change.title = "对比首个活跃日" + (firstActive >= 0 ? " " + days[firstActive].date : "");
@@ -414,26 +465,23 @@ function renderSankey(data, distractionOpens) {
     return;
   }
 
-  const width = 644, left = 146, right = width - left, top = 26;
+  const width = 680, left = 173, right = width - left, top = 27;
   const sides = ["source", "target"].map(side => [...nodes.values()].filter(node => node.flow && node.side === side)
-    .sort((a, b) => b.flow - a.flow || a.label.localeCompare(b.label)));
+    .sort((a, b) => Number(a.id === "src:__other__") - Number(b.id === "src:__other__")
+      || b.flow - a.flow || a.label.localeCompare(b.label)));
   const rows = Math.max(...sides.map(side => side.length));
-  const band = Math.max(204, rows * 34);
-  const scale = (band - rows * 22) / total;
+  const band = Math.max(216, rows * 34);
+  const scale = 21 / Math.max(...sides.flat().map(node => node.flow));
   for (const side of sides) {
-    const heights = side.map(node => 21 + node.flow * scale);
-    let y = top + (band - heights.reduce((sum, size) => sum + size + 5, -5)) / 2;
-    // Each label has a fixed hit area even when only one ribbon reaches its node.
-    y = Math.max(top, y);
+    const rowHeight = band / side.length;
     side.forEach((node, index) => {
-      node.height = heights[index];
-      node.y = y;
-      node.offset = y + 10.5;
+      node.center = top + (index + .5) * rowHeight;
+      node.y = node.center - node.flow * scale / 2;
+      node.offset = node.y;
       node.color = appColors[node.label] || "var(--slate)";
-      y += node.height + 5;
     });
   }
-  const svg = svgChart(width, top + band + rows * 4, "从前序应用流向干扰应用的切出次数");
+  const svg = svgChart(width, top + band + 6, "从前序应用流向干扰应用的切出次数");
   const defs = graphic("defs", {});
   svg.append(defs, graphic("text", { x: 4, y: 15, class: "chart-label" }, "前序工作应用"),
     graphic("text", { x: width - 4, y: 15, class: "chart-label", "text-anchor": "end" }, "干扰去向"));
@@ -466,14 +514,11 @@ function renderSankey(data, distractionOpens) {
       "M", x0, start, "C", curve0, start, curve1, end, x1, end, "L", x1, end + thickness,
       "C", curve1, end + thickness, curve0, start + thickness, x0, start + thickness, "Z",
     ].join(" ");
-    const fill = svgGradient(defs, "flow-" + index, [[from.color, .78], [to.color, .78]]);
+    const fill = svgGradient(defs, "flow-" + index, [[from.color], ["var(--ribbon-mid)"], [to.color]]);
     const group = graphic("g", { class: "flow", role: "img" });
-    group.append(graphic("path", { d: path, fill, stroke: fill, "stroke-width": .4 }));
-    if (index < 5) {
-      const y0 = start + thickness / 2, y1 = end + thickness / 2;
-      group.append(graphic("path", { d: "M " + [x0, y0, "C", curve0, y0, curve1, y1, x1, y1].join(" "),
-        class: "flow-particle", stroke: fill, style: "animation-delay:" + index * -.62 + "s" }));
-    }
+    const y0 = start + thickness * .26, y1 = end + thickness * .26;
+    group.append(graphic("path", { d: path, fill, stroke: fill, "stroke-width": .55 }),
+      graphic("path", { d: "M " + [x0, y0, "C", curve0, y0, curve1, y1, x1, y1].join(" "), class: "flow-glint" }));
     tooltipFor(group, displayApp(from.label) + " → " + displayApp(to.label) + " · " + number(link.count)
       + " 次\n" + linkStats(link), active => highlight([index], active));
     ribbonGroups.push(group);
@@ -483,21 +528,21 @@ function renderSankey(data, distractionOpens) {
   for (const node of sides.flat()) {
     const onLeft = node.side === "source";
     const x = onLeft ? 4 : right + 6;
-    const center = node.y + node.height / 2;
+    const center = node.center;
     const group = graphic("g", { class: "flow-node", role: "img", style: "--node:" + node.color });
     const name = displayApp(node.label);
-    const label = [...name].length > 16 ? [...name].slice(0, 15).join("") + "…" : name;
+    const label = [...name].length > 14 ? [...name].slice(0, 13).join("") + "…" : name;
     const mark = node.label === "T3 Code" ? "T3" : [...name][0];
     const share = node.flow / (distractionOpens || total) * 100;
-    group.append(graphic("rect", { x, y: center - 14, width: 136, height: 28, rx: 6, class: "node-card" }),
-      graphic("rect", { x: onLeft ? left - 4 : right, y: node.y + 10.5, width: 4,
+    group.append(graphic("rect", { x, y: center - 14, width: 163, height: 28, rx: 6, class: "node-card" }),
+      graphic("rect", { x: onLeft ? left - 4 : right, y: node.y, width: 4,
         height: node.flow * scale, rx: 2, fill: node.color }),
       graphic("rect", { x: x + 6, y: center - 9, width: 19, height: 18, rx: 4, class: "node-icon" }),
       graphic("text", { x: x + 15.5, y: center + 3.4, "text-anchor": "middle", class: "node-mark" }, mark),
       graphic("text", { x: x + 30, y: center + 3.7, class: "node-label" }, label),
-      graphic("rect", { x: x + 95, y: center - 8, width: 18, height: 16, rx: 4, class: "node-count" }),
-      graphic("text", { x: x + 104, y: center + 3.1, "text-anchor": "middle", class: "node-number" }, number(node.flow, 0)),
-      graphic("text", { x: x + 132, y: center + 3.1, "text-anchor": "end", class: "node-share" }, number(share, 0) + "%"));
+      graphic("rect", { x: x + 108, y: center - 8, width: 29, height: 16, rx: 4, class: "node-count" }),
+      graphic("text", { x: x + 122.5, y: center + 3.1, "text-anchor": "middle", class: "node-number" }, number(node.flow, 0)),
+      graphic("text", { x: x + 159, y: center + 3.1, "text-anchor": "end", class: "node-share" }, number(share, 0) + "%"));
     const indices = links.map((link, index) => link.source === node.id || link.target === node.id ? index : -1)
       .filter(index => index >= 0);
     tooltipFor(group, name + " · " + node.flow + " 次（" + percent(share) + "）\n" + indices.map(index => {
@@ -518,6 +563,21 @@ function chartLimit(maximum) {
 
 function renderTrend(days, selectedDate) {
   const root = $("trend");
+  const summary = $("trend-summary");
+  const activeDays = days.filter(day => day.active_minutes > 0);
+  const focusMinutes = days.reduce((sum, day) => sum + day.deep_focus_minutes, 0);
+  const saves = days.reduce((sum, day) => sum + day.guard_esc_saves, 0);
+  summary.hidden = !days.length;
+  summary.replaceChildren(...[
+    ["活跃采样天数", activeDays.length + " / " + days.length + " 天"],
+    ["7 日累计深水区", number(focusMinutes) + " 分钟"],
+    ["护盾累计拦截 / 估算保护时长", number(saves, 0) + " 次 / " + number(saves * 4, 0) + " 分钟"],
+  ].map(([label, value], index) => {
+    const metric = element("div", "trend-stat");
+    if (index === 2) metric.title = "按每次 Esc 拦截估算保护 4 分钟";
+    metric.append(element("dt", "", label), element("dd", "", value));
+    return metric;
+  }));
   const selected = days.find(day => day.date === selectedDate);
   $("trend-saves").textContent = selected?.guard_esc_saves ? "🛡 " + number(selected.guard_esc_saves) + " 次挽回" : "";
   if (!days.length) {
@@ -526,7 +586,8 @@ function renderTrend(days, selectedDate) {
   }
   const width = 560, height = 200, left = 32, right = 531, top = 27, bottom = 144;
   const step = (right - left) / days.length;
-  const maxFocus = chartLimit(peak(days.map(day => day.deep_focus_minutes)));
+  const focusPeak = Math.max(0, ...activeDays.map(day => day.deep_focus_minutes));
+  const maxFocus = focusPeak > 0 ? chartLimit(focusPeak) : 60;
   const maxOpens = chartLimit(peak(days.map(day => day.distraction_opens)));
   const maxGuard = peak(days.map(day => day.guard_esc_saves));
   const firstGuard = days.findIndex(day => day.guard_esc_saves > 0);
@@ -553,10 +614,18 @@ function renderTrend(days, selectedDate) {
       graphic("text", { x: left - 7, y: y + 3, "text-anchor": "end", class: "axis-focus" }, number(fraction * maxFocus, 0)),
       graphic("text", { x: right + 7, y: y + 3, class: "axis-rose" }, number(fraction * maxOpens, 0)));
   }
-  const focus = points.map(point => point.focus), opens = points.map(point => point.opens);
-  svg.append(graphic("path", { d: area(focus, bottom), fill }),
-    graphic("path", { d: spline(focus), class: "trend-line focus-line" }),
-    graphic("path", { d: spline(opens), class: "trend-line rose-line" }));
+  const runs = [];
+  points.forEach((point, index) => {
+    if (point.day.active_minutes <= 0) return;
+    if (!points[index - 1]?.day.active_minutes) runs.push([]);
+    runs.at(-1).push(point);
+  });
+  for (const run of runs) {
+    const focus = run.map(point => point.focus), opens = run.map(point => point.opens);
+    svg.append(graphic("path", { d: area(focus, bottom), fill }),
+      graphic("path", { d: spline(focus), class: "trend-line focus-line" }),
+      graphic("path", { d: spline(opens), class: "trend-line rose-line" }));
+  }
   if (firstGuard >= 0) {
     const labelX = cap(milestone - 9, left, width - 154);
     svg.append(graphic("line", { x1: milestone, x2: milestone, y1: 18, y2: 183, class: "trend-milestone" }),
@@ -568,18 +637,26 @@ function renderTrend(days, selectedDate) {
   for (const point of points) {
     const { day, x } = point;
     const active = day.date === selectedDate;
+    const sampled = day.active_minutes > 0;
     const group = graphic("g", { class: "trend-point", role: "button", "aria-pressed": active });
     group.append(graphic("rect", { x: x - step / 2, y: 20, width: step, height: height - 20, fill: "transparent" }),
-      graphic("circle", { cx: x, cy: point.focus.y, r: active ? 4.4 : 3.2, class: "trend-focus-dot" }),
-      graphic("circle", { cx: x, cy: point.opens.y, r: active ? 4.4 : 3.2, class: "trend-open-dot" }),
+      graphic("line", { x1: x, x2: x, y1: top, y2: 181, class: "trend-crosshair" }),
       graphic("text", { x, y: 195, "text-anchor": "middle", class: active ? "selected-label" : "chart-label" }, shortDate(day.date)));
+    if (sampled) {
+      group.append(graphic("circle", { cx: x, cy: point.focus.y, r: active ? 4.4 : 3.2, class: "trend-focus-dot" }),
+        graphic("circle", { cx: x, cy: point.opens.y, r: active ? 4.4 : 3.2, class: "trend-open-dot" }));
+    } else {
+      group.append(graphic("line", { x1: x - step * .42, x2: x + step * .42, y1: bottom, y2: bottom, class: "trend-missing-line" }),
+        graphic("rect", { x: x - 20, y: bottom + 13, width: 40, height: 18, rx: 5, class: "trend-missing-pill" }),
+        graphic("text", { x, y: bottom + 25.5, "text-anchor": "middle", class: "trend-missing-label" }, "未采集"));
+    }
     if (day.guard_esc_saves) {
       const barHeight = 21 * day.guard_esc_saves / maxGuard;
       group.append(graphic("rect", { x: x - 8, y: 181 - barHeight, width: 16, height: barHeight, rx: 3, fill: guardFill }),
         graphic("text", { x: x + 12, y: 179, class: "guard-count" }, number(day.guard_esc_saves, 0)));
     }
-    tooltipFor(group, day.date + "\n深水区 " + number(day.deep_focus_minutes) + " 分钟 · 干扰打开 "
-      + number(day.distraction_opens) + " 次\nEsc 挽回 " + number(day.guard_esc_saves) + " 次");
+    tooltipFor(group, day.date + (sampled ? "\n深水区 " + number(day.deep_focus_minutes) + " 分钟 · 干扰打开 "
+      + number(day.distraction_opens) + " 次\nEsc 挽回 " + number(day.guard_esc_saves) + " 次" : "\n未采集前台活动"));
     const select = () => selectDate(day.date, true);
     group.addEventListener("click", select);
     group.addEventListener("keydown", event => {
@@ -844,65 +921,107 @@ function renderTimeline(data, hourly) {
   }
   const cursor = element("div", "time-cursor");
   const cursorTime = element("span");
+  const cursorDot = element("i", "time-dot");
+  const maxRate = peak(samples.map(sample => sample.rate));
   cursor.setAttribute("aria-hidden", "true");
-  cursor.hidden = true;
-  cursor.append(cursorTime);
+  cursor.append(cursorTime, cursorDot);
   tracks.append(guides, wave, segments, pins, axis, cursor);
   tracks.addEventListener("pointermove", event => {
     const bounds = tracks.getBoundingClientRect();
     const fraction = cap((event.clientX - bounds.left) / bounds.width, 0, 1);
     const clockText = time(start + fraction * span);
-    cursor.hidden = false;
-    cursor.style.left = (fraction * 100) + "%";
+    const onWave = wave.contains(event.target);
+    const sample = samples[Math.min(samples.length - 1, Math.floor(fraction * samples.length))];
+    cursor.classList.add("visible");
+    cursor.classList.toggle("on-wave", onWave);
+    cursor.style.left = (onWave ? sample.x / 10 : fraction * 100) + "%";
+    if (onWave) cursorDot.style.top = (53 - sample.rate / maxRate * 44) / 58 * wave.clientHeight + "px";
     cursor.classList.toggle("align-left", fraction < .05);
     cursor.classList.toggle("align-right", fraction > .95);
     cursorTime.textContent = clockText;
-    if (wave.contains(event.target)) {
-      const sample = samples[Math.min(samples.length - 1, Math.floor(fraction * samples.length))];
+    if (onWave) {
       showTooltip(clockText + (sample.warning ? " · ⚠ 过载小时" : "")
         + "\n切换密度 " + number(sample.rate) + " 次 / 4 分钟", event.clientX + 14, event.clientY + 16);
     }
   });
   wave.addEventListener("pointerleave", hideTooltip);
-  tracks.addEventListener("pointerleave", () => { cursor.hidden = true; hideTooltip(); });
+  tracks.addEventListener("pointerleave", () => { cursor.classList.remove("visible", "on-wave"); hideTooltip(); });
   root.replaceChildren(tracks);
 }
 
+function setSessionFilter(filter) {
+  if (filter === state.sessionFilter) return;
+  state.sessionFilter = filter;
+  renderSessions(state.day?.ai_sessions || []);
+}
+
+const sessionFilters = ["top", "polling", "all"].map(filter => {
+  const choice = button(null, "", () => setSessionFilter(filter));
+  choice.setAttribute("aria-controls", "session-table");
+  return choice;
+});
+$("session-filters").append(...sessionFilters);
+$("session-toggle").addEventListener("click", () => setSessionFilter(state.sessionFilter === "all" ? "top" : "all"));
+
 function renderSessions(sessions) {
   const root = $("sessions");
-  const pollingCount = sessions.filter(session => session.over_polling).length;
+  const scrolling = $("session-table");
+  const previousWidths = new Map([...root.querySelectorAll(".session-bar i")]
+    .map(bar => [bar.dataset.session, bar.style.getPropertyValue("--width")]));
+  const polling = sessions.filter(session => session.over_polling);
+  const pollingCount = polling.length;
+  const filter = state.sessionFilter, all = filter === "all";
+  const visible = all ? sessions : filter === "polling" ? polling : sessions.slice(0, 8);
+  root.style.setProperty("--session-count", Math.max(1, visible.length));
   $("session-total").textContent = sessions.length ? sessions.length + " 条会话 · " + pollingCount + " 条高频轮询" : "";
-  if (!sessions.length) {
-    const cell = element("td", "empty-cell", "当天暂无 AI 会话记录");
+  $("session-filters").hidden = !sessions.length;
+  $("session-footer").hidden = sessions.length <= 8;
+  const labels = ["主力 Top 8", "高频轮询 (" + pollingCount + ")", "全部 (" + sessions.length + ")"];
+  sessionFilters.forEach((choice, index) => {
+    choice.textContent = labels[index];
+    choice.setAttribute("aria-pressed", String(filter === ["top", "polling", "all"][index]));
+  });
+  const toggle = $("session-toggle");
+  toggle.textContent = all ? "收起至 Top 8" : "展开全部 " + sessions.length + " 条会话";
+  toggle.setAttribute("aria-expanded", String(all));
+  scrolling.scrollTop = 0;
+  if (!visible.length) {
+    const cell = element("td", "empty-cell", sessions.length ? "当天暂无高频轮询会话" : "当天暂无 AI 会话记录");
     cell.colSpan = 5;
     const row = element("tr");
     row.append(cell);
     root.replaceChildren(row);
     return;
   }
-  root.replaceChildren(...sessions.map(session => {
+  const maxMinutes = Math.max(...visible.map(session => session.active_minutes));
+  root.replaceChildren(...visible.map(session => {
     const row = element("tr", session.over_polling ? "session-hot" : "");
     const host = element("td");
     const hostLabel = element("span", "host-pill", session.host);
     hostLabel.style.setProperty("--host", appColors[session.host] || "var(--slate)");
     host.append(hostLabel);
     const task = element("td", "session-task");
+    task.title = session.task;
     const divider = session.task.indexOf(" / ");
     if (divider >= 0) {
       task.append(element("span", "repo-tag", session.task.slice(0, divider)),
         element("span", "task-name", session.task.slice(divider + 3)));
     } else {
-      task.textContent = session.task;
+      task.append(element("span", "task-name", session.task));
     }
-    const minutes = element("td", "session-minutes", number(session.active_minutes));
+    const minutes = element("td", "session-minutes");
+    const spent = element("span", "session-spent", number(session.active_minutes) + "m");
+    spent.append(element("small", "", " · " + percent(session.share_percent)));
     const bar = element("div", "session-bar");
     bar.title = percent(session.share_percent) + " 的会话活跃时长";
     const fill = element("i");
-    fill.style.width = cap(session.share_percent || 0, 0, 100) + "%";
+    fill.dataset.session = JSON.stringify([session.host, session.task]);
+    fill.style.setProperty("--previous-width", previousWidths.get(fill.dataset.session) || "0%");
+    fill.style.setProperty("--width", (session.active_minutes > 0 ? cap(session.active_minutes / maxMinutes * 100, 4, 100) : 0) + "%");
     bar.append(fill);
-    minutes.append(bar);
+    minutes.append(spent, bar);
     const dwell = element("td");
-    const badge = element("span", "badge session-status " + (session.over_polling ? "rose polling" : "focus"),
+    const badge = element("span", "badge session-status " + (session.over_polling ? "rose" : "neutral"),
       session.over_polling ? "⚠ 高频轮询" : "● 心流稳态");
     if (session.over_polling) badge.title = "打地鼠轮询 · 至少 5 段，平均停留少于 15 秒";
     dwell.append(badge, element("span", "session-dwell", number(session.avg_dwell_seconds) + "s/次"));
@@ -913,23 +1032,30 @@ function renderSessions(sessions) {
 
 function renderHourly(rows) {
   const root = $("hourly");
-  const chart = element("div", "heat");
+  const chart = root.firstElementChild || element("div", "heat");
   const maxFlash = peak(rows.map(row => row.flashes));
   const hours = new Map(rows.map(row => [Number(row.hour), row]));
   for (let hour = 0; hour < 24; hour++) {
     const row = hours.get(hour);
     const label = String(hour).padStart(2, "0");
-    const cell = button(null, "hour" + (row?.oom_warning ? " oom" : ""));
+    let cell = chart.children[hour];
+    if (!cell) {
+      cell = button(null, "hour");
+      cell.append(element("span", "heat-top"), element("span", "heat-bottom"), element("span", "heat-hour", label),
+        element("span", "heat-oom", "⚠"));
+      tooltipFor(cell, label + ":00");
+      chart.append(cell);
+    }
+    cell.classList.toggle("oom", Boolean(row?.oom_warning));
     cell.style.setProperty("--deep", ((row?.deep_minutes || 0) / 60 * 100) + "%");
     cell.style.setProperty("--flash", ((row?.flashes || 0) / maxFlash * 100) + "%");
-    cell.append(element("span", "heat-top"), element("span", "heat-bottom"), element("span", "heat-hour", label));
-    if (row?.oom_warning) cell.append(element("span", "heat-oom", "⚠"));
-    tooltipFor(cell, label + ":00" + (row?.oom_warning ? " · 过载提醒" : "") + "\n深水区 " + number(row?.deep_minutes || 0)
+    cell.lastElementChild.hidden = !row?.oom_warning;
+    cell.dataset.tooltip = label + ":00" + (row?.oom_warning ? " · 过载提醒" : "") + "\n深水区 " + number(row?.deep_minutes || 0)
       + " 分钟 · 闪切 " + number(row?.flashes || 0) + " 次\n切换 " + number(row?.switches || 0)
-      + " 次 · 干扰打开 " + number(row?.distraction_opens || 0) + " 次");
-    chart.append(cell);
+      + " 次 · 干扰打开 " + number(row?.distraction_opens || 0) + " 次";
+    cell.setAttribute("aria-label", cell.dataset.tooltip.replace(/\n/g, "，"));
   }
-  root.replaceChildren(chart);
+  if (!chart.isConnected) root.replaceChildren(chart);
 }
 
 function renderShield(data) {
@@ -989,13 +1115,41 @@ function applyTheme(theme) {
   $("theme").setAttribute("aria-label", "切换到" + next + "主题");
 }
 
+const dashboard = document.querySelector("main");
+let spotlightCard, spotlightFrame, spotlightPointer;
+dashboard.addEventListener("pointermove", event => {
+  if (event.pointerType === "touch") return;
+  spotlightPointer = event;
+  if (spotlightFrame) return;
+  spotlightFrame = requestAnimationFrame(() => {
+    spotlightFrame = 0;
+    const { target, clientX, clientY } = spotlightPointer;
+    const card = target.closest(".card");
+    if (card !== spotlightCard) spotlightCard?.classList.remove("spotlit");
+    spotlightCard = card;
+    if (!card) return;
+    const bounds = card.getBoundingClientRect();
+    card.style.setProperty("--mx", (clientX - bounds.left) + "px");
+    card.style.setProperty("--my", (clientY - bounds.top) + "px");
+    card.classList.add("spotlit");
+  });
+}, { passive: true });
+dashboard.addEventListener("pointerleave", () => {
+  cancelAnimationFrame(spotlightFrame);
+  spotlightFrame = 0;
+  spotlightCard?.classList.remove("spotlit");
+  spotlightCard = null;
+});
+
 $("theme").addEventListener("click", () => {
   const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   applyTheme(theme);
   try { localStorage.setItem("aw-focus-theme", theme); } catch { /* Theme still applies to this tab. */ }
 });
-let storedTheme;
-try { storedTheme = localStorage.getItem("aw-focus-theme"); } catch { /* Storage can be disabled. */ }
+let storedTheme = query.get("theme");
+if (storedTheme !== "light" && storedTheme !== "dark") {
+  try { storedTheme = localStorage.getItem("aw-focus-theme"); } catch { /* Storage can be disabled. */ }
+}
 applyTheme(storedTheme === "light" ? "light" : "dark");
 $("refresh").addEventListener("click", () => load(state.day?.date, true));
 $("spectrum-legend").append(...Object.entries(kinds).map(([kind, label]) => {

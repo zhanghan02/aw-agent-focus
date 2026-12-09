@@ -92,6 +92,7 @@
           <span><i class="dot shield"></i>Esc 挽回 (次)</span>
         </div>
         <div id="trend" class="chart"></div>
+        <dl id="trend-summary" class="trend-summary" aria-label="7 日汇总"></dl>
       </section>
     </div>
 
@@ -112,17 +113,19 @@
     </section>
 
     <div class="grid details">
-      <section class="card">
+      <section class="card session-card">
         <div class="card-head">
           <h2>多 AI 会话并发与轮询雷达</h2>
           <span class="card-meta" id="session-total"></span>
         </div>
-        <div class="table-scroll">
+        <div id="session-filters" class="session-filters" role="group" aria-label="筛选 AI 会话" hidden></div>
+        <div class="table-scroll" id="session-table" tabindex="0" role="region" aria-label="AI 会话明细">
           <table>
-            <thead><tr><th scope="col">宿主</th><th scope="col">项目 / 任务</th><th scope="col">活跃分钟</th><th scope="col">访问段</th><th scope="col">轮询节奏</th></tr></thead>
+            <thead><tr><th scope="col">宿主</th><th scope="col">项目 / 任务</th><th scope="col">活跃时长</th><th scope="col">访问段</th><th scope="col">轮询节奏</th></tr></thead>
             <tbody id="sessions"></tbody>
           </table>
         </div>
+        <footer class="session-footer" id="session-footer" hidden><button id="session-toggle" type="button" aria-controls="session-table" aria-expanded="false"></button></footer>
       </section>
       <section class="card rhythm">
         <div class="card-head">
@@ -132,10 +135,10 @@
         <div id="hourly"></div>
         <div class="shield-panel" id="shield"></div>
         <div class="card-head lag-head"><h2>Agent 返回延迟归因</h2><span class="card-meta" id="lag-count"></span></div>
-        <div id="lag"></div>
+        <div id="lag" tabindex="0" role="region" aria-label="Agent 返回延迟明细"></div>
       </section>
     </div>
   </main>
-  <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+  <div class="tooltip" id="tooltip" role="tooltip" aria-hidden="true"></div>
 </body>
 </html>
