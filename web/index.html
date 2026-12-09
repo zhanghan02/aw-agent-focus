@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>AW Agent Focus</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell masthead-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <path d="M4 18h5l3-8 5 14 4-11 2 5h5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1>AW Agent Focus</h1>
+          <p>AI Agent 时代的注意力拓扑与微摩擦面板</p>
+        </div>
+      </div>
+      <div class="actions">
+        <span class="mode" id="mode" role="status">连接中</span>
+        <button id="theme" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+          <span id="theme-label">浅色</span>
+        </button>
+        <button id="refresh" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5m4.8-.3a8 8 0 1 0 .2 5.3"/></svg>
+          <span>刷新</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <p id="feedback" role="status" class="feedback" hidden></p>
+    <section class="date-row" aria-labelledby="date-heading">
+      <div class="date-caption">
+        <h2 id="date-heading">最近 7 天</h2>
+        <div class="key"><span><i class="dot focus"></i>深水区</span><span><i class="dot amber"></i>干扰打开</span></div>
+      </div>
+      <nav id="dates" aria-label="选择统计日期"></nav>
+    </section>
+
+    <div class="diagnosis">
+      <span>当日诊断</span>
+      <p id="diagnosis" aria-live="polite">正在读取注意力数据…</p>
+    </div>
+    <section id="kpis" aria-label="当日关键指标" class="kpi-grid"></section>
+
+    <div class="grid analysis">
+      <section class="card">
+        <div class="card-head">
+          <h2>微逃避触发流向</h2>
+          <span class="card-meta" id="flow-total"></span>
+        </div>
+        <div id="sankey" class="chart"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>7 日干预趋势对比</h2>
+          <span class="card-meta" id="trend-saves"></span>
+        </div>
+        <div class="key chart-key"><span><i class="dot focus"></i>深水区（分钟）</span><span><i class="dot amber"></i>干扰打开（次）</span></div>
+        <div id="trend" class="chart"></div>
+      </section>
+    </div>
+
+    <section class="card spectrum-card">
+      <div class="card-head">
+        <h2>全天注意力光谱与 Agent 事件轴</h2>
+        <span class="card-meta" id="timeline-range"></span>
+      </div>
+      <div class="spectrum-key">
+        <div id="spectrum-legend" class="key"></div>
+        <div class="key"><span class="prompt">▲ 提交</span><span class="turn">● 结束</span><span class="permission">◆ 等待</span></div>
+      </div>
+      <div class="timeline-scroll">
+        <div id="timeline"></div>
+      </div>
+      <div id="segment-popover" class="popover" hidden></div>
+      <div id="annotations" class="annotations" aria-label="线下标记" hidden></div>
+    </section>
+
+    <div class="grid details">
+      <section class="card">
+        <div class="card-head"><h2>多 AI 会话轮询拆解</h2></div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">宿主</th><th scope="col">会话 / 任务</th><th scope="col">活跃分钟</th><th scope="col">访问段</th><th scope="col">平均停留</th></tr></thead>
+            <tbody id="sessions"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h2>24 小时闪切热力条</h2><span class="card-meta">◆ 过载提醒</span></div>
+        <div id="hourly"></div>
+        <div class="card-head lag-head"><h2>Agent 返回延迟归因</h2></div>
+        <div id="lag"></div>
+      </section>
+    </div>
+  </main>
+  <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+</body>
+</html>
