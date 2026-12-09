@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <title>AW Agent Focus</title>
+  <link rel="icon" href="data:,">
+  <title>AW Agent Focus · 注意力遥测</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
@@ -14,15 +15,17 @@
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 32 32" fill="none">
-            <path d="M4 18h5l3-8 5 14 4-11 2 5h5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M3 17h7l3-8 5 15 3-12 3 5h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </div>
         <div>
           <h1>AW Agent Focus</h1>
-          <p>AI Agent 时代的注意力拓扑与微摩擦面板</p>
+          <p class="brand-subtitle">AGENT-ERA ATTENTION APM</p>
         </div>
       </div>
       <div class="actions">
+        <button id="compare" class="compare" type="button" hidden>⚡ 对比防抖前 / 后</button>
+        <span class="keyboard"><kbd>←</kbd><kbd>→</kbd> 切日</span>
         <span class="mode" id="mode" role="status">连接中</span>
         <button id="theme" type="button">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
@@ -39,49 +42,70 @@
   <main class="shell">
     <p id="feedback" role="status" class="feedback" hidden></p>
     <section class="date-row" aria-labelledby="date-heading">
-      <div class="date-caption">
-        <h2 id="date-heading">最近 7 天</h2>
-        <div class="key"><span><i class="dot focus"></i>深水区</span><span><i class="dot amber"></i>干扰打开</span></div>
+      <div class="section-line">
+        <h2 id="date-heading">7 日注意力遥测</h2>
+        <div class="key">
+          <span><i class="dot focus"></i>深水区</span>
+          <span><i class="dot rose"></i>干扰打开</span>
+          <span><b aria-hidden="true">🛡</b> 护盾有挽回</span>
+        </div>
       </div>
       <nav id="dates" aria-label="选择统计日期"></nav>
     </section>
 
-    <div class="diagnosis">
-      <span>当日诊断</span>
-      <p id="diagnosis" aria-live="polite">正在读取注意力数据…</p>
+    <div class="hero-grid">
+      <section class="card hero" aria-labelledby="hero-heading">
+        <div class="card-head">
+          <h2 id="hero-heading">注意力稳态指数</h2>
+          <time class="card-meta" id="hero-date"></time>
+        </div>
+        <div class="hero-body">
+          <div id="gauge" class="gauge"></div>
+          <div class="hero-detail">
+            <div class="score-status" id="score-status">正在读取</div>
+            <span class="badge" id="score-delta" hidden></span>
+            <p id="diagnosis" aria-live="polite">正在读取注意力数据…</p>
+            <div class="recovery" id="recovery" hidden></div>
+          </div>
+        </div>
+      </section>
+      <section id="kpis" aria-label="当日关键指标" class="kpi-grid"></section>
     </div>
-    <section id="kpis" aria-label="当日关键指标" class="kpi-grid"></section>
 
     <div class="grid analysis">
       <section class="card">
         <div class="card-head">
-          <h2>微逃避触发流向</h2>
+          <h2>微逃避状态转移拓扑</h2>
           <span class="card-meta" id="flow-total"></span>
         </div>
-        <div id="sankey" class="chart"></div>
+        <div id="sankey" class="chart flow-chart"></div>
       </section>
 
       <section class="card">
         <div class="card-head">
-          <h2>7 日干预趋势对比</h2>
+          <h2>7 日微摩擦干预与心流演化</h2>
           <span class="card-meta" id="trend-saves"></span>
         </div>
-        <div class="key chart-key"><span><i class="dot focus"></i>深水区（分钟）</span><span><i class="dot amber"></i>干扰打开（次）</span></div>
+        <div class="key chart-key">
+          <span><i class="dot focus"></i>深水区 (分钟)</span>
+          <span><i class="dot rose"></i>干扰打开 (次)</span>
+          <span><i class="dot shield"></i>Esc 挽回 (次)</span>
+        </div>
         <div id="trend" class="chart"></div>
       </section>
     </div>
 
     <section class="card spectrum-card">
       <div class="card-head">
-        <h2>全天注意力光谱与 Agent 事件轴</h2>
+        <h2>全天认知光谱 <span class="heading-sub">· 切换密度波形 · Agent 执行泳道</span></h2>
         <span class="card-meta" id="timeline-range"></span>
       </div>
       <div class="spectrum-key">
         <div id="spectrum-legend" class="key"></div>
-        <div class="key"><span class="prompt">▲ 提交</span><span class="turn">● 结束</span><span class="permission">◆ 等待</span></div>
+        <div class="key"><span class="prompt">▲ 提交思考</span><span class="turn">● 回合完成</span><span class="permission">◆ 权限阻塞</span></div>
       </div>
       <div class="timeline-scroll">
-        <div id="timeline"></div>
+        <div id="timeline" tabindex="-1"></div>
       </div>
       <div id="segment-popover" class="popover" hidden></div>
       <div id="annotations" class="annotations" aria-label="线下标记" hidden></div>
@@ -89,18 +113,25 @@
 
     <div class="grid details">
       <section class="card">
-        <div class="card-head"><h2>多 AI 会话轮询拆解</h2></div>
+        <div class="card-head">
+          <h2>多 AI 会话并发与轮询雷达</h2>
+          <span class="card-meta" id="session-total"></span>
+        </div>
         <div class="table-scroll">
           <table>
-            <thead><tr><th scope="col">宿主</th><th scope="col">会话 / 任务</th><th scope="col">活跃分钟</th><th scope="col">访问段</th><th scope="col">平均停留</th></tr></thead>
+            <thead><tr><th scope="col">宿主</th><th scope="col">项目 / 任务</th><th scope="col">活跃分钟</th><th scope="col">访问段</th><th scope="col">轮询节奏</th></tr></thead>
             <tbody id="sessions"></tbody>
           </table>
         </div>
       </section>
-      <section class="card">
-        <div class="card-head"><h2>24 小时闪切热力条</h2><span class="card-meta">◆ 过载提醒</span></div>
+      <section class="card rhythm">
+        <div class="card-head">
+          <h2>24 小时节律热力矩阵</h2>
+          <div class="key"><span><i class="dot focus"></i>专注</span><span><i class="dot amber"></i>闪切</span><span class="oom-key">⚠ 过载</span></div>
+        </div>
         <div id="hourly"></div>
-        <div class="card-head lag-head"><h2>Agent 返回延迟归因</h2></div>
+        <div class="shield-panel" id="shield"></div>
+        <div class="card-head lag-head"><h2>Agent 返回延迟归因</h2><span class="card-meta" id="lag-count"></span></div>
         <div id="lag"></div>
       </section>
     </div>

@@ -1,25 +1,40 @@
-
 "use strict";
 
 const $ = id => document.getElementById(id);
-const svgNamespace = "http://www.w3.org/2000/svg";
 const kinds = {
-  deep_focus: "深水区",
-  normal_work: "常规工作",
-  thrashing_burst: "闪切密集",
+  deep_focus: "深水区 ≥20m",
+  normal_work: "常规推进",
+  thrashing_burst: "高频闪切簇",
   distraction_glance: "干扰闪看",
   offline_meeting: "线下讨论",
 };
-const state = { dates: null, day: null, request: 0, loading: false, saving: false };
+const appColors = {
+  "T3 Code": "var(--cyan)", Claude: "var(--purple)", Code: "var(--blue)",
+  Cursor: "var(--indigo)", Terminal: "var(--slate)", WeChat: "var(--rose)",
+  X: "var(--amber)", Discord: "var(--fuchsia)",
+};
+const icons = {
+  focus: "M2 12h4l2-5 4 10 3-8 2 3h5",
+  rose: "M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Zm13 0a3 3 0 1 0-6 0 3 3 0 0 0 6 0Z",
+  purple: "M12 3v4m0 10v4M3 12h4m10 0h4m-9-5 5 5-5 5-5-5Z",
+  amber: "M3 7h6l2 4 3-6 2 2h5m-18 10h5l3-4 3 6 2-2h5",
+  shield: "M12 3 4 6v5c0 5 3 8 8 10 5-2 8-5 8-10V6l-8-3Zm-4 9 3 3 5-5",
+};
+const metricKeys = ["deep_focus_minutes", "distraction_opens", "escape_rate_60s", "switches_per_hour", "guard_esc_saves"];
+const state = {
+  dates: null, day: null, reports: new Map(), history: new Map(),
+  request: 0, loading: false, saving: false, refreshing: false,
+};
 const number = (value, digits = 1) => Number.isFinite(value)
   ? value.toLocaleString("zh-CN", { maximumFractionDigits: digits }) : "—";
 const percent = value => Number.isFinite(value) ? number(value) + "%" : "—";
-const shortDate = value => value.slice(5);
+const signed = (value, digits) => (value > 0 ? "+" : value < 0 ? "−" : "") + number(Math.abs(value), digits);
+const shortDate = value => value.slice(5).replace("-", ".");
 const cap = (value, low, high) => Math.max(low, Math.min(high, value));
 const peak = values => Math.max(1, ...values.filter(Number.isFinite));
-const time = epoch => new Date(epoch * 1000).toLocaleTimeString("zh-CN", {
-  hour: "2-digit", minute: "2-digit", hour12: false,
-});
+const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+const weekdays = new Intl.DateTimeFormat("zh-CN", { weekday: "short" });
+const time = epoch => clock.format(epoch * 1000);
 
 function element(tag, className, content) {
   const node = document.createElement(tag);
@@ -29,7 +44,7 @@ function element(tag, className, content) {
 }
 
 function graphic(tag, attrs, content) {
-  const node = document.createElementNS(svgNamespace, tag);
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
   if (content != null) node.textContent = content;
   return node;
@@ -37,6 +52,13 @@ function graphic(tag, attrs, content) {
 
 function svgChart(width, height, description) {
   return graphic("svg", { viewBox: "0 0 " + width + " " + height, role: "group", "aria-label": description });
+}
+
+function icon(name) {
+  const svg = graphic("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+    "stroke-width": 1.65, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" });
+  svg.append(graphic("path", { d: icons[name] }));
+  return svg;
 }
 
 function button(label, className, action) {
@@ -50,29 +72,59 @@ function empty(container, message) {
   container.replaceChildren(element("p", "empty", message));
 }
 
+function svgGradient(defs, id, colors, vertical = false) {
+  const gradient = graphic("linearGradient", { id, x2: vertical ? "0%" : "100%", y2: vertical ? "100%" : "0%" });
+  colors.forEach(([color, opacity = 1], index) => {
+    gradient.append(graphic("stop", { offset: index / (colors.length - 1), "stop-color": color, "stop-opacity": opacity }));
+  });
+  defs.append(gradient);
+  return "url(#" + id + ")";
+}
+
+function spline(points) {
+  return points.map(({ x, y }, index) => {
+    if (!index) return "M " + x + " " + y;
+    const previous = points[index - 1];
+    const mid = (previous.x + x) / 2;
+    return "C " + [mid, previous.y, mid, y, x, y].join(" ");
+  }).join(" ");
+}
+
+function area(points, baseline) {
+  if (!points.length) return "";
+  return spline(points) + " L " + points.at(-1).x + " " + baseline + " H " + points[0].x + " Z";
+}
+
 function hideTooltip() {
   $("tooltip").hidden = true;
 }
 
-function tooltipFor(target, lines) {
+function showTooltip(lines, x, y) {
   const tip = $("tooltip");
+  tip.textContent = lines;
+  tip.hidden = false;
+  tip.style.left = cap(x, 8, innerWidth - tip.offsetWidth - 8) + "px";
+  tip.style.top = cap(y, 8, innerHeight - tip.offsetHeight - 8) + "px";
+}
+
+function tooltipFor(target, lines, highlight) {
   const show = event => {
-    tip.textContent = lines;
-    tip.hidden = false;
     const anchor = target.getBoundingClientRect();
-    const x = event.type.startsWith("pointer") ? event.clientX + 12 : anchor.left;
-    const y = event.type.startsWith("pointer") ? event.clientY + 14 : anchor.bottom + 7;
-    tip.style.left = cap(x, 8, innerWidth - tip.offsetWidth - 8) + "px";
-    tip.style.top = cap(y, 8, innerHeight - tip.offsetHeight - 8) + "px";
+    const pointer = event.type.startsWith("pointer");
+    showTooltip(lines, pointer ? event.clientX + 14 : anchor.left, pointer ? event.clientY + 16 : anchor.bottom + 8);
+    highlight?.(true);
+  };
+  const hide = () => {
+    hideTooltip();
+    highlight?.(false);
   };
   target.setAttribute("aria-label", lines.replace(/\n/g, "，"));
-  if (!target.hasAttribute("tabindex") && target.tagName !== "BUTTON") target.setAttribute("tabindex", "0");
+  if (target.tagName !== "BUTTON") target.setAttribute("tabindex", "0");
   target.addEventListener("pointerenter", show);
   target.addEventListener("pointermove", show);
-  target.addEventListener("pointerleave", hideTooltip);
+  target.addEventListener("pointerleave", hide);
   target.addEventListener("focus", show);
-  target.addEventListener("blur", hideTooltip);
-  target.addEventListener("click", show);
+  target.addEventListener("blur", hide);
 }
 
 function feedback(message = "", error = false) {
@@ -93,20 +145,44 @@ async function api(path, payload) {
   return body;
 }
 
+async function getReport(date, reports) {
+  if (!reports.has(date)) {
+    reports.set(date, api("/api/day?date=" + encodeURIComponent(date)).catch(error => {
+      reports.delete(date);
+      throw error;
+    }));
+  }
+  return reports.get(date);
+}
+
 async function load(date, refreshDates = false, restoreDayFocus = false) {
   const request = ++state.request;
   state.loading = true;
+  state.refreshing = refreshDates;
   $("refresh").disabled = true;
   feedback();
   try {
     const dates = refreshDates ? await api("/api/dates") : state.dates;
     const selected = dates.days.some(day => day.date === date) ? date : dates.selected_date;
-    const day = selected ? await api("/api/day?date=" + encodeURIComponent(selected)) : null;
+    const reports = refreshDates ? new Map(state.saving ? state.reports : []) : state.reports;
+    if (state.saving) reports.delete(selected);
+    const day = selected ? await getReport(selected, reports) : null;
     if (request !== state.request) return false;
     state.dates = dates;
     state.day = day;
+    state.reports = reports;
+    if (refreshDates && !state.saving) state.history.clear();
+    if (day) state.history.set(day.date, day.kpis);
     render();
     if (restoreDayFocus) $("dates").querySelector('[aria-pressed="true"]')?.focus();
+    if (refreshDates) {
+      Promise.allSettled(dates.days.filter(item => item.date !== selected && item.active_minutes > 0).map(async item => {
+        const detail = await getReport(item.date, reports);
+        if (state.reports === reports) state.history.set(item.date, detail.kpis);
+      })).then(() => {
+        if (state.reports === reports) renderKpis(state.day?.kpis || {});
+      });
+    }
     return true;
   } catch (error) {
     if (request === state.request) {
@@ -117,195 +193,399 @@ async function load(date, refreshDates = false, restoreDayFocus = false) {
   } finally {
     if (request === state.request) {
       state.loading = false;
+      state.refreshing = false;
       $("refresh").disabled = state.saving;
     }
   }
 }
 
-function selectDate(date) {
-  if (!state.saving && (state.day?.date !== date || state.loading)) load(date, false, true);
+function selectDate(date, focusDay = false) {
+  if (date && !state.saving && !state.refreshing && (state.day?.date !== date || state.loading)) {
+    load(date, false, focusDay);
+  }
+}
+
+function focusScore(day) {
+  if (!day?.active_minutes) return null;
+  // This display heuristic uses fields available in both the day report and the weekly summary.
+  return cap(Math.round(80 + Math.min(25, day.deep_focus_minutes * .165)
+    - Math.min(28, day.distraction_opens * .45) - Math.min(18, day.switches_per_hour * .23)
+    - day.micro_switch_ratio * .055 - Math.min(12, day.oom_hours * 2)), 0, 100);
+}
+
+function scoreTone(score) {
+  if (score == null) return "neutral";
+  return score >= 75 ? "focus" : score >= 45 ? "amber" : "rose";
 }
 
 function renderDates() {
-  const dates = $("dates");
   const { days, mode, aw_healthy, aw_url } = state.dates;
   const badge = $("mode");
   badge.className = "mode " + (mode === "demo" ? "demo" : aw_healthy ? "live" : "offline");
-  badge.textContent = mode === "demo" ? "DEMO 演示模式" : "LIVE · ActivityWatch " + (aw_healthy ? "在线" : "离线");
-  badge.title = mode === "live" ? aw_url || "" : "";
+  badge.textContent = mode === "demo" ? "Demo 演示" : aw_healthy ? "Live 在线" : "Live 离线";
+  badge.title = mode === "live" ? aw_url || "" : "使用虚构工作日数据";
   const maxFocus = peak(days.map(day => day.deep_focus_minutes));
   const maxOpens = peak(days.map(day => day.distraction_opens));
-  dates.replaceChildren(...days.map(day => {
-    const choice = button(null, "day", () => selectDate(day.date));
+  const milestone = days.findIndex(day => day.guard_esc_saves > 0);
+  const before = days.slice(0, Math.max(0, milestone)).filter(day => day.active_minutes > 0)
+    .sort((a, b) => focusScore(a) - focusScore(b) || b.distraction_opens - a.distraction_opens)[0];
+  const after = days.slice(Math.max(0, milestone)).findLast(day => day.guard_esc_saves > 0);
+  const compare = $("compare");
+  compare.hidden = !(before && after);
+  const afterSelected = state.day?.date === after?.date;
+  const next = afterSelected ? before : after;
+  compare.onclick = () => selectDate(next?.date);
+  if (next) compare.title = "切到 " + next.date + (afterSelected ? "（防抖前最低分）" : "（防抖后最新）");
+  $("dates").replaceChildren(...days.map((day, index) => {
+    const score = focusScore(day);
+    const choice = button(null, "day" + (index === milestone ? " milestone-day" : ""), () => selectDate(day.date, true));
     choice.setAttribute("aria-pressed", String(day.date === state.day?.date));
     const label = element("time", "", shortDate(day.date));
     label.dateTime = day.date;
+    const dayName = weekdays.format(new Date(day.date + "T12:00:00"));
+    const top = element("span", "day-top");
+    top.append(label, element("span", "weekday", dayName), element("span", "badge day-score " + scoreTone(score), number(score, 0)));
     const mini = element("span", "mini");
-    mini.setAttribute("aria-hidden", "true");
-    for (const [value, max, color] of [[day.deep_focus_minutes, maxFocus, "focus"], [day.distraction_opens, maxOpens, "amber"]]) {
+    const streams = element("span", "mini-streams");
+    for (const [value, max, color] of [[day.deep_focus_minutes, maxFocus, "focus"], [day.distraction_opens, maxOpens, "rose"]]) {
       const track = element("span", "mini-track");
       const bar = element("i");
       bar.style.width = (value / max * 100) + "%";
       bar.style.background = "var(--" + color + ")";
       track.append(bar);
-      mini.append(track);
+      streams.append(track);
     }
-    choice.setAttribute("aria-label", day.date + "，深水区 " + number(day.deep_focus_minutes) + " 分钟，干扰打开 " + number(day.distraction_opens) + " 次");
-    choice.append(label, mini);
+    const dayShield = element("span", "day-shield");
+    if (day.guard_esc_saves) dayShield.append(icon("shield"));
+    mini.append(streams, dayShield);
+    mini.setAttribute("aria-hidden", "true");
+    choice.setAttribute("aria-label", day.date + " " + dayName + "，稳态 " + number(score, 0)
+      + "，深水区 " + number(day.deep_focus_minutes) + " 分钟，干扰打开 " + number(day.distraction_opens)
+      + " 次，Esc 挽回 " + number(day.guard_esc_saves) + " 次");
+    choice.append(top, mini);
     return choice;
   }));
 }
 
+function renderHero(day, dailySummary, baseline) {
+  const score = focusScore(dailySummary);
+  const tone = scoreTone(score);
+  document.documentElement.dataset.aura = tone;
+  const date = $("hero-date");
+  date.textContent = day?.date || "";
+  date.dateTime = day?.date || "";
+  const status = $("score-status");
+  status.className = "score-status " + tone;
+  status.textContent = { focus: "深水区心流态", amber: "轻度碎片态", rose: "高频过载 OOM", neutral: "暂无活跃记录" }[tone];
+  $("diagnosis").textContent = day?.diagnosis || "暂无可用的当日数据。";
+
+  const scores = state.dates.days.map(focusScore).filter(value => value != null);
+  const delta = $("score-delta");
+  delta.hidden = score == null || !scores.length;
+  if (!delta.hidden) {
+    const scoreDelta = score - Math.round(scores.reduce((sum, value) => sum + value, 0) / scores.length);
+    const initial = baseline?.distraction_opens;
+    const openChange = initial ? Math.round((dailySummary.distraction_opens / initial - 1) * 100) : 0;
+    delta.className = "badge " + (scoreDelta >= 0 ? "focus" : "rose");
+    delta.textContent = (scoreDelta < 0 ? "▼ " : "▲ ") + signed(scoreDelta, 0) + " 分"
+      + (openChange ? " · 干扰" + (openChange < 0 ? "下降 " : "增加 ") + Math.abs(openChange) + "%" : "");
+    delta.title = "分数对比 7 日活跃均值，干扰打开对比首个活跃日";
+  }
+  const recovery = $("recovery");
+  const saves = day?.kpis.guard_esc_saves || 0;
+  recovery.hidden = !saves;
+  recovery.replaceChildren(icon("shield"), element("span", "", "估算挽回"),
+    element("strong", "", number(saves * 4, 0) + " 分钟"), element("small", "", "Esc × 4 分钟/次"));
+
+  const svg = svgChart(180, 155, "注意力稳态指数 " + number(score, 0) + " / 100");
+  svg.classList.add(tone);
+  const defs = graphic("defs", {});
+  const fill = svgGradient(defs, "score-ink", [["var(--tone)"], ["var(--tone-end)"]]);
+  svg.append(defs);
+  const point = (radius, angle) => [90 + radius * Math.cos(angle * Math.PI / 180),
+    83 + radius * Math.sin(angle * Math.PI / 180)];
+  for (let index = 0; index <= 40; index++) {
+    const inner = point(index % 5 === 0 ? 77 : 79, 135 + index * 6.75);
+    const outer = point(82, 135 + index * 6.75);
+    svg.append(graphic("line", { x1: inner[0], y1: inner[1], x2: outer[0], y2: outer[1],
+      stroke: index <= (score ?? -1) / 2.5 ? "var(--tone)" : "var(--line-strong)",
+      opacity: index % 5 === 0 ? .85 : .44 }));
+  }
+  for (const radius of [70, 56]) {
+    const [startX, startY] = point(radius, 135);
+    const [endX, endY] = point(radius, 405);
+    const path = "M " + startX + " " + startY + " A " + radius + " " + radius + " 0 1 1 " + endX + " " + endY;
+    svg.append(graphic("path", { d: path, class: radius === 70 ? "gauge-rail" : "gauge-inner" }));
+    if (radius === 70 && score > 0) {
+      svg.append(graphic("path", { d: path, class: "gauge-fill", stroke: fill, pathLength: 100,
+        "stroke-dasharray": score + " 100" }));
+      const [cx, cy] = point(radius, 135 + 2.7 * score);
+      svg.append(graphic("circle", { cx, cy, r: 3.1, fill: "var(--tone-end)" }));
+    }
+  }
+  svg.append(graphic("text", { x: 90, y: 95, class: "gauge-number", "text-anchor": "middle" }, number(score, 0)),
+    graphic("text", { x: 90, y: 113, class: "gauge-scale", "text-anchor": "middle" }, "/ 100"));
+  svg.append(graphic("title", {}, "综合专注时长、干扰打开、切换密度、闪切比例与过载小时"));
+  $("gauge").replaceChildren(svg);
+}
+
 function renderKpis(data) {
   const cards = [
-    ["在岗与深水区心流", "focus", number(data.deep_focus_minutes), "分钟",
-      number(data.deep_focus_blocks) + " 段 ≥20 分钟 · 总活跃 " + number(data.active_minutes) + " 分钟"],
-    ["干扰打开 & 闪看率", "amber", number(data.distraction_opens), "次",
-      "中位 " + number(data.median_distraction_seconds) + " 秒 · " + percent(data.short_glance_rate) + " <15 秒"],
-    ["Agent 等待期逃避", "purple", percent(data.escape_rate_15s), "/ " + percent(data.escape_rate_60s),
-      "15 秒 / 60 秒内 · " + number(data.agent_prompts) + " 次提交"],
-    ["上下文闪切强度", "", number(data.switches_per_hour), "/ 小时",
-      percent(data.micro_switch_ratio) + " 的切换停留 <15 秒"],
-    ["微摩擦防抖战绩", "focus", number(data.guard_esc_saves), "次",
-      "Esc 拦截挽回 · " + number(data.guard_allowed) + " 次确认放行"],
+    ["深水区心流", "focus", "分钟", number(data.deep_focus_blocks) + " 段 ≥20 分钟", "分钟"],
+    ["微逃避闪看", "rose", "次", "中位 " + number(data.median_distraction_seconds) + " 秒 · 短看 " + percent(data.short_glance_rate), "次"],
+    ["Agent 等待期逃避", "purple", "%", "60 秒内 · " + number(data.agent_prompts) + " 次提交", "百分点"],
+    ["上下文闪切密度", "amber", "/ 小时", percent(data.micro_switch_ratio) + " 停留 <15 秒", "次/小时"],
+    ["微摩擦护盾战绩", "shield", "次", "Esc 挽回 · " + number(data.guard_allowed) + " 次放行", "次"],
   ];
-  $("kpis").replaceChildren(...cards.map(([name, color, value, unit, detail]) => {
-    const card = element("article", "kpi " + color);
-    const metric = element("p", "kpi-value", value + " ");
+  const days = state.dates.days;
+  const selected = days.findIndex(day => day.date === state.day?.date);
+  const firstActive = days.findIndex(day => day.active_minutes > 0);
+  $("kpis").replaceChildren(...cards.map(([name, color, unit, detail, deltaUnit], index) => {
+    const key = metricKeys[index];
+    const value = data[key];
+    const series = days.map(day => day.active_minutes ? state.history.get(day.date)?.[key] ?? day[key] : null);
+    const diff = Number.isFinite(value) && Number.isFinite(series[firstActive]) ? value - series[firstActive] : null;
+    const card = element("article", "card kpi " + color);
+    const heading = element("header", "kpi-head");
+    const mark = element("span", "kpi-icon");
+    mark.append(icon(color));
+    heading.append(mark, element("h3", "", name));
+    const metric = element("div", "kpi-value", number(value));
     metric.append(element("small", "", unit));
-    card.append(element("h3", "", name), metric, element("p", "", detail));
+    const baseline = diff == null ? "暂无首日对比" : diff === 0 ? "较首日持平" : signed(diff) + " " + deltaUnit;
+    const favorable = (index === 0 || index === 4) ? diff > 0 : diff < 0;
+    const change = element("span", "badge kpi-delta " + (diff ? favorable ? "focus" : "rose" : "neutral"), baseline);
+    change.title = "对比首个活跃日" + (firstActive >= 0 ? " " + days[firstActive].date : "");
+    if (index === 2) heading.title = "提交提示词后 15 秒内切离工作的比例 " + percent(data.escape_rate_15s);
+    card.append(heading, metric, element("p", "kpi-detail", detail), change, sparkline(series, selected, unit, name, index));
     return card;
   }));
 }
 
-function renderSankey(data) {
+function sparkline(values, selected, unit, name, index) {
+  const description = values.map((value, day) => shortDate(state.dates.days[day].date) + " " + number(value)).join("，");
+  const svg = svgChart(140, 36, name + "七日趋势（" + unit + "） " + description);
+  svg.classList.add("sparkline");
+  const defs = graphic("defs", {});
+  const color = "var(--tone)";
+  const fill = svgGradient(defs, "spark-" + index, [[color, .25], [color, 0]], true);
+  svg.append(defs, graphic("path", { d: "M 5 30 H 135 M 5 17 H 135", class: "spark-grid" }));
+  const max = peak(values);
+  const points = values.map((value, day) => Number.isFinite(value)
+    ? { x: 6 + 128 * day / Math.max(1, values.length - 1), y: 29 - value / max * 23 } : null);
+  const runs = [[]];
+  for (const point of points) {
+    if (point) runs.at(-1).push(point);
+    else if (runs.at(-1).length) runs.push([]);
+  }
+  for (const run of runs.filter(item => item.length)) {
+    svg.append(graphic("path", { d: area(run, 31), fill }),
+      graphic("path", { d: spline(run), class: "spark-line" }));
+    if (run.length === 1) {
+      svg.append(graphic("circle", { cx: run[0].x, cy: run[0].y, r: 1.5, fill: color }));
+    }
+  }
+  const point = points[selected];
+  if (point) {
+    svg.append(graphic("path", { d: "M " + point.x + " 2 V 32", class: "spark-tick" }),
+      graphic("circle", { cx: point.x, cy: point.y, r: 3.2, fill: color, class: "spark-point" }));
+  }
+  return svg;
+}
+
+function displayApp(app) {
+  return app === "X" ? "X / Twitter" : app;
+}
+
+function renderSankey(data, distractionOpens) {
   const root = $("sankey");
   const nodes = new Map(data.nodes.map(node => [node.id, { ...node, flow: 0 }]));
   const links = data.links.filter(link => link.count > 0 && nodes.get(link.source)?.side === "source"
     && nodes.get(link.target)?.side === "target");
+  let total = 0;
   for (const link of links) {
     nodes.get(link.source).flow += link.count;
     nodes.get(link.target).flow += link.count;
+    total += link.count;
   }
-  const total = links.reduce((sum, link) => sum + link.count, 0);
-  $("flow-total").textContent = total ? number(total) + " 次干扰切出" : "";
+  $("flow-total").textContent = total ? number(total) + " 次切出" : "";
   if (!total) {
     empty(root, "当日无干扰切出记录");
     return;
   }
 
-  const width = 590, height = 171, bandHeight = height - 29;
-  const left = 134, right = width - left;
-  const source = [...nodes.values()].filter(node => node.flow && node.side === "source");
-  const target = [...nodes.values()].filter(node => node.flow && node.side === "target");
-  const rows = Math.max(source.length, target.length);
-  const gap = Math.min(12, bandHeight / (2 * rows));
-  const scale = (bandHeight - (rows - 1) * gap) / Math.max(
-    ...[source, target].map(side => side.reduce((sum, node) => sum + Math.max(node.value || 0, node.flow), 0)),
-  );
-  const palette = ["var(--focus)", "var(--work)", "var(--purple)", "var(--amber)", "var(--rose)"];
-  for (const side of [source, target]) {
-    let y = 23;
+  const width = 644, left = 146, right = width - left, top = 26;
+  const sides = ["source", "target"].map(side => [...nodes.values()].filter(node => node.flow && node.side === side)
+    .sort((a, b) => b.flow - a.flow || a.label.localeCompare(b.label)));
+  const rows = Math.max(...sides.map(side => side.length));
+  const band = Math.max(204, rows * 34);
+  const scale = (band - rows * 22) / total;
+  for (const side of sides) {
+    const heights = side.map(node => 21 + node.flow * scale);
+    let y = top + (band - heights.reduce((sum, size) => sum + size + 5, -5)) / 2;
+    // Each label has a fixed hit area even when only one ribbon reaches its node.
+    y = Math.max(top, y);
     side.forEach((node, index) => {
+      node.height = heights[index];
       node.y = y;
-      node.offset = y;
-      node.height = Math.max(node.value || 0, node.flow) * scale;
-      node.color = palette[index % palette.length];
-      y += node.height + gap;
+      node.offset = y + 10.5;
+      node.color = appColors[node.label] || "var(--slate)";
+      y += node.height + 5;
     });
   }
-  const svg = svgChart(width, height, "从前序应用到干扰应用的切出流量");
-  const heading = { y: 11, class: "chart-label" };
-  svg.append(graphic("text", { ...heading, x: left - 9, "text-anchor": "end" }, "前序应用"),
-    graphic("text", { ...heading, x: right + 9 }, "干扰应用"));
+  const svg = svgChart(width, top + band + rows * 4, "从前序应用流向干扰应用的切出次数");
+  const defs = graphic("defs", {});
+  svg.append(defs, graphic("text", { x: 4, y: 15, class: "chart-label" }, "前序工作应用"),
+    graphic("text", { x: width - 4, y: 15, class: "chart-label", "text-anchor": "end" }, "干扰去向"));
 
-  for (const link of links) {
+  const ribbonGroups = [];
+  const nodeGroups = new Map();
+  const highlight = (indices, active) => {
+    svg.classList.toggle("flow-active", active);
+    const connected = new Set();
+    ribbonGroups.forEach((group, index) => {
+      const selected = active && indices.includes(index);
+      group.classList.toggle("linked", selected);
+      if (selected) {
+        connected.add(links[index].source);
+        connected.add(links[index].target);
+      }
+    });
+    for (const [id, group] of nodeGroups) group.classList.toggle("linked", connected.has(id));
+  };
+  const linkStats = link => "前序停留中位数 " + number(link.median_preceding_seconds)
+    + " 秒 · 占总逃避比例 " + percent(link.share_percent)
+    + "\nPrompt 提交后 ≤30s 触发 " + number(link.within_30s_of_prompt) + " 次";
+  links.forEach((link, index) => {
     const from = nodes.get(link.source), to = nodes.get(link.target);
     const start = from.offset, end = to.offset, thickness = link.count * scale;
     from.offset += thickness;
     to.offset += thickness;
-    const x0 = left, x1 = right, curve0 = (x0 + x1) / 2 - 32, curve1 = (x0 + x1) / 2 + 32;
+    const x0 = left, x1 = right, curve0 = (x0 + x1) / 2 - 42, curve1 = (x0 + x1) / 2 + 42;
     const path = [
       "M", x0, start, "C", curve0, start, curve1, end, x1, end, "L", x1, end + thickness,
       "C", curve1, end + thickness, curve0, start + thickness, x0, start + thickness, "Z",
     ].join(" ");
-    const ribbon = graphic("path", { d: path, class: "flow", fill: from.color, role: "img" });
-    tooltipFor(ribbon, from.label + " → " + to.label + " · " + number(link.count) + " 次 (" + percent(link.share_percent) + ")\n"
-      + "切出前中位停留 " + number(link.median_preceding_seconds) + " 秒\n"
-      + "提交后≤30 秒触发 " + number(link.within_30s_of_prompt) + " 次");
-    svg.append(ribbon);
-  }
+    const fill = svgGradient(defs, "flow-" + index, [[from.color, .78], [to.color, .78]]);
+    const group = graphic("g", { class: "flow", role: "img" });
+    group.append(graphic("path", { d: path, fill, stroke: fill, "stroke-width": .4 }));
+    if (index < 5) {
+      const y0 = start + thickness / 2, y1 = end + thickness / 2;
+      group.append(graphic("path", { d: "M " + [x0, y0, "C", curve0, y0, curve1, y1, x1, y1].join(" "),
+        class: "flow-particle", stroke: fill, style: "animation-delay:" + index * -.62 + "s" }));
+    }
+    tooltipFor(group, displayApp(from.label) + " → " + displayApp(to.label) + " · " + number(link.count)
+      + " 次\n" + linkStats(link), active => highlight([index], active));
+    ribbonGroups.push(group);
+    svg.append(group);
+  });
 
-  for (const node of [...source, ...target]) {
+  for (const node of sides.flat()) {
     const onLeft = node.side === "source";
-    const x = onLeft ? left - 5 : right;
-    const group = graphic("g", { role: "img" });
-    const name = String(node.label ?? node.id);
-    const label = [...name].length > 14 ? [...name].slice(0, 13).join("") + "…" : name;
-    group.append(graphic("rect", { x, y: node.y, width: 5, height: node.height, rx: 1.5, fill: node.color }),
-      graphic("text", { x: onLeft ? x - 5 : x + 10, y: node.y + node.height / 2, class: "node-label",
-        "dominant-baseline": "central", "text-anchor": onLeft ? "end" : "start" }, label));
-    const connected = links.filter(link => link.source === node.id || link.target === node.id);
-    tooltipFor(group, name + " · " + number(node.flow) + " 次\n" + connected.map(link =>
-      nodes.get(link.source).label + " → " + nodes.get(link.target).label + " · " + number(link.count)
-      + " 次 (" + percent(link.share_percent) + ") · 前序中位 " + number(link.median_preceding_seconds)
-      + " 秒 · 提交后≤30 秒 " + number(link.within_30s_of_prompt) + " 次").join("\n"));
+    const x = onLeft ? 4 : right + 6;
+    const center = node.y + node.height / 2;
+    const group = graphic("g", { class: "flow-node", role: "img", style: "--node:" + node.color });
+    const name = displayApp(node.label);
+    const label = [...name].length > 16 ? [...name].slice(0, 15).join("") + "…" : name;
+    const mark = node.label === "T3 Code" ? "T3" : [...name][0];
+    const share = node.flow / (distractionOpens || total) * 100;
+    group.append(graphic("rect", { x, y: center - 14, width: 136, height: 28, rx: 6, class: "node-card" }),
+      graphic("rect", { x: onLeft ? left - 4 : right, y: node.y + 10.5, width: 4,
+        height: node.flow * scale, rx: 2, fill: node.color }),
+      graphic("rect", { x: x + 6, y: center - 9, width: 19, height: 18, rx: 4, class: "node-icon" }),
+      graphic("text", { x: x + 15.5, y: center + 3.4, "text-anchor": "middle", class: "node-mark" }, mark),
+      graphic("text", { x: x + 30, y: center + 3.7, class: "node-label" }, label),
+      graphic("rect", { x: x + 95, y: center - 8, width: 18, height: 16, rx: 4, class: "node-count" }),
+      graphic("text", { x: x + 104, y: center + 3.1, "text-anchor": "middle", class: "node-number" }, number(node.flow, 0)),
+      graphic("text", { x: x + 132, y: center + 3.1, "text-anchor": "end", class: "node-share" }, number(share, 0) + "%"));
+    const indices = links.map((link, index) => link.source === node.id || link.target === node.id ? index : -1)
+      .filter(index => index >= 0);
+    tooltipFor(group, name + " · " + node.flow + " 次（" + percent(share) + "）\n" + indices.map(index => {
+      const link = links[index];
+      return displayApp(nodes.get(onLeft ? link.target : link.source).label) + " · " + link.count + " 次\n" + linkStats(link);
+    }).join("\n"), active => highlight(indices, active));
+    nodeGroups.set(node.id, group);
     svg.append(group);
   }
   root.replaceChildren(svg);
 }
 
 function chartLimit(maximum) {
-  const unit = 10 ** Math.floor(Math.log10(maximum));
-  return Math.ceil(maximum / unit * 2) / 2 * unit;
+  const rawStep = Math.max(1, maximum / 3);
+  const unit = 10 ** Math.floor(Math.log10(rawStep));
+  return [1, 2, 2.5, 5, 10].find(step => step * unit >= rawStep) * unit * 3;
 }
 
 function renderTrend(days, selectedDate) {
   const root = $("trend");
-  const selected = days.find(item => item.date === selectedDate);
-  $("trend-saves").textContent = selected ? shortDate(selected.date) + " · Esc 挽回 " + number(selected.guard_esc_saves) + " 次" : "";
+  const selected = days.find(day => day.date === selectedDate);
+  $("trend-saves").textContent = selected?.guard_esc_saves ? "🛡 " + number(selected.guard_esc_saves) + " 次挽回" : "";
   if (!days.length) {
     empty(root, "暂无趋势数据");
     return;
   }
-  const width = 540, height = 135, left = 33, right = 28, top = 8, bottom = 112;
-  const step = (width - left - right) / days.length;
+  const width = 560, height = 200, left = 32, right = 531, top = 27, bottom = 144;
+  const step = (right - left) / days.length;
   const maxFocus = chartLimit(peak(days.map(day => day.deep_focus_minutes)));
   const maxOpens = chartLimit(peak(days.map(day => day.distraction_opens)));
-  const svg = svgChart(width, height, "七天深水区时长和干扰打开次数");
+  const maxGuard = peak(days.map(day => day.guard_esc_saves));
+  const firstGuard = days.findIndex(day => day.guard_esc_saves > 0);
+  const milestone = left + step * firstGuard;
+  const svg = svgChart(width, height, "7 日干预趋势，选择数据点可切换日期");
+  const defs = graphic("defs", {});
+  const fill = svgGradient(defs, "trend-focus", [["var(--focus)", .39], ["var(--focus)", .025]], true);
+  const guardFill = svgGradient(defs, "trend-shield", [["var(--cyan)", .85], ["var(--focus)", .34]], true);
+  svg.append(defs);
+  const points = days.map((day, index) => {
+    const x = left + (index + .5) * step;
+    return {
+      day, x,
+      focus: { x, y: bottom - day.deep_focus_minutes / maxFocus * (bottom - top) },
+      opens: { x, y: bottom - day.distraction_opens / maxOpens * (bottom - top) },
+    };
+  });
+  const selectedPoint = points.find(point => point.day.date === selectedDate);
+  if (selectedPoint) svg.append(graphic("rect", { x: selectedPoint.x - step * .40, y: top - 3,
+    width: step * .8, height: height - top, rx: 7, class: "trend-selected" }));
   for (const fraction of [0, 1 / 3, 2 / 3, 1]) {
     const y = bottom - fraction * (bottom - top);
-    svg.append(graphic("line", { x1: left, y1: y, x2: width - right, y2: y, class: "svg-grid" }),
-      graphic("text", { x: left - 6, y: y + 3, "text-anchor": "end", class: "chart-label" }, number(fraction * maxFocus)),
-      graphic("text", { x: width - right + 5, y: y + 3, class: "chart-label" }, number(fraction * maxOpens)));
+    svg.append(graphic("line", { x1: left, y1: y, x2: right, y2: y, class: "svg-grid" }),
+      graphic("text", { x: left - 7, y: y + 3, "text-anchor": "end", class: "axis-focus" }, number(fraction * maxFocus, 0)),
+      graphic("text", { x: right + 7, y: y + 3, class: "axis-rose" }, number(fraction * maxOpens, 0)));
   }
-  const points = days.map((day, index) => ({
-    day,
-    x: left + (index + .5) * step,
-    bar: day.deep_focus_minutes / maxFocus * (bottom - top),
-    y: bottom - day.distraction_opens / maxOpens * (bottom - top),
-    selected: day.date === selectedDate,
-  }));
+  const focus = points.map(point => point.focus), opens = points.map(point => point.opens);
+  svg.append(graphic("path", { d: area(focus, bottom), fill }),
+    graphic("path", { d: spline(focus), class: "trend-line focus-line" }),
+    graphic("path", { d: spline(opens), class: "trend-line rose-line" }));
+  if (firstGuard >= 0) {
+    const labelX = cap(milestone - 9, left, width - 154);
+    svg.append(graphic("line", { x1: milestone, x2: milestone, y1: 18, y2: 183, class: "trend-milestone" }),
+      graphic("rect", { x: labelX, y: 0, width: 144, height: 18, rx: 5, class: "milestone-label" }),
+      graphic("text", { x: labelX + 72, y: 12.3, "text-anchor": "middle", class: "milestone-text" },
+        state.dates.mode === "demo" ? "🛡 启用 2.5s 微摩擦网关" : "🛡 首次记录 Esc 挽回"));
+  }
+
   for (const point of points) {
-    if (point.selected) svg.append(graphic("rect", { x: point.x - step * .37, y: top, width: step * .74,
-      height: bottom - top, rx: 6, fill: "var(--focus)", opacity: .09 }));
-    svg.append(graphic("rect", { x: point.x - step * .19, y: bottom - point.bar,
-      width: step * .38, height: point.bar, rx: 3, fill: "var(--focus)", opacity: point.selected ? 1 : .55 }));
-  }
-  svg.append(graphic("polyline", { points: points.map(point => point.x + "," + point.y).join(" "),
-    fill: "none", stroke: "var(--amber)", "stroke-width": 2, "stroke-linejoin": "round" }));
-  for (const { day, x, y, selected: active } of points) {
-    const group = graphic("g", { role: "button", "aria-pressed": active });
-    group.append(graphic("rect", { x: x - step / 2, y: 0, width: step, height, fill: "transparent" }),
-      graphic("circle", { cx: x, cy: y, r: active ? 4.8 : 3.8, fill: "var(--amber)", stroke: "var(--panel)", "stroke-width": 1.6 }),
-      graphic("text", { x, y: 130, "text-anchor": "middle", class: active ? "selected-label" : "chart-label" }, shortDate(day.date)));
+    const { day, x } = point;
+    const active = day.date === selectedDate;
+    const group = graphic("g", { class: "trend-point", role: "button", "aria-pressed": active });
+    group.append(graphic("rect", { x: x - step / 2, y: 20, width: step, height: height - 20, fill: "transparent" }),
+      graphic("circle", { cx: x, cy: point.focus.y, r: active ? 4.4 : 3.2, class: "trend-focus-dot" }),
+      graphic("circle", { cx: x, cy: point.opens.y, r: active ? 4.4 : 3.2, class: "trend-open-dot" }),
+      graphic("text", { x, y: 195, "text-anchor": "middle", class: active ? "selected-label" : "chart-label" }, shortDate(day.date)));
+    if (day.guard_esc_saves) {
+      const barHeight = 21 * day.guard_esc_saves / maxGuard;
+      group.append(graphic("rect", { x: x - 8, y: 181 - barHeight, width: 16, height: barHeight, rx: 3, fill: guardFill }),
+        graphic("text", { x: x + 12, y: 179, class: "guard-count" }, number(day.guard_esc_saves, 0)));
+    }
     tooltipFor(group, day.date + "\n深水区 " + number(day.deep_focus_minutes) + " 分钟 · 干扰打开 "
       + number(day.distraction_opens) + " 次\nEsc 挽回 " + number(day.guard_esc_saves) + " 次");
-    group.addEventListener("click", () => selectDate(day.date));
+    const select = () => selectDate(day.date, true);
+    group.addEventListener("click", select);
     group.addEventListener("keydown", event => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        selectDate(day.date);
+        select();
       }
     });
     svg.append(group);
@@ -327,6 +607,8 @@ function closePopover(restoreFocus = false) {
 async function updateAnnotation(payload, remove, source) {
   if (state.loading || state.saving) return;
   const date = state.day.date;
+  const timeline = $("timeline");
+  const start = timeline.querySelector('[aria-expanded="true"]')?.dataset.start;
   state.saving = true;
   $("refresh").disabled = true;
   source.disabled = true;
@@ -334,9 +616,12 @@ async function updateAnnotation(payload, remove, source) {
   try {
     await api("/api/annotations" + (remove ? "/delete" : ""), payload);
     saved = true;
-    const loaded = await load(date, true, true);
-    if (loaded) feedback(remove ? "已取消线下标记。" : "已标为线下讨论 / 会议。");
-    else feedback("线下标记已更新。读取新结果失败，请刷新。", true);
+    const loaded = await load(date, true);
+    if (loaded) {
+      feedback(remove ? "已移除线下标记。" : "已标为线下讨论 / 会议。");
+      const segment = start && timeline.querySelector('[data-start="' + start + '"]');
+      (segment || timeline).focus({ preventScroll: true });
+    } else feedback("线下标记已更新。读取新结果失败，请刷新。", true);
   } catch (error) {
     feedback("更新线下标记失败。" + (error.message ? " " + error.message : ""), true);
   } finally {
@@ -347,6 +632,10 @@ async function updateAnnotation(payload, remove, source) {
   }
 }
 
+function duration(seconds) {
+  return seconds < 60 ? number(seconds) + " 秒" : number(seconds / 60) + " 分钟";
+}
+
 function openSegment(segment, selected) {
   const wasOpen = selected.getAttribute("aria-expanded") === "true";
   closePopover();
@@ -355,7 +644,7 @@ function openSegment(segment, selected) {
   selected.setAttribute("aria-expanded", "true");
   const info = element("div", "popover-info");
   info.append(element("strong", "", segment.start_label + " – " + segment.end_label),
-    element("p", "", [kinds[segment.kind], segment.app, segment.title, number(segment.duration_seconds) + " 秒"].filter(Boolean).join(" · ")));
+    element("p", "", [kinds[segment.kind], displayApp(segment.app), segment.title, duration(segment.duration_seconds)].filter(Boolean).join(" · ")));
   const popover = $("segment-popover");
   popover.append(info);
   const remove = segment.annotation_id != null;
@@ -368,23 +657,79 @@ function openSegment(segment, selected) {
     label.append(note);
     popover.append(label);
   }
-  const submit = button(remove ? "取消线下标记" : "标为线下讨论/会议", "primary", () => {
+  const submit = button(remove ? "移除线下标记" : "标为线下讨论 / 会议", "primary", () => {
     const payload = remove ? { id: segment.annotation_id }
       : { date: state.day.date, start: segment.start, end: segment.end, note: note.value.trim() || "线下讨论 / 会议" };
     updateAnnotation(payload, remove, submit);
   });
   popover.append(submit, button("关闭", "", () => closePopover(true)));
   popover.hidden = false;
-  submit.focus();
+  submit.focus({ preventScroll: true });
 }
 
 function pinType(pin) {
-  if (pin.phase === "thinking_start" || /prompt/i.test(pin.event)) return ["▲", "prompt", "提交"];
-  if (pin.phase === "blocked_waiting" || /permission|notification/i.test(pin.event)) return ["◆", "permission", "等待"];
-  return ["●", "turn", pin.phase === "session_start" ? "会话开始" : "结束"];
+  if (pin.phase === "thinking_start") return ["▲", "prompt", "提交思考"];
+  if (pin.phase === "blocked_waiting") return ["◆", "permission", "权限阻塞"];
+  return ["●", "turn", "回合完成"];
 }
 
-function renderTimeline(data) {
+function waveSamples(segments, hourly, start, end) {
+  const count = cap(Math.ceil((end - start) / 240), 12, 120);
+  const step = (end - start) / count;
+  const byHour = new Map(hourly.map(row => [Number(row.hour), row]));
+  const samples = Array.from({ length: count }, (_, index) => {
+    const mid = start + (index + .5) * step;
+    return { x: (index + .5) / count * 1000, rate: 0,
+      warning: byHour.get(new Date(mid * 1000).getHours())?.oom_warning, burst: false };
+  });
+  for (const segment of segments) {
+    const first = Math.max(start, segment.start);
+    const last = Math.min(end, segment.end);
+    if (last <= first || !segment.switches) continue;
+    const firstBin = Math.floor((first - start) / step);
+    if (segment.switches === 1) {
+      samples[firstBin].rate += 240 / step;
+      continue;
+    }
+    const lastBin = Math.min(count - 1, Math.ceil((last - start) / step) - 1);
+    for (let index = firstBin; index <= lastBin; index++) {
+      const overlap = Math.min(last, start + (index + 1) * step) - Math.max(first, start + index * step);
+      if (overlap <= 0) continue;
+      samples[index].rate += segment.switches * overlap / (segment.end - segment.start) * 240 / step;
+      if (segment.kind === "thrashing_burst") samples[index].burst = true;
+    }
+  }
+  return samples;
+}
+
+function timelineWave(samples) {
+  const svg = svgChart(1000, 58, "活跃跨度内每 4 分钟的切换密度");
+  svg.setAttribute("preserveAspectRatio", "none");
+  const defs = graphic("defs", {});
+  const fill = svgGradient(defs, "wave-fill", [["var(--cyan)", .5], ["var(--cyan)", .01]], true);
+  const warm = svgGradient(defs, "wave-hot", [["var(--rose)", .64], ["var(--amber)", .04]], true);
+  const clip = graphic("clipPath", { id: "wave-warm-regions" });
+  const bin = 1000 / samples.length;
+  const max = peak(samples.map(sample => sample.rate));
+  const points = samples.map(sample => ({ x: sample.x, y: 53 - sample.rate / max * 44 }));
+  points.unshift({ x: 0, y: points[0].y });
+  points.push({ x: 1000, y: points.at(-1).y });
+  samples.forEach((sample, index) => {
+    if (sample.warning || sample.burst && sample.rate >= 4) {
+      clip.append(graphic("rect", { x: index * bin, y: 0, width: bin + .1, height: 58 }));
+    }
+  });
+  defs.append(clip);
+  const path = area(points, 58), line = spline(points);
+  svg.append(defs,
+    graphic("path", { d: "M 0 15 H 1000 M 0 35 H 1000 M 0 54 H 1000", class: "wave-grid" }),
+    graphic("path", { d: path, fill }), graphic("path", { d: line, class: "wave-line" }),
+    graphic("path", { d: path, fill: warm, "clip-path": "url(#wave-warm-regions)" }),
+    graphic("path", { d: line, class: "wave-line warm-line", "clip-path": "url(#wave-warm-regions)" }));
+  return svg;
+}
+
+function renderTimeline(data, hourly) {
   closePopover();
   const root = $("timeline");
   const annotations = $("annotations");
@@ -393,70 +738,142 @@ function renderTimeline(data) {
     const chip = element("span", "annotation");
     const label = item.start_label + " – " + item.end_label + (item.note ? " · " + item.note : "");
     const remove = button("×", "", () => updateAnnotation({ id: item.id }, true, remove));
-    remove.setAttribute("aria-label", "取消线下标记 " + label);
-    chip.append(element("span", "", label), remove);
+    remove.setAttribute("aria-label", "移除线下标记 " + label);
+    chip.append(icon("purple"), element("span", "", label), remove);
     return chip;
   }));
+
   let start = data.active_span_start, end = data.active_span_end;
-  if (!(end > start) && (data.agent_pins.length || data.segments.length)) {
-    start = data.day_start_epoch;
-    end = data.day_end_epoch;
+  if (data.agent_pins.length) {
+    if (!(end > start)) {
+      start = Math.max(data.day_start_epoch, data.agent_pins[0].timestamp - 120);
+      end = Math.min(data.day_end_epoch, data.agent_pins.at(-1).timestamp + 120);
+    } else {
+      start = Math.min(start, data.agent_pins[0].timestamp);
+      end = Math.max(end, data.agent_pins.at(-1).timestamp);
+    }
   }
-  $("timeline-range").textContent = end > start ? time(start) + " – " + time(end) : "";
+  $("timeline-range").textContent = end > start ? time(start) + " – " + time(end) + " · 活跃跨度" : "";
   if (!(end > start)) {
     empty(root, "当天暂无活跃时段");
     return;
   }
-  const width = end - start;
-  const position = epoch => cap((epoch - start) / width * 100, 0, 100);
+  const span = end - start;
+  const position = epoch => cap((epoch - start) / span * 100, 0, 100);
+  const tracks = element("div", "tracks");
+  const wave = element("div", "timeline-track wave-track");
+  const samples = waveSamples(data.segments, hourly, start, end);
+  const waveLabel = element("span", "track-label", "切换密度");
+  waveLabel.append(element("small", "", "次 / 4 分钟"));
+  wave.append(waveLabel, timelineWave(samples));
+
   const segments = element("div", "timeline-track segment-track");
   segments.setAttribute("role", "group");
-  segments.setAttribute("aria-label", "注意力片段，选择片段可以编辑线下标记");
+  segments.setAttribute("aria-label", "注意力片段，选择片段可编辑线下标记");
+  segments.append(element("span", "track-label", "心流光谱"));
   for (const segment of data.segments) {
-    const left = position(segment.start);
-    const right = position(segment.end);
-    if (!(right > left)) continue;
+    const left = position(segment.start), right = position(segment.end);
+    if (right <= left) continue;
     const choice = button(null, "segment " + (kinds[segment.kind] ? segment.kind : "normal_work"));
+    choice.dataset.start = segment.start;
     choice.style.left = left + "%";
     choice.style.width = (right - left) + "%";
+    if (right - left > 4.5 && segment.kind === "deep_focus") {
+      choice.append(element("span", "segment-duration", number(segment.duration_seconds / 60, 0) + "m"));
+    }
     choice.setAttribute("aria-controls", "segment-popover");
     choice.setAttribute("aria-expanded", "false");
     tooltipFor(choice, segment.start_label + " – " + segment.end_label + " · " + (kinds[segment.kind] || "活动")
-      + "\n" + [segment.app, segment.title].filter(Boolean).join(" · ")
-      + "\n" + number(segment.duration_seconds) + " 秒 · " + number(segment.switches) + " 次切换");
+      + "\n" + [displayApp(segment.app), segment.title].filter(Boolean).join(" · ")
+      + "\n" + duration(segment.duration_seconds) + " · " + number(segment.switches) + " 次切换");
     choice.addEventListener("click", () => openSegment(segment, choice));
     segments.append(choice);
   }
 
   const pins = element("div", "timeline-track pin-track");
   pins.setAttribute("role", "group");
-  pins.setAttribute("aria-label", "Agent 事件");
-  const rowEnds = [-Infinity, -Infinity];
-  for (const pin of [...data.agent_pins].sort((a, b) => a.timestamp - b.timestamp)) {
-    if (pin.timestamp < start || pin.timestamp > end) continue;
-    const [shape, color, label] = pinType(pin);
+  pins.setAttribute("aria-label", "Agent 生命周期泳道");
+  const lanes = [...new Set(data.agent_pins.map(pin => pin.agent))];
+  if (!lanes.length) pins.append(element("span", "track-label", "暂无 Agent 事件"));
+  const laneHeight = 15;
+  if (lanes.length) pins.style.height = (lanes.length * laneHeight + 10) + "px";
+  lanes.forEach((name, index) => {
+    const lane = element("div", "agent-lane");
+    lane.style.top = (12 + index * laneHeight) + "px";
+    lane.style.setProperty("--agent", appColors[name] || "var(--slate)");
+    lane.append(element("span", "agent-lane-name", name));
+    pins.append(lane);
+  });
+  const starts = new Map();
+  const markers = [];
+  for (const pin of data.agent_pins) {
     const x = position(pin.timestamp);
-    const row = rowEnds[0] + 1.8 <= x || rowEnds[0] <= rowEnds[1] ? 0 : 1;
-    rowEnds[row] = x;
+    const y = 12 + lanes.indexOf(pin.agent) * laneHeight;
+    const key = pin.agent + "\n" + pin.project;
+    if (pin.phase === "thinking_start") starts.set(key, x);
+    if (pin.phase === "turn_end" && starts.has(key)) {
+      const from = starts.get(key);
+      starts.delete(key);
+      if (x > from) {
+        const span = element("span", "agent-span");
+        span.style.left = from + "%";
+        span.style.width = (x - from) + "%";
+        span.style.top = y + "px";
+        span.style.setProperty("--agent", appColors[pin.agent] || "var(--cyan)");
+        pins.append(span);
+      }
+    }
+    const [shape, color, label] = pinType(pin);
     const marker = button(shape, "pin " + color);
     marker.style.left = x + "%";
-    marker.style.top = (row * 16 + 1) + "px";
+    marker.style.top = y + "px";
     tooltipFor(marker, [pin.time_label, pin.agent, label, pin.event, pin.project].filter(Boolean).join(" · "));
-    pins.append(marker);
+    markers.push(marker);
   }
+  pins.append(...markers);
+
   const axis = element("div", "axis");
-  for (let index = 0; index <= 6; index++) {
-    const tick = element("time", "", time(start + width * index / 6));
-    tick.style.left = (100 * index / 6) + "%";
+  const guides = element("div", "track-guides");
+  guides.setAttribute("aria-hidden", "true");
+  for (let index = 0; index <= 8; index++) {
+    const tick = element("time", "", time(start + span * index / 8));
+    const line = element("i");
+    tick.style.left = line.style.left = (100 * index / 8) + "%";
     axis.append(tick);
+    guides.append(line);
   }
-  root.replaceChildren(pins, segments, axis);
+  const cursor = element("div", "time-cursor");
+  const cursorTime = element("span");
+  cursor.setAttribute("aria-hidden", "true");
+  cursor.hidden = true;
+  cursor.append(cursorTime);
+  tracks.append(guides, wave, segments, pins, axis, cursor);
+  tracks.addEventListener("pointermove", event => {
+    const bounds = tracks.getBoundingClientRect();
+    const fraction = cap((event.clientX - bounds.left) / bounds.width, 0, 1);
+    const clockText = time(start + fraction * span);
+    cursor.hidden = false;
+    cursor.style.left = (fraction * 100) + "%";
+    cursor.classList.toggle("align-left", fraction < .05);
+    cursor.classList.toggle("align-right", fraction > .95);
+    cursorTime.textContent = clockText;
+    if (wave.contains(event.target)) {
+      const sample = samples[Math.min(samples.length - 1, Math.floor(fraction * samples.length))];
+      showTooltip(clockText + (sample.warning ? " · ⚠ 过载小时" : "")
+        + "\n切换密度 " + number(sample.rate) + " 次 / 4 分钟", event.clientX + 14, event.clientY + 16);
+    }
+  });
+  wave.addEventListener("pointerleave", hideTooltip);
+  tracks.addEventListener("pointerleave", () => { cursor.hidden = true; hideTooltip(); });
+  root.replaceChildren(tracks);
 }
 
 function renderSessions(sessions) {
   const root = $("sessions");
+  const pollingCount = sessions.filter(session => session.over_polling).length;
+  $("session-total").textContent = sessions.length ? sessions.length + " 条会话 · " + pollingCount + " 条高频轮询" : "";
   if (!sessions.length) {
-    const cell = element("td", "", "当天暂无 AI 会话记录");
+    const cell = element("td", "empty-cell", "当天暂无 AI 会话记录");
     cell.colSpan = 5;
     const row = element("tr");
     row.append(cell);
@@ -464,8 +881,19 @@ function renderSessions(sessions) {
     return;
   }
   root.replaceChildren(...sessions.map(session => {
-    const row = element("tr");
-    row.append(element("td", "", session.host), element("td", "", session.task));
+    const row = element("tr", session.over_polling ? "session-hot" : "");
+    const host = element("td");
+    const hostLabel = element("span", "host-pill", session.host);
+    hostLabel.style.setProperty("--host", appColors[session.host] || "var(--slate)");
+    host.append(hostLabel);
+    const task = element("td", "session-task");
+    const divider = session.task.indexOf(" / ");
+    if (divider >= 0) {
+      task.append(element("span", "repo-tag", session.task.slice(0, divider)),
+        element("span", "task-name", session.task.slice(divider + 3)));
+    } else {
+      task.textContent = session.task;
+    }
     const minutes = element("td", "session-minutes", number(session.active_minutes));
     const bar = element("div", "session-bar");
     bar.title = percent(session.share_percent) + " 的会话活跃时长";
@@ -473,9 +901,12 @@ function renderSessions(sessions) {
     fill.style.width = cap(session.share_percent || 0, 0, 100) + "%";
     bar.append(fill);
     minutes.append(bar);
-    const dwell = element("td", "", number(session.avg_dwell_seconds) + " 秒");
-    if (session.over_polling) dwell.append(element("span", "polling", "⚠ 高频轮询"));
-    row.append(minutes, element("td", "", number(session.segments)), dwell);
+    const dwell = element("td");
+    const badge = element("span", "badge session-status " + (session.over_polling ? "rose polling" : "focus"),
+      session.over_polling ? "⚠ 高频轮询" : "● 心流稳态");
+    if (session.over_polling) badge.title = "打地鼠轮询 · 至少 5 段，平均停留少于 15 秒";
+    dwell.append(badge, element("span", "session-dwell", number(session.avg_dwell_seconds) + "s/次"));
+    row.append(host, task, minutes, element("td", "session-visits", number(session.segments, 0)), dwell);
     return row;
   }));
 }
@@ -483,32 +914,41 @@ function renderSessions(sessions) {
 function renderHourly(rows) {
   const root = $("hourly");
   const chart = element("div", "heat");
-  const maxSwitch = peak(rows.map(row => row.switches));
+  const maxFlash = peak(rows.map(row => row.flashes));
   const hours = new Map(rows.map(row => [Number(row.hour), row]));
   for (let hour = 0; hour < 24; hour++) {
     const row = hours.get(hour);
-    const cell = button(row?.oom_warning ? "◆" : "");
-    const label = String(hour).padStart(2, "0") + ":00";
-    if (row) {
-      if (row.switches > 0) {
-        const intensity = Math.round(12 + 61 * row.switches / maxSwitch);
-        cell.style.background = "color-mix(in srgb, var(--amber) " + intensity + "%, var(--shade))";
-      }
-      tooltipFor(cell, label + (row.oom_warning ? " · 过载提醒" : "") + "\n切换 " + number(row.switches)
-        + " 次 · 闪切 " + number(row.flashes) + " 次\n干扰打开 " + number(row.distraction_opens)
-        + " 次 · 深水区 " + number(row.deep_minutes) + " 分钟");
-    } else {
-      tooltipFor(cell, label + " · 暂无数据");
-    }
+    const label = String(hour).padStart(2, "0");
+    const cell = button(null, "hour" + (row?.oom_warning ? " oom" : ""));
+    cell.style.setProperty("--deep", ((row?.deep_minutes || 0) / 60 * 100) + "%");
+    cell.style.setProperty("--flash", ((row?.flashes || 0) / maxFlash * 100) + "%");
+    cell.append(element("span", "heat-top"), element("span", "heat-bottom"), element("span", "heat-hour", label));
+    if (row?.oom_warning) cell.append(element("span", "heat-oom", "⚠"));
+    tooltipFor(cell, label + ":00" + (row?.oom_warning ? " · 过载提醒" : "") + "\n深水区 " + number(row?.deep_minutes || 0)
+      + " 分钟 · 闪切 " + number(row?.flashes || 0) + " 次\n切换 " + number(row?.switches || 0)
+      + " 次 · 干扰打开 " + number(row?.distraction_opens || 0) + " 次");
     chart.append(cell);
   }
-  const axis = element("div", "heat-axis");
-  for (const hour of ["00:00", "06:00", "12:00", "18:00", "23:00"]) axis.append(element("span", "", hour));
-  root.replaceChildren(chart, axis);
+  root.replaceChildren(chart);
+}
+
+function renderShield(data) {
+  const saves = data.guard_esc_saves || 0, allowed = data.guard_allowed || 0;
+  const rate = saves + allowed ? Math.round(saves / (saves + allowed) * 100) : null;
+  const svg = svgChart(56, 56, "Esc 拦截率 " + percent(rate));
+  svg.append(graphic("circle", { cx: 28, cy: 28, r: 23, class: "shield-rail" }),
+    graphic("circle", { cx: 28, cy: 28, r: 23, pathLength: 100, class: "shield-arc",
+      "stroke-dasharray": (rate || 0) + " 100", transform: "rotate(-90 28 28)" }),
+    graphic("text", { x: 28, y: 32, "text-anchor": "middle", class: "shield-value" }, percent(rate)));
+  const detail = element("div", "shield-detail");
+  detail.append(element("h3", "", "微摩擦护盾拦截率"),
+    element("p", "", rate == null ? "当天无护盾决策" : "Esc 挽回 " + saves + " 次 · 确认放行 " + allowed + " 次"));
+  $("shield").replaceChildren(svg, detail);
 }
 
 function renderLag(rows) {
   const root = $("lag");
+  $("lag-count").textContent = rows.length ? rows.length + " 段" : "";
   if (!rows.length) {
     empty(root, "当天暂无 Agent 返回延迟记录");
     return;
@@ -516,9 +956,11 @@ function renderLag(rows) {
   root.replaceChildren(...rows.map(item => {
     const row = element("div", "lag-row");
     const info = element("div");
-    info.append(element("strong", "", item.agent), element("p", "", [item.event, item.foreground_app].filter(Boolean).join(" · ")));
-    const tag = element("span", "lag-tag" + (/线下|业务|offline/i.test(item.attribution) ? " offline" : ""), item.attribution);
-    tag.append(element("small", "", number(item.lag_seconds) + " 秒"));
+    info.append(element("strong", "", item.agent),
+      element("p", "", [item.event, displayApp(item.foreground_app)].filter(Boolean).join(" · ")));
+    const tag = element("span", "lag-tag");
+    tag.append(element("span", "badge " + (/线下|业务|offline/i.test(item.attribution) ? "purple" : "rose"), item.attribution),
+      element("small", "", duration(item.lag_seconds)));
     row.append(element("time", "", item.time_label), info, tag);
     return row;
   }));
@@ -528,13 +970,15 @@ function render() {
   hideTooltip();
   renderDates();
   const day = state.day;
-  $("diagnosis").textContent = day?.diagnosis || "暂无可用的当日数据。";
+  const days = state.dates.days;
+  renderHero(day, days.find(item => item.date === day?.date), days.find(item => item.active_minutes > 0));
   renderKpis(day?.kpis || {});
-  renderSankey(day?.sankey || { nodes: [], links: [] });
-  renderTrend(state.dates.days, day?.date);
-  renderTimeline(day?.timeline || { segments: [], agent_pins: [], annotations: [] });
+  renderSankey(day?.sankey || { nodes: [], links: [] }, day?.kpis.distraction_opens);
+  renderTrend(days, day?.date);
+  renderTimeline(day?.timeline || { segments: [], agent_pins: [], annotations: [] }, day?.hourly || []);
   renderSessions(day?.ai_sessions || []);
   renderHourly(day?.hourly || []);
+  renderShield(day?.kpis || {});
   renderLag(day?.lag_episodes || []);
 }
 
@@ -565,6 +1009,15 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
     if (!$("segment-popover").hidden) closePopover(true);
     hideTooltip();
+  }
+  if (!["ArrowLeft", "ArrowRight"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey
+      || event.shiftKey || event.target.closest("input, textarea, select, [contenteditable]")) return;
+  const days = state.dates?.days || [];
+  const index = days.findIndex(day => day.date === state.day?.date);
+  const next = days[index + (event.key === "ArrowLeft" ? -1 : 1)];
+  if (next) {
+    event.preventDefault();
+    selectDate(next.date, $("dates").contains(document.activeElement));
   }
 });
 load(null, true);
