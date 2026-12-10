@@ -443,6 +443,7 @@ function renderKpis(data) {
   const switchDetail = percent(data.micro_switch_ratio) + " 停留 <15s"
     + (data.co_work_minutes ? " · 联调 " + number(data.co_work_minutes) + "m" : "");
   const shieldDetail = "Esc/超时挽回 · " + number(data.guard_allowed, 0) + " 次放行"
+    + (data.guard_work_chats ? "（含工作沟通 " + number(data.guard_work_chats, 0) + " 次）" : "")
     + (data.guard_nudges ? " · 召回 " + number(data.guard_nudges, 0) + " 次" : "");
   const cards = [
     ["深水区心流", "focus", "分钟", focusDetail, "分钟", 1],
@@ -1243,8 +1244,9 @@ function renderShield(data) {
       "stroke-dasharray": (rate || 0) + " 100", transform: "rotate(-90 28 28)" }),
     graphic("text", { x: 28, y: 32, "text-anchor": "middle", class: "shield-value" }, percent(rate)));
   const detail = element("div", "shield-detail");
+  const workChatNote = data.guard_work_chats ? "（含工作沟通 " + data.guard_work_chats + " 次）" : "";
   detail.append(element("h3", "", "微摩擦护盾拦截率"),
-    element("p", "", rate == null ? "当天无护盾决策" : "Esc 挽回 " + saves + " 次 · 确认放行 " + allowed + " 次"));
+    element("p", "", rate == null ? "当天无护盾决策" : "Esc 挽回 " + saves + " 次 · 确认放行 " + allowed + " 次" + workChatNote));
   $("shield").replaceChildren(svg, detail);
 }
 

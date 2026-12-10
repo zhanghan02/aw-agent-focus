@@ -19,7 +19,10 @@ DEFAULT_DATA_DIR = Path(os.environ.get("AW_FOCUS_DATA_DIR") or (Path.home() / ".
 MUTEX_NAME = r"Local\AW_AgentFocus_Guard_Singleton"
 STOP_NAME = r"Local\AW_AgentFocus_Guard_Stop"
 DEFAULT_APPS = "weixin.exe,wechat.exe,wechatappex.exe,telegram.exe,discord.exe"
-DEFAULT_GRACE_SECONDS = 25.0
+DEFAULT_DEBOUNCE_SECONDS = 4.0
+DEFAULT_GRACE_SECONDS = 90.0
+DEFAULT_WORK_CHAT_SECONDS = 900.0
+DEFAULT_WORK_CHAT_IDLE_SECONDS = 300.0
 DEFAULT_CONFIRM_SECONDS = 8.0
 BACKOFF_STEPS = (0.0, 1.5, 3.5, 5.5)
 
@@ -48,6 +51,7 @@ RDW_ALLOWED_REFRESH = 0x0085
 VK_ESCAPE = 0x1B
 VK_SHIFT = 0x10
 VK_F9 = 0x78
+VK_F10 = 0x79
 
 
 def resolve_data_dir(explicit=None):
@@ -186,14 +190,16 @@ class Friction:
             return f"🔒 深水区硬锁进行中（剩余 {mins:02d}:{secs:02d}）· 自动退回专注窗口"
         if self.circuit_breaker:
             return (f"⚠ 过去 10 分钟切换 {self.switches} 次、点开干扰 {self.distraction_opens} 次"
-                    "（大脑过载信号），建议按 Esc 收起休息")
+                    f" · 冷却 {self.seconds:g} 秒后确认")
         suffix = f"（连续放行退避 #{self.backoff_level + 1}）" if self.backoff_level > 0 else ""
-        return f"切屏微摩擦{suffix} · 冷却 {self.seconds:g} 秒后需主动确认放行"
+        return f"切屏微摩擦{suffix} · 冷却 {self.seconds:g} 秒后选择放行方式"
 
 
 class FrictionPolicy:
-    def __init__(self, grace_seconds=DEFAULT_GRACE_SECONDS, debounce_seconds=2.5, thrash_switches=40,
-                 thrash_opens=5, window_seconds=600, apps=None, backoff=True):
+    def __init__(self, grace_seconds=DEFAULT_GRACE_SECONDS, debounce_seconds=DEFAULT_DEBOUNCE_SECONDS,
+                 thrash_switches=40, thrash_opens=5, window_seconds=600, apps=None, backoff=False,
+                 work_chat_seconds=DEFAULT_WORK_CHAT_SECONDS,
+                 work_chat_idle_seconds=DEFAULT_WORK_CHAT_IDLE_SECONDS):
         self.apps = parse_apps(DEFAULT_APPS) if apps is None else parse_apps(apps)
         self.grace_seconds = grace_seconds
         self.debounce_seconds = debounce_seconds
@@ -201,6 +207,8 @@ class FrictionPolicy:
         self.thrash_opens = thrash_opens
         self.window_seconds = window_seconds
         self.backoff = backoff
+        self.work_chat_seconds = work_chat_seconds
+        self.work_chat_idle_seconds = work_chat_idle_seconds
         self.previous_app = None
         self.switches = deque()
         self.distraction_opens = deque()
@@ -208,21 +216,30 @@ class FrictionPolicy:
         self.outcomes = deque()
         self.unlocked = False
         self.grace_until = float("-inf")
+        self.work_chat_until = float("-inf")
+        self.work_chat_idle_until = float("-inf")
 
     def _expire(self, now):
         for history in (self.switches, self.distraction_opens, self.allowed_history, self.outcomes):
             while history and history[0][0] < now - self.window_seconds:
                 history.popleft()
+        if now >= self.work_chat_until or now >= self.work_chat_idle_until:
+            self.work_chat_until = float("-inf")
+            self.work_chat_idle_until = float("-inf")
+
+    def is_work_chat_active(self, now):
+        self._expire(now)
+        return now < self.work_chat_until and now < self.work_chat_idle_until
 
     def is_in_grace(self, now):
         self._expire(now)
-        return self.unlocked and now < self.grace_until
+        return (self.unlocked and now < self.grace_until) or self.is_work_chat_active(now)
 
     def current_delay(self, circuit):
         level = min(len(self.allowed_history), len(BACKOFF_STEPS) - 1) if self.backoff else 0
         delay = round(self.debounce_seconds + (BACKOFF_STEPS[level] if self.backoff else 0.0), 1)
-        if circuit:
-            delay = max(delay, 5.0 if not self.backoff else 8.0)
+        if circuit and self.backoff:
+            delay = max(delay, 8.0)
         return delay, level
 
     def observe(self, app, now, lock_remaining=0.0):
@@ -232,14 +249,24 @@ class FrictionPolicy:
         if lock_remaining > 0.5:
             self.unlocked = False
             self.grace_until = float("-inf")
-        if current in self.apps and self.previous_app in self.apps and self.unlocked and lock_remaining <= 0.5:
-            self.grace_until = now + self.grace_seconds
+            self.work_chat_until = float("-inf")
+            self.work_chat_idle_until = float("-inf")
+        if current in self.apps and lock_remaining <= 0.5:
+            if self.is_work_chat_active(now):
+                # Inside target app during 15m work-chat pass: keep idle timer suspended until leaving.
+                self.work_chat_idle_until = self.work_chat_until
+            if self.previous_app in self.apps and self.unlocked:
+                self.grace_until = now + self.grace_seconds
         if current == self.previous_app:
             return None
         previous = self.previous_app
         self.previous_app = current
-        if previous in self.apps and current not in self.apps and self.unlocked:
-            self.grace_until = now + self.grace_seconds
+        if previous in self.apps and current not in self.apps:
+            if self.unlocked:
+                self.grace_until = now + self.grace_seconds
+            if self.is_work_chat_active(now):
+                # Start 5-minute continuous-work auto-close timer upon leaving target app.
+                self.work_chat_idle_until = min(self.work_chat_until, now + self.work_chat_idle_seconds)
         if previous is not None:
             self.switches.append((now,))
         if current not in self.apps or previous in self.apps:
@@ -250,6 +277,9 @@ class FrictionPolicy:
                 2.2, len(self.switches), len(self.distraction_opens), False,
                 backoff_level=0, hard_locked=True, lock_remaining_seconds=lock_remaining,
             )
+        if self.is_work_chat_active(now):
+            self.work_chat_idle_until = self.work_chat_until
+            return None
         if self.unlocked and now < self.grace_until:
             self.grace_until = now + self.grace_seconds
             return None
@@ -264,7 +294,12 @@ class FrictionPolicy:
     def resolve(self, outcome, now):
         self._expire(now)
         self.outcomes.append((now, outcome))
-        if outcome == "allowed":
+        if outcome == "allowed_work_chat":
+            self.unlocked = True
+            self.grace_until = now + self.grace_seconds
+            self.work_chat_until = now + self.work_chat_seconds
+            self.work_chat_idle_until = self.work_chat_until
+        elif outcome == "allowed":
             self.unlocked = True
             self.grace_until = now + self.grace_seconds
             self.allowed_history.append((now,))
@@ -477,7 +512,9 @@ def run_windows(args, stop_event=None):
     user32, kernel32, hook_callback, wndproc_callback = win32()
     policy = FrictionPolicy(
         args.grace_seconds, args.debounce_seconds, args.thrash_switches,
-        args.thrash_opens, apps=args.apps, backoff=not args.no_backoff,
+        args.thrash_opens, apps=args.apps, backoff=args.backoff,
+        work_chat_seconds=args.work_chat_seconds,
+        work_chat_idle_seconds=args.work_chat_idle_seconds,
     )
     idle_monitor = AgentIdleMonitor()
     kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
@@ -705,11 +742,13 @@ def run_windows(args, stop_event=None):
             font=("Microsoft YaHei UI", 13, "bold"), justify="center",
         )
         countdown = tk.Label(content, background=bg, foreground=accent, font=("Segoe UI", 24, "bold"))
+        work_mins = max(1, int(round(args.work_chat_seconds / 60)))
+        grace_secs = int(round(args.grace_seconds))
         note = tk.Label(
             content,
-            text=("深水区锁定期间自动拦截 · 双击紧急解锁或按 Shift+F9 临时放行"
+            text=("深水区锁定期间自动拦截 · 按 Shift+F9 紧急临时放行"
                   if decision.hard_locked
-                  else "冷却结束后需点击「确认进入」或按 F9 · 未确认将自动收起退回"
+                  else f"F9 常规看一眼（{grace_secs}s 免检） · F10 工作沟通（{work_mins}m 跨网页往返免拦，离开 5m 自动恢复）"
                   if require_confirm
                   else "等待冷却结束自动放行 · 按 Esc 立即退回"),
             background=bg, foreground="#c4deda", font=("Microsoft YaHei UI", 10),
@@ -726,7 +765,8 @@ def run_windows(args, stop_event=None):
             elapsed = now - started
             if overlay is not widget:
                 return "break"
-            if outcome == "allowed" and not force_unlock and elapsed < decision.seconds:
+            is_allow = outcome in {"allowed", "allowed_work_chat"}
+            if is_allow and not force_unlock and elapsed < decision.seconds:
                 return "break"
             saved_target = target_hwnd
             saved_prev = last_work_hwnd
@@ -738,14 +778,13 @@ def run_windows(args, stop_event=None):
                 if dismissed:
                     if saved_target and is_target(saved_target):
                         dismiss_target_window(user32, saved_target, saved_prev, is_target, root.after)
-                elif outcome == "allowed":
+                elif is_allow:
                     is_own_or_empty = lambda fg: (not fg) or (window_pid(fg) == os.getpid())
                     refresh_allowed_window(user32, saved_target, is_target, is_own_or_empty)
-                logged_event = "dismissed_esc" if dismissed else "allowed"
-                policy.resolve(logged_event, now)
+                policy.resolve("dismissed_esc" if dismissed else outcome, now)
                 append_guard_log(log_path, {
                     "timestamp": datetime.now().astimezone().isoformat(),
-                    "event": logged_event,
+                    "event": "dismissed_esc" if dismissed else "allowed",
                     "detail": outcome,
                     "circuit_breaker": decision.circuit_breaker,
                     "hard_locked": decision.hard_locked,
@@ -760,32 +799,42 @@ def run_windows(args, stop_event=None):
             return "break"
 
         esc_btn = tk.Button(
-            btn_row, text="← 退回专注窗口 (Esc)", command=lambda: resolve("dismissed_esc"),
+            btn_row, text="← 退回专注 (Esc)", command=lambda: resolve("dismissed_esc"),
             background="#14b8a6", foreground="#052024", activebackground="#2dd4bf",
-            relief="flat", padx=14, pady=6, font=("Microsoft YaHei UI", 10, "bold"), cursor="hand2",
+            relief="flat", padx=13, pady=6, font=("Microsoft YaHei UI", 10, "bold"), cursor="hand2",
         )
-        esc_btn.pack(side="left", padx=6)
+        esc_btn.pack(side="left", padx=5)
 
         allow_btn = None
+        work_chat_btn = None
         if decision.hard_locked:
             emergency_btn = tk.Button(
                 btn_row, text="紧急临时放行 (Shift+F9)", command=lambda: resolve("allowed", force_unlock=True),
                 background="#3b2334", foreground="#fda4af", activebackground="#4c2c43",
                 relief="flat", padx=12, pady=6, font=("Microsoft YaHei UI", 9), cursor="hand2",
             )
-            emergency_btn.pack(side="left", padx=6)
+            emergency_btn.pack(side="left", padx=5)
         elif require_confirm:
             allow_btn = tk.Button(
                 btn_row, text=f"冷却中 ({decision.seconds:.1f}s)…", state="disabled",
                 command=lambda: resolve("allowed"),
                 background="#233840", foreground="#8AA7A3", disabledforeground="#75928e",
                 activebackground="#2f4d58", activeforeground="#f0fdfa",
-                relief="flat", padx=14, pady=6, font=("Microsoft YaHei UI", 10), cursor="hand2",
+                relief="flat", padx=13, pady=6, font=("Microsoft YaHei UI", 10), cursor="hand2",
             )
-            allow_btn.pack(side="left", padx=6)
+            allow_btn.pack(side="left", padx=5)
+            work_chat_btn = tk.Button(
+                btn_row, text=f"💬 工作沟通 · {work_mins}m免拦", state="disabled",
+                command=lambda: resolve("allowed_work_chat"),
+                background="#1f2c42", foreground="#93b4e8", disabledforeground="#6d82a3",
+                activebackground="#304870", activeforeground="#eff6ff",
+                relief="flat", padx=13, pady=6, font=("Microsoft YaHei UI", 10, "bold"), cursor="hand2",
+            )
+            work_chat_btn.pack(side="left", padx=5)
 
         user32.GetAsyncKeyState(VK_ESCAPE)
         user32.GetAsyncKeyState(VK_F9)
+        user32.GetAsyncKeyState(VK_F10)
 
         def tick():
             nonlocal countdown_timer
@@ -818,6 +867,10 @@ def run_windows(args, stop_event=None):
                     if not decision.hard_locked and (time.monotonic() - started) >= decision.seconds:
                         resolve("allowed")
                         return
+                if not decision.hard_locked and bool(user32.GetAsyncKeyState(VK_F10) & 0x8000):
+                    if (time.monotonic() - started) >= decision.seconds:
+                        resolve("allowed_work_chat")
+                        return
 
             elapsed = time.monotonic() - started
             left = decision.seconds - elapsed
@@ -838,16 +891,22 @@ def run_windows(args, stop_event=None):
                 if confirm_left <= 0:
                     resolve("dismissed_timeout")
                     return
-                countdown.configure(text=f"请确认 · {confirm_left:.1f}s 后自动收起", foreground="#fbbf24")
+                countdown.configure(text=f"请选择 · {confirm_left:.1f}s 未选自动收起", foreground="#fbbf24")
                 if allow_btn is not None and str(allow_btn["state"]) == "disabled":
                     allow_btn.configure(
-                        text="确认进入 (点击 / F9)", state="normal",
+                        text=f"确认进入 · {grace_secs}s (F9)", state="normal",
                         background="#2b4c57", foreground="#f0fdfa",
+                    )
+                if work_chat_btn is not None and str(work_chat_btn["state"]) == "disabled":
+                    work_chat_btn.configure(
+                        text=f"💬 工作沟通 · {work_mins}m免拦 (F10)", state="normal",
+                        background="#29436e", foreground="#eff6ff",
                     )
             countdown_timer = widget.after(50, tick)
 
         widget.bind("<Escape>", lambda _event: resolve("dismissed_esc"))
         widget.bind("<F9>", lambda _event: resolve("allowed"))
+        widget.bind("<F10>", lambda _event: resolve("allowed_work_chat"))
         if hwnd:
             placed = position(widget, hwnd, first_show=True)
         else:
@@ -1088,15 +1147,20 @@ def main(argv=None):
     parser.add_argument("--data-dir", type=Path, default=None, help="状态与日志目录")
     parser.add_argument("--dry-run", action="store_true", help="仅报告防抖决策")
     parser.add_argument("--auto-allow", action="store_true", help="倒计时结束后自动放行（关闭主动确认）")
-    parser.add_argument("--no-backoff", action="store_true", help="关闭连续放行阶梯退避")
+    parser.add_argument("--backoff", action="store_true", help="启用连续放行阶梯加秒（默认关闭，固定冷却秒数）")
+    parser.add_argument("--no-backoff", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-nudge", action="store_true", help="关闭 Agent 完成闲置召回提醒")
     parser.add_argument("--confirm-seconds", type=float, default=DEFAULT_CONFIRM_SECONDS,
                         help="冷却结束后等待主动确认的超时秒数（超时自动收起退回）")
+    parser.add_argument("--work-chat-seconds", type=float, default=DEFAULT_WORK_CHAT_SECONDS,
+                        help="点击「工作沟通」按钮开启的自由往返通行证总时长（默认 900 秒 = 15 分钟）")
+    parser.add_argument("--work-chat-idle-seconds", type=float, default=DEFAULT_WORK_CHAT_IDLE_SECONDS,
+                        help="工作沟通模式下连续离开聊天窗口超过该秒数自动提前结束免检（默认 300 秒 = 5 分钟）")
     parser.add_argument("--apps", type=parse_apps,
                         default=os.environ.get("AW_FOCUS_DISTRACTIONS") or DEFAULT_APPS,
                         help="以逗号分隔的目标进程名称")
     parser.add_argument("--grace-seconds", type=float, default=DEFAULT_GRACE_SECONDS)
-    parser.add_argument("--debounce-seconds", type=float, default=2.5)
+    parser.add_argument("--debounce-seconds", type=float, default=DEFAULT_DEBOUNCE_SECONDS)
     parser.add_argument("--thrash-switches", type=int, default=40)
     parser.add_argument("--thrash-opens", type=int, default=5)
     args = parser.parse_args(argv)

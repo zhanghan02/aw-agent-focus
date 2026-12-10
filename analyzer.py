@@ -1505,10 +1505,16 @@ class Analyzer:
                 continue
             if start <= at < end:
                 event = str(row.get("event") or row.get("outcome") or "")
+                detail = str(row.get("detail") or "")
                 if event in {"dismissed_esc", "dismissed_timeout", "dismissed_lock"}:
                     guard["dismissed_esc"] += 1
+                elif event == "allowed_work_chat":
+                    guard["allowed"] += 1
+                    guard["work_chat"] += 1
                 else:
                     guard[event] += 1
+                    if detail == "allowed_work_chat":
+                        guard["work_chat"] += 1
                 if row.get("circuit_breaker") or event in {"circuit_break", "circuit_breaker"}:
                     guard["breaks"] += 1
                     hourly[datetime.fromtimestamp(at).hour]["oom_warning"] = True
@@ -1526,6 +1532,7 @@ class Analyzer:
             distraction_lag_minutes=minutes(covers(union(distraction_lags), start, end)),
             offline_hold_minutes=minutes(covers(union(offline_lags), start, end)),
             guard_esc_saves=guard["dismissed_esc"], guard_allowed=guard["allowed"],
+            guard_work_chats=guard["work_chat"],
             guard_circuit_breaks=guard["breaks"], guard_nudges=guard["agent_nudge"],
         )
         if active_seconds:

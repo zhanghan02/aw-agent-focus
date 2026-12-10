@@ -165,28 +165,34 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
     def test_sliding_grace_policy(self):
         import wechat_guard
 
-        policy = wechat_guard.FrictionPolicy(grace_seconds=90, debounce_seconds=2.5)
+        # Default policy: fixed 4.0s cooldown (no staircase inflation), 90s regular grace, 15m work-chat pass
+        policy = wechat_guard.FrictionPolicy()
         self.assertIsNone(policy.observe("Codex.exe", 0))
         first = policy.observe("Weixin.exe", 5)
         self.assertIsNotNone(first)
-        self.assertEqual(first.seconds, 2.5)
-        policy.resolve("allowed", 8)
+        self.assertEqual(first.seconds, 4.0)
+        policy.resolve("allowed", 9)
         # Active chat for 3 minutes + brief 15s switch to browser -> no overlay
         self.assertIsNone(policy.observe("Weixin.exe", 180))
         self.assertIsNone(policy.observe("chrome.exe", 200))
         self.assertIsNone(policy.observe("Weixin.exe", 215))
-        # Leaving WeChat continuously for >= 90s re-arms the overlay (escalated to 4.0s by backoff)
+        # Leaving WeChat continuously for >= 90s re-arms fixed 4.0s cooldown (never inflates to 8s)
         self.assertIsNone(policy.observe("Codex.exe", 230))
         rearmed = policy.observe("Weixin.exe", 325)
         self.assertIsNotNone(rearmed)
         self.assertEqual(rearmed.seconds, 4.0)
-        self.assertEqual(rearmed.backoff_level, 1)
-        # Pressing Esc decays one backoff step back down to 2.5s
-        policy.resolve("dismissed_esc", 326)
-        self.assertIsNone(policy.observe("Codex.exe", 327))
-        decayed = policy.observe("Weixin.exe", 330)
-        self.assertEqual(decayed.seconds, 2.5)
-        self.assertEqual(decayed.backoff_level, 0)
+
+        # Choosing "allowed_work_chat" grants 15m cross-window browsing pass (e.g. 2.5m web lookup -> no overlay)
+        policy.resolve("allowed_work_chat", 330)
+        self.assertIsNone(policy.observe("chrome.exe", 340))
+        self.assertIsNone(policy.observe("Weixin.exe", 490))  # 150s web verification > 90s, still no overlay!
+        self.assertIsNone(policy.observe("Obsidian.exe", 510))
+        self.assertIsNone(policy.observe("Weixin.exe", 690))  # another 180s doc verification, still no overlay!
+        # Leaving WeChat continuously for >= 5m (300s) auto-closes the work-chat pass early
+        self.assertIsNone(policy.observe("T3 Code.exe", 700))
+        after_work_done = policy.observe("Weixin.exe", 1005)
+        self.assertIsNotNone(after_work_done)
+        self.assertEqual(after_work_done.seconds, 4.0)
 
     def test_obsidian_reading_session_and_focused_work_tier(self):
         import analyzer
