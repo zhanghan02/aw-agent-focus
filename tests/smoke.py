@@ -59,6 +59,8 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                         time.sleep(0.1)
                 self.assertIsNotNone(dates, "Demo HTTP server did not become ready in time")
                 self.assertEqual(dates["mode"], "demo")
+                self.assertTrue(dates["web_watcher"])
+                self.assertIn("aw-watcher-web-chrome_demo-workstation", dates["web_buckets"])
                 self.assertEqual(len(dates["days"]), 7)
 
                 # Verify static assets serve cleanly without external CDN links
@@ -210,6 +212,123 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertEqual(sessions[0]["category"], "work")
         self.assertEqual(sessions[0]["host"], "Obsidian")
         self.assertEqual(sessions[0]["task"], "knowledge-vault / Building effective AI agents")
+
+    def test_web_watcher_domain_fusion_privacy_and_navigation_merge(self):
+        import analyzer
+
+        private_ip = ".".join(("192", "168", "10", "42"))
+        secret_query = "oa_code=NEVER_STORE_QUERY_8848"
+        dataset = {
+            "buckets": {
+                "aw-watcher-window_workbox": {
+                    "hostname": "workbox",
+                    "type": "currentwindow",
+                    "events": [
+                        # 1) Coding agent prompt -> switch to localhost & intranet dev pages (no escape!)
+                        {"timestamp": "2026-12-09T09:00:00+00:00", "duration": 25.0,
+                         "data": {"app": "T3 Code.exe", "title": "gateway / Refactor auth"}},
+                        {"timestamp": "2026-12-09T09:00:25+00:00", "duration": 45.0,
+                         "data": {"app": "chrome.exe", "title": "Local Preview - Google Chrome"}},
+                        {"timestamp": "2026-12-09T09:01:10+00:00", "duration": 50.0,
+                         "data": {"app": "msedge.exe", "title": "Gateway Console - Microsoft Edge"}},
+                        # 2) Same-domain multi-page doc reading + transient newtab + MV3 0s pulse -> 1 focused block
+                        {"timestamp": "2026-12-09T09:02:00+00:00", "duration": 18.0,
+                         "data": {"app": "chrome.exe", "title": "Built-in Types - Google Chrome"}},
+                        {"timestamp": "2026-12-09T09:02:18+00:00", "duration": 2.0,
+                         "data": {"app": "chrome.exe", "title": "新标签页 - Google Chrome"}},
+                        {"timestamp": "2026-12-09T09:02:20+00:00", "duration": 160.0,
+                         "data": {"app": "chrome.exe", "title": "asyncio — Asynchronous I/O - Google Chrome"}},
+                        # 3) Web AI conversation title upgrade on same URL -> merged into specific title
+                        {"timestamp": "2026-12-09T09:05:00+00:00", "duration": 70.0,
+                         "data": {"app": "chrome.exe", "title": "Google Gemini - Google Chrome"}},
+                        {"timestamp": "2026-12-09T09:06:10+00:00", "duration": 55.0,
+                         "data": {"app": "chrome.exe", "title": "State Machine Review - Google Gemini - Google Chrome"}},
+                        # 4) Transient Ctrl+T -> Bilibili distraction (2 videos clicked) -> 1 distraction open from Web AI
+                        {"timestamp": "2026-12-09T09:07:05+00:00", "duration": 1.5,
+                         "data": {"app": "chrome.exe", "title": "New Tab - Google Chrome"}},
+                        {"timestamp": "2026-12-09T09:07:06.500000+00:00", "duration": 22.0,
+                         "data": {"app": "chrome.exe", "title": "Game Trailer 1 - 哔哩哔哩 - Google Chrome"}},
+                        {"timestamp": "2026-12-09T09:07:28.500000+00:00", "duration": 18.0,
+                         "data": {"app": "chrome.exe", "title": "Game Trailer 2 - 哔哩哔哩 - Google Chrome"}},
+                    ],
+                },
+                # Uses `_unknown` hostname quirk common in aw-watcher-web to verify orphan host fusion
+                "aw-watcher-web-chrome_unknown": {
+                    "hostname": "unknown",
+                    "type": "web.tab.current",
+                    "client": "aw-watcher-web",
+                    "events": [
+                        {"timestamp": "2026-12-09T09:00:25+00:00", "duration": 45.0,
+                         "data": {"url": f"http://127.0.0.1:5173/preview?{secret_query}#frag", "title": "Local Preview"}},
+                        {"timestamp": "2026-12-09T09:01:10+00:00", "duration": 50.0,
+                         "data": {"url": f"http://{private_ip}:8080/console?{secret_query}", "title": "Gateway Console"}},
+                        {"timestamp": "2026-12-09T09:02:00+00:00", "duration": 18.0,
+                         "data": {"url": "https://docs.python.org/3/library/stdtypes.html", "title": "Built-in Types"}},
+                        {"timestamp": "2026-12-09T09:02:18+00:00", "duration": 2.0,
+                         "data": {"url": "chrome://newtab/", "title": "新标签页"}},
+                        # MV3 fresh tab activation with duration=0 extended across matching foreground window
+                        {"timestamp": "2026-12-09T09:02:20+00:00", "duration": 0.0,
+                         "data": {"url": "https://docs.python.org/3/library/asyncio.html",
+                                  "title": "asyncio — Asynchronous I/O"}},
+                        {"timestamp": "2026-12-09T09:05:00+00:00", "duration": 70.0,
+                         "data": {"url": "https://gemini.google.com/app/99887766", "title": "Google Gemini"}},
+                        {"timestamp": "2026-12-09T09:06:10+00:00", "duration": 55.0,
+                         "data": {"url": "https://gemini.google.com/app/99887766",
+                                  "title": "State Machine Review - Google Gemini"}},
+                        {"timestamp": "2026-12-09T09:07:05+00:00", "duration": 1.5,
+                         "data": {"url": "chrome://newtab/", "title": "New Tab"}},
+                        {"timestamp": "2026-12-09T09:07:06.500000+00:00", "duration": 22.0,
+                         "data": {"url": "https://www.bilibili.com/video/BV1first", "title": "Game Trailer 1"}},
+                        {"timestamp": "2026-12-09T09:07:28.500000+00:00", "duration": 18.0,
+                         "data": {"url": "https://www.bilibili.com/video/BV1second", "title": "Game Trailer 2"}},
+                    ],
+                },
+                "aw-watcher-agent_workbox": {
+                    "hostname": "workbox",
+                    "events": [
+                        {"timestamp": "2026-12-09T09:00:20+00:00", "duration": 0.0,
+                         "data": {"agent": "T3 Code", "event": "UserPromptSubmit", "session_id": "s1", "project": "gateway"}},
+                    ],
+                },
+                "aw-watcher-afk_workbox": {
+                    "hostname": "workbox",
+                    "events": [
+                        {"timestamp": "2026-12-09T09:00:00+00:00", "duration": 600.0, "data": {"status": "not-afk"}},
+                    ],
+                },
+            }
+        }
+        engine = analyzer.Analyzer(dataset)
+        self.assertTrue(engine.web_watcher)
+        report = engine.day("2026-12-09")
+        serialized = json.dumps(report, ensure_ascii=False)
+
+        # Zero leakage of URL query tokens, fragments or raw RFC1918 private IPs
+        self.assertNotIn("NEVER_STORE_QUERY_8848", serialized)
+        self.assertNotIn("#frag", serialized)
+        self.assertNotIn(private_ip, serialized)
+
+        # Localhost & intranet debugging after Agent prompt is NOT flagged as an escape
+        self.assertEqual(report["kpis"]["escape_rate_60s"], 0.0)
+
+        # Two docs.python.org pages (09:02:00..09:05:00 across a 2s Ctrl+T) + Gemini (125s) form focused_work
+        focused = [seg for seg in report["timeline"]["segments"] if seg["kind"] == "focused_work"]
+        self.assertEqual(len(focused), 2)
+        self.assertEqual(focused[0]["title"], "docs.python.org / asyncio — Asynchronous I/O")
+        self.assertAlmostEqual(focused[0]["duration_seconds"], 180.0, places=1)
+        self.assertEqual(focused[1]["title"], "Gemini / State Machine Review")
+        self.assertAlmostEqual(focused[1]["duration_seconds"], 125.0, places=1)
+
+        # Intra-Bilibili video clicks merge into 1 distraction glance attributed to Chrome (Web AI) -> Bilibili
+        self.assertEqual(report["kpis"]["distraction_opens"], 1)
+        self.assertEqual(report["sankey"]["links"][0]["target"], "dst:Bilibili")
+        self.assertEqual(report["sankey"]["links"][0]["source"], "src:Chrome (Web AI)")
+
+        sessions = {(s["host"], s["task"]): s for s in report["ai_sessions"]}
+        self.assertIn(("Chrome", "docs.python.org / asyncio — Asynchronous I/O"), sessions)
+        self.assertIn(("Chrome", "localhost:5173 / Local Preview"), sessions)
+        self.assertIn(("Edge", "intranet:8080 / Gateway Console"), sessions)
+        self.assertIn(("Chrome (Web AI)", "Gemini / State Machine Review"), sessions)
 
 
 if __name__ == "__main__":

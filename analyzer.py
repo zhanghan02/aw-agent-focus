@@ -5,16 +5,17 @@ from collections import Counter, defaultdict, deque
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
+import ipaddress
 import json
 import math
 import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 from statistics import median
 import sys
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import urlopen
 
 
@@ -28,8 +29,11 @@ DEFAULT_DISTRACTIONS = ",".join(DISTRACTION_LABELS)
 FLOW_DISTRACTIONS = set(DISTRACTION_LABELS.values())
 FLOW_HELPERS = {"pythonw", "screenclippinghost", "searchhost", "credentialuibroker"}
 FLOW_APP_NAMES = {
-    "chrome": "Chrome", "google chrome": "Chrome", "msedge": "Edge", "edge": "Edge",
-    "microsoft edge": "Edge", "obsidian": "Obsidian", "wps": "WPS Office", "wpspdf": "WPS Office",
+    "chrome": "Chrome", "google chrome": "Chrome", "chromium": "Chrome",
+    "msedge": "Edge", "edge": "Edge", "microsoft edge": "Edge",
+    "firefox": "Firefox", "mozilla firefox": "Firefox", "brave": "Brave",
+    "safari": "Safari", "arc": "Arc", "vivaldi": "Vivaldi", "opera": "Opera", "browser": "Browser",
+    "obsidian": "Obsidian", "wps": "WPS Office", "wpspdf": "WPS Office",
     "clash-verge": "Clash Verge", "code": "VS Code", "visual studio code": "VS Code",
     "wt": "Terminal", "windowsterminal": "Terminal", "windows terminal": "Terminal",
     "terminal": "Terminal", "powershell": "PowerShell", "pwsh": "PowerShell", "explorer": "Explorer",
@@ -40,17 +44,115 @@ AI_HOSTS = {label.casefold(): label for label in (
 )}
 AI_HOSTS.update({"t3-code": "T3 Code", "t3 code (beta)": "T3 Code", "claude code": "Claude"})
 BROWSERS = {"browser", "chrome", "google chrome", "edge", "msedge", "microsoft edge",
-            "firefox", "mozilla firefox", "brave", "safari", "arc", "chromium"}
+            "firefox", "mozilla firefox", "brave", "safari", "arc", "vivaldi", "opera", "chromium"}
+CHROMIUM_TAGS = {"chrome", "edge", "brave", "arc", "vivaldi", "opera"}
 WORK_APPS = {"code", "visual studio code", "devenv", "idea", "idea64", "pycharm", "pycharm64",
              "terminal", "windowsterminal", "windows terminal", "wt", "pwsh", "powershell",
              "iterm2", "gnome-terminal", "vim", "nvim", "obsidian", "notion", "winword",
              "wps", "wpspdf", "pages", "libreoffice", "soffice", "docs", "document"}
 SHELL_TITLES = {"", "系统托盘溢出窗口。", "系统托盘溢出窗口", "任务栏", "taskbar",
                 "system tray", "notification area", "新通知"}
-WEB_AI = re.compile(r"\b(?:ChatGPT|Claude|Gemini|DeepSeek|Grok|Copilot|Perplexity)\b", re.I)
-WEB_DISTRACTION = re.compile(r"(?:^|/\s*)(?:X|Twitter)$|\bTwitter$", re.I)
-WEB_WORK = re.compile(r"\b(?:Google Docs|Notion|GitHub|Documentation|Stack Overflow)\b", re.I)
-BROWSER_SUFFIX = re.compile(r"\s+-\s+(?:Google Chrome|Microsoft Edge|Mozilla Firefox|Brave|Safari)$", re.I)
+NEWTAB_TITLES = {"", "新标签页", "new tab", "无标题", "untitled", "空白页", "about:blank", "start page"}
+WEB_AI_DOMAINS = {
+    "chatgpt.com": "ChatGPT", "chat.openai.com": "ChatGPT", "claude.ai": "Claude",
+    "gemini.google.com": "Gemini", "aistudio.google.com": "Google AI Studio",
+    "notebooklm.google.com": "NotebookLM", "chat.deepseek.com": "DeepSeek",
+    "grok.com": "Grok", "perplexity.ai": "Perplexity", "copilot.microsoft.com": "Copilot",
+    "kimi.moonshot.cn": "Kimi", "kimi.com": "Kimi", "tongyi.aliyun.com": "Qwen",
+    "qianwen.com": "Qwen", "chat.qwen.ai": "Qwen", "doubao.com": "Doubao",
+    "yuanbao.tencent.com": "Yuanbao", "poe.com": "Poe", "v0.dev": "v0",
+    "bolt.new": "Bolt", "lovable.dev": "Lovable",
+}
+WEB_DISTRACTION_DOMAINS = {
+    "x.com": "X", "twitter.com": "X", "bilibili.com": "Bilibili", "b23.tv": "Bilibili",
+    "youtube.com": "YouTube", "youtu.be": "YouTube", "zhihu.com": "Zhihu",
+    "xiaohongshu.com": "小红书", "xhslink.com": "小红书", "weibo.com": "Weibo",
+    "weibo.cn": "Weibo", "douyin.com": "抖音", "tiktok.com": "TikTok",
+    "reddit.com": "Reddit", "instagram.com": "Instagram", "facebook.com": "Facebook",
+    "threads.net": "Threads", "twitch.tv": "Twitch", "tieba.baidu.com": "贴吧",
+    "douban.com": "豆瓣", "hupu.com": "虎扑", "nga.cn": "NGA",
+    "iqiyi.com": "爱奇艺", "youku.com": "优酷", "v.qq.com": "腾讯视频", "netflix.com": "Netflix",
+}
+WEB_WORK_DOMAINS = {
+    "github.com", "github.io", "gitlab.com", "bitbucket.org", "gitee.com", "gitcode.com",
+    "codeberg.org", "sourceforge.net", "sr.ht", "huggingface.co", "kaggle.com",
+    "colab.research.google.com", "replit.com", "codesandbox.io", "stackblitz.com",
+    "codepen.io", "jsfiddle.net", "stackoverflow.com", "stackexchange.com", "serverfault.com",
+    "superuser.com", "askubuntu.com", "segmentfault.com", "npmjs.com", "pypi.org",
+    "crates.io", "pkg.go.dev", "mvnrepository.com", "nuget.org", "rubygems.org",
+    "hub.docker.com", "vercel.com", "cloudflare.com", "netlify.com", "render.com",
+    "railway.app", "fly.io", "supabase.com", "neon.tech", "planetscale.com",
+    "firebase.google.com", "console.cloud.google.com", "cloud.google.com", "aws.amazon.com",
+    "console.aws.amazon.com", "portal.azure.com", "azure.microsoft.com", "aliyun.com",
+    "alibabacloud.com", "cloud.tencent.com", "volcengine.com", "platform.openai.com",
+    "openai.com", "anthropic.com", "docs.anthropic.com", "console.anthropic.com",
+    "platform.deepseek.com", "openrouter.ai", "together.ai", "groq.com", "replicate.com",
+    "grafana.com", "sentry.io", "datadoghq.com", "linear.app", "developer.mozilla.org",
+    "learn.microsoft.com", "developer.apple.com", "developer.android.com",
+    "developer.chrome.com", "web.dev", "w3.org", "ietf.org", "rfc-editor.org",
+    "python.org", "rust-lang.org", "go.dev", "nodejs.org", "typescriptlang.org",
+    "react.dev", "vuejs.org", "svelte.dev", "nextjs.org", "tailwindcss.com", "vite.dev",
+    "astro.build", "pytorch.org", "tensorflow.org", "scikit-learn.org", "langchain.com",
+    "llamaindex.ai", "activitywatch.net", "readthedocs.io", "readthedocs.org", "gitbook.io",
+    "mintlify.app", "docusaurus.io", "arxiv.org", "openreview.net", "scholar.google.com",
+    "semanticscholar.org", "acm.org", "ieee.org", "springer.com", "sciencedirect.com",
+    "nature.com", "research.google", "deepmind.google", "wikipedia.org", "juejin.cn",
+    "cnblogs.com", "csdn.net", "infoq.cn", "infoq.com", "oschina.net", "medium.com",
+    "substack.com", "dev.to", "hashnode.dev", "docs.google.com", "drive.google.com",
+    "sheets.google.com", "slides.google.com", "notion.so", "notion.site", "feishu.cn",
+    "larksuite.com", "dingtalk.com", "yuque.com", "kdocs.cn", "wps.cn", "docs.qq.com",
+    "exmail.qq.com", "shimo.im", "atlassian.net", "atlassian.com", "trello.com",
+    "asana.com", "monday.com", "clickup.com", "miro.com", "figma.com", "excalidraw.com",
+    "mermaid.live", "draw.io", "diagrams.net",
+}
+CODE_FORGE_DOMAINS = {"github.com", "gitlab.com", "gitee.com", "bitbucket.org", "codeberg.org", "huggingface.co"}
+FORGE_RESERVED_ROOTS = {
+    "settings", "notifications", "explore", "trending", "marketplace", "pulls", "issues",
+    "orgs", "users", "topics", "search", "login", "signup", "pricing", "features", "about",
+    "new", "codespaces", "sponsors", "dashboard", "stars", "gist",
+}
+WORK_SUBDOMAIN_PREFIXES = {
+    "docs", "doc", "developer", "developers", "dev", "api", "wiki", "kb", "manual",
+    "reference", "spec", "specs", "rfc", "paper", "papers", "research", "engineering",
+    "console", "dashboard", "admin", "monitor", "grafana", "gitlab", "jira", "confluence",
+}
+WORK_PATH_PREFIXES = (
+    "docs", "doc", "documentation", "reference", "api", "manual", "guide", "guides",
+    "tutorial", "tutorials", "spec", "specs", "research", "paper", "papers", "blog",
+    "posts", "articles", "rfc",
+)
+SEARCH_ENGINES = {
+    "google.com": "/search", "bing.com": "/search", "baidu.com": "/s",
+    "duckduckgo.com": "/", "kagi.com": "/search",
+}
+GENERIC_AI_TITLES = {
+    "", "new chat", "新对话", "新建对话", "chatgpt", "claude", "gemini", "google gemini",
+    "google ai studio", "ai studio", "notebooklm", "deepseek", "grok", "perplexity",
+    "copilot", "kimi", "qwen", "doubao", "poe",
+}
+AI_BRAND_SUFFIX = re.compile(
+    r"\s+[-|·]\s+(?:Google\s+Gemini|Gemini|Google\s+AI\s+Studio|ChatGPT|Claude|DeepSeek|Grok|Perplexity|Copilot|Kimi|NotebookLM)$",
+    re.I,
+)
+WEB_AI = re.compile(
+    r"(?:\b(?:ChatGPT|Claude|Gemini|DeepSeek|Grok|Copilot|Perplexity|NotebookLM|Kimi|Doubao)\b"
+    r"|Google\s+AI\s+Studio|\bAI\s+Studio\b|豆包|通义千问|腾讯元宝)",
+    re.I,
+)
+WEB_DISTRACTION = re.compile(
+    r"(?:(?:^|/\s*|[-|·]\s*)(?:X|Twitter|bilibili|哔哩哔哩|YouTube|知乎|小红书|微博|抖音|TikTok|Reddit)$|\bTwitter$)",
+    re.I,
+)
+WEB_WORK = re.compile(
+    r"(?:\b(?:Google\s+Docs|Notion|GitHub|GitLab|Documentation|Stack\s+Overflow|ArXiv|Hugging\s+Face"
+    r"|ActivityWatch|Sub2API|Feishu|Jira|Confluence|Figma|Linear|Grafana|PDF|RFC|localhost)\b"
+    r"|127\.0\.0\.1|AW\s+Agent\s+Focus|飞书|语雀|技术设计|架构|方案|文档|接口|联调|运维|监控|看板|遥测|简历|面试)",
+    re.I,
+)
+BROWSER_SUFFIX = re.compile(
+    r"\s+-\s+(?:Google Chrome|Microsoft Edge|Mozilla Firefox|Brave|Safari|Arc|Vivaldi|Opera|Chromium)(?:\s+-\s+.*)?$",
+    re.I,
+)
 OBSIDIAN_SUFFIX = re.compile(r"\s+-\s+Obsidian(?:\s+v?[\d.]+.*)?$", re.I)
 VSCODE_SUFFIX = re.compile(r"\s+-\s+Visual Studio Code(?:\s+-\s+Insiders)?$", re.I)
 WPS_SUFFIX = re.compile(r"\s+-\s+WPS(?:\s+Office|\s+PDF)?$", re.I)
@@ -101,12 +203,41 @@ def normalize_aw_url(value):
     return parts.geturl().rstrip("/")
 
 
-def bucket_kind(name):
+def bucket_kind(name, bucket_type=None):
+    lower = str(name or "").casefold()
+    if (lower == "aw-watcher-web" or lower.startswith(("aw-watcher-web-", "aw-watcher-web_"))
+            or str(bucket_type or "").casefold() == "web.tab.current"):
+        return "web"
     for kind in ("window", "afk", "agent"):
         prefix = f"aw-watcher-{kind}"
-        if name == prefix or name.startswith(prefix + "_"):
+        if lower == prefix or lower.startswith(prefix + "_"):
             return kind
     return None
+
+
+def web_bucket_browser(name, client=""):
+    source = f"{name} {client}".casefold()
+    for token, tag in (
+        ("firefox", "firefox"), ("safari", "safari"), ("edge", "edge"), ("brave", "brave"),
+        ("vivaldi", "vivaldi"), ("opera", "opera"), ("arc", "arc"), ("chromium", "chrome"), ("chrome", "chrome"),
+    ):
+        if f"web-{token}" in source:
+            return tag
+    return "any"
+
+
+def app_browser_tag(app_type):
+    if app_type in {"msedge", "edge", "microsoft edge"}:
+        return "edge"
+    if app_type in {"firefox", "mozilla firefox"}:
+        return "firefox"
+    if app_type == "safari":
+        return "safari"
+    if app_type in {"brave", "arc", "vivaldi", "opera"}:
+        return app_type
+    if app_type in {"chrome", "google chrome", "chromium"}:
+        return "chrome"
+    return "any"
 
 
 def read_api(url, start, end):
@@ -120,7 +251,8 @@ def read_api(url, start, end):
     })
     return {
         name: {**meta, "events": get(f"{quote(name, safe='')}/events?{bounds}")}
-        for name, meta in get("").items() if bucket_kind(name)
+        for name, meta in get("").items()
+        if isinstance(meta, dict) and bucket_kind(name, meta.get("type"))
     }
 
 
@@ -261,6 +393,295 @@ def label(at, seconds=True):
     return datetime.fromtimestamp(at).strftime("%H:%M:%S" if seconds else "%H:%M")
 
 
+def parse_domain_overrides(work_env=None, distraction_env=None):
+    work_raw = os.environ.get("AW_FOCUS_WEB_WORK", "") if work_env is None else work_env
+    dist_raw = os.environ.get("AW_FOCUS_WEB_DISTRACTIONS", "") if distraction_env is None else distraction_env
+    work_domains = {
+        part.strip().casefold().lstrip(".").removeprefix("www.")
+        for part in work_raw.split(",") if part.strip()
+    }
+    distraction_domains = {}
+    for item in dist_raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        domain, sep, custom = item.partition("=")
+        domain = domain.strip().casefold().lstrip(".").removeprefix("www.")
+        if domain:
+            distraction_domains[domain] = custom.strip() if sep and custom.strip() else domain
+    return work_domains, distraction_domains
+
+
+def domain_suffixes(host):
+    parts = [part for part in host.split(".") if part]
+    for index in range(len(parts)):
+        yield ".".join(parts[index:])
+
+
+def lookup_domain(host, mapping):
+    for candidate in domain_suffixes(host):
+        if candidate in mapping:
+            return candidate, mapping[candidate]
+    return None, None
+
+
+def domain_in(host, domains):
+    return any(candidate in domains for candidate in domain_suffixes(host))
+
+
+def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozenset(), distraction_overrides=None):
+    """Parse an aw-watcher-web URL without retaining query, fragment or credentials."""
+    distraction_overrides = distraction_overrides or {}
+    text = str(raw_url or "").strip()
+    if not text:
+        return None
+    forced_work = False
+    if text.casefold().startswith("view-source:"):
+        text = text[12:].strip()
+        forced_work = True
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None
+    scheme = parts.scheme.casefold()
+    title = clean(BROWSER_SUFFIX.sub("", page_title or ""))
+    if scheme == "devtools":
+        label_title = title or "DevTools"
+        return dict(kind="work", app=browser_label, title=f"devtools / {label_title}",
+                    task=("work", browser_label, "devtools"), display_task=f"devtools / {label_title}",
+                    context=("web-work", browser_label.casefold(), "devtools"), transient_newtab=False)
+    if scheme in {"chrome", "edge", "brave", "vivaldi", "opera", "about", "chrome-extension", "moz-extension"}:
+        target = (parts.netloc or parts.path).strip("/").casefold()
+        if target in {"newtab", "blank", "home", "startpageshared"} or title.casefold() in NEWTAB_TITLES:
+            return dict(kind="neutral", app=browser_label, title=title or "New Tab",
+                        task=None, display_task="", context=("web-internal", browser_label.casefold(), "newtab"),
+                        transient_newtab=True)
+        if target in {"inspect", "tracing", "net-internals", "webrtc-internals", "gpu", "serviceworker-internals"}:
+            display = f"{scheme}://{target}"
+            return dict(kind="work", app=browser_label, title=display,
+                        task=("work", browser_label, display), display_task=display,
+                        context=("web-work", browser_label.casefold(), display), transient_newtab=False)
+        return dict(kind="neutral", app=browser_label, title=title or f"{scheme}://{target}",
+                    task=None, display_task="", context=("web-internal", browser_label.casefold(), target or scheme),
+                    transient_newtab=False)
+    if scheme == "file":
+        filename = PurePosixPath(unquote(parts.path or "")).name or title or "Local Document"
+        display = f"local-file / {clean(filename)}"
+        return dict(kind="work", app=browser_label, title=display,
+                    task=("work", browser_label, f"local-file::{clean(filename)}"), display_task=display,
+                    context=("web-work", browser_label.casefold(), f"local-file::{clean(filename).casefold()}"),
+                    transient_newtab=False)
+    if scheme not in {"http", "https"}:
+        return None
+
+    hostname = (parts.hostname or "").casefold().strip(".")
+    if not hostname:
+        return None
+    host = hostname[4:] if hostname.startswith("www.") and "." in hostname[4:] else hostname
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    segments = [clean(unquote(seg)) for seg in parts.path.split("/") if seg and seg not in {".", ".."}]
+    lower_segments = [seg.casefold() for seg in segments]
+
+    local_scope = None
+    if host in {"localhost", "0.0.0.0"} or host.endswith((".localhost", ".local", ".internal", ".lan", ".test", ".home.arpa")):
+        local_scope = f"localhost:{port}" if port and host in {"localhost", "0.0.0.0"} else (f"{host}:{port}" if port else host)
+    else:
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_loopback:
+                local_scope = f"localhost:{port}" if port else "localhost"
+            elif ip.is_private or ip.is_link_local:
+                local_scope = f"intranet:{port}" if port else "intranet"
+        except ValueError:
+            if "." not in host and host.isalnum():
+                local_scope = f"{host}:{port}" if port else host
+
+    # Check user overrides first (work override beats default distractions)
+    user_work = domain_in(host, work_overrides)
+    _, user_distraction = (None, None) if user_work else lookup_domain(host, distraction_overrides)
+    if user_distraction:
+        return dict(kind="distraction", app=user_distraction, title=title or host,
+                    task=None, display_task="",
+                    context=("web-distraction", user_distraction.casefold(), host), transient_newtab=False)
+
+    # Web AI hosts (including x.com/i/grok and github.com/copilot)
+    _, ai_brand = lookup_domain(host, WEB_AI_DOMAINS)
+    if not ai_brand and host in {"x.com", "twitter.com"} and lower_segments[:2] == ["i", "grok"]:
+        ai_brand = "Grok"
+    elif not ai_brand and host == "github.com" and lower_segments[:1] == ["copilot"]:
+        ai_brand = "Copilot"
+    if ai_brand:
+        ai_host = f"{browser_label} (Web AI)"
+        thread_tail = "/".join(lower_segments[:3])
+        thread_scope = f"{host}/{thread_tail}" if thread_tail else host
+        cleaned_ai = AI_BRAND_SUFFIX.sub("", title).strip()
+        generic = cleaned_ai.casefold() in GENERIC_AI_TITLES
+        topic = "新对话" if generic else cleaned_ai
+        display = f"{ai_brand} / {topic}"
+        return dict(kind="ai", app=ai_host, title=display,
+                    task=("ai", ai_host, f"{ai_brand}::{thread_scope}"), display_task=display,
+                    generic_title=generic,
+                    context=("web-ai", ai_host.casefold(), thread_scope), transient_newtab=False)
+
+    if not user_work and not local_scope:
+        _, dist_label = lookup_domain(host, WEB_DISTRACTION_DOMAINS)
+        if dist_label:
+            return dict(kind="distraction", app=dist_label, title=title or host,
+                        task=None, display_task="",
+                        context=("web-distraction", dist_label.casefold(), host), transient_newtab=False)
+
+    matched_forge, _ = lookup_domain(host, {d: d for d in CODE_FORGE_DOMAINS})
+    if matched_forge and len(segments) >= 2 and lower_segments[0] not in FORGE_RESERVED_ROOTS:
+        site_scope = f"{matched_forge}/{segments[0]}/{segments[1]}"
+    elif local_scope:
+        site_scope = local_scope
+    else:
+        site_scope = f"{host}:{port}" if port and port not in {80, 443} else host
+
+    first_label = host.split(".", 1)[0]
+    raw_path = parts.path.casefold()
+    search_prefix = next((prefix for domain, prefix in SEARCH_ENGINES.items() if domain_in(host, {domain})), None)
+    is_search = bool(search_prefix and (search_prefix == "/" and segments or raw_path.startswith(search_prefix)))
+    is_work = bool(
+        forced_work or user_work or local_scope or is_search
+        or domain_in(host, WEB_WORK_DOMAINS)
+        or first_label in WORK_SUBDOMAIN_PREFIXES
+        or (lower_segments and lower_segments[0] in WORK_PATH_PREFIXES)
+        or raw_path.endswith((".pdf", ".md", ".ipynb"))
+        or WEB_WORK.search(title)
+    )
+    if is_work:
+        page_label = title if title and title.casefold() != site_scope.casefold() else ""
+        if page_label:
+            display = page_label if page_label.casefold().startswith(site_scope.casefold() + " / ") else f"{site_scope} / {page_label}"
+            generic = False
+        else:
+            tail = "/".join(segments[:2])
+            display = f"{site_scope} / {tail}" if tail and not site_scope.endswith(tail) else site_scope
+            generic = True
+        return dict(kind="work", app=browser_label, title=display,
+                    task=("work", browser_label, site_scope), display_task=display,
+                    generic_title=generic,
+                    context=("web-work", browser_label.casefold(), site_scope.casefold()), transient_newtab=False)
+
+    neutral_title = f"{site_scope} / {title}" if title and title.casefold() != site_scope.casefold() else site_scope
+    return dict(kind="neutral", app=browser_label, title=neutral_title,
+                task=None, display_task="",
+                context=("web-neutral", browser_label.casefold(), site_scope.casefold()), transient_newtab=False)
+
+
+def normalize_match_title(value):
+    stripped = re.sub(r"^\(\d+\)\s*", "", BROWSER_SUFFIX.sub("", str(value or ""))).strip().casefold()
+    return " ".join(stripped.split())
+
+
+def titles_compatible(window_title, tab_title):
+    left, right = normalize_match_title(window_title), normalize_match_title(tab_title)
+    if not left or not right:
+        return False
+    return left == right or left in right or right in left
+
+
+def prepare_web_tabs(web_events):
+    grouped = defaultdict(list)
+    for item in web_events:
+        left, right, data = item[0], item[1], item[2]
+        browser_tag = item[3] if len(item) > 3 else "any"
+        url = str(data.get("url") or "").strip()
+        if not url:
+            continue
+        grouped[browser_tag].append([left, max(left, right), url, str(data.get("title") or "").strip()])
+    prepared = {}
+    for tag, rows in grouped.items():
+        rows.sort(key=lambda row: (row[0], row[1]))
+        merged = []
+        for index, (left, right, url, title) in enumerate(rows):
+            next_start = rows[index + 1][0] if index + 1 < len(rows) else float("inf")
+            right = min(right, next_start)
+            if merged and merged[-1][2] == url and merged[-1][3] == title and left - merged[-1][1] < 2.0:
+                merged[-1][1] = max(merged[-1][1], right)
+            else:
+                merged.append([left, right, url, title])
+        finalized = []
+        for index, (left, right, url, title) in enumerate(merged):
+            next_start = merged[index + 1][0] if index + 1 < len(merged) else float("inf")
+            finalized.append((left, right, next_start, url, title))
+        if finalized:
+            prepared[tag] = ([row[0] for row in finalized], finalized)
+    return prepared
+
+
+def select_web_stream(browser_tag, prepared_tabs):
+    if not prepared_tabs:
+        return None
+    if browser_tag in prepared_tabs:
+        return prepared_tabs[browser_tag]
+    if browser_tag == "any":
+        if len(prepared_tabs) == 1:
+            return next(iter(prepared_tabs.values()))
+        for candidate in ("chrome", "edge", "firefox", "safari"):
+            if candidate in prepared_tabs:
+                return prepared_tabs[candidate]
+    if browser_tag in CHROMIUM_TAGS:
+        for candidate in ("chrome", "any"):
+            if candidate in prepared_tabs:
+                return prepared_tabs[candidate]
+    return prepared_tabs.get("any")
+
+
+def slice_browser_window(left, right, browser_tag, raw_title, prepared_tabs):
+    stream = select_web_stream(browser_tag, prepared_tabs)
+    if not stream or right <= left:
+        return [(left, right, None, "")]
+    starts, tabs = stream
+    cursor = max(0, bisect_right(starts, left) - 1)
+    matched = []
+    while cursor < len(tabs):
+        t_left, t_right, next_start, url, tab_title = tabs[cursor]
+        if t_left >= right + 3.0:
+            break
+        cursor += 1
+        compatible = titles_compatible(raw_title, tab_title)
+        if left < t_left <= min(right, left + 3.0) and compatible and not matched:
+            eff_left = left
+        else:
+            eff_left = max(left, t_left)
+        cap_end = min(right, next_start)
+        eff_right = min(right, t_right)
+        if eff_right < cap_end and t_left <= right:
+            # MV3 browser extensions pulse alarms every ~30-60s while reading an unchanged tab.
+            if compatible or (cap_end - eff_right <= 2.5 and not normalize_match_title(raw_title)):
+                eff_right = cap_end
+        if eff_right > eff_left:
+            if matched and eff_left < matched[-1][1]:
+                eff_left = matched[-1][1]
+            if eff_right > eff_left:
+                matched.append([eff_left, eff_right, url, tab_title])
+    if not matched:
+        return [(left, right, None, "")]
+    pieces = []
+    pos = left
+    for index, (m_left, m_right, url, tab_title) in enumerate(matched):
+        if m_left > pos:
+            if m_left - pos < 0.5:
+                m_left = pos
+            elif index > 0 and m_left - pos < 1.5 and pieces and pieces[-1][2] is not None:
+                pieces[-1] = (pieces[-1][0], m_left, pieces[-1][2], pieces[-1][3])
+            else:
+                pieces.append((pos, m_left, None, ""))
+        pieces.append((m_left, m_right, url, tab_title))
+        pos = m_right
+    if right > pos:
+        if right - pos < 1.5 and pieces and pieces[-1][2] is not None:
+            pieces[-1] = (pieces[-1][0], right, pieces[-1][2], pieces[-1][3])
+        else:
+            pieces.append((pos, right, None, ""))
+    return pieces
+
+
 def format_task_title(app_type, title, browser):
     task = BROWSER_SUFFIX.sub("", title) if browser else title
     if app_type == "obsidian":
@@ -295,6 +716,9 @@ class Window:
     distraction: bool
     ai_task: tuple[str, str, str] | None
     opening: bool = True
+    context_key: tuple[str, ...] | None = None
+    display_task: str = ""
+    generic_title: bool = False
 
     @property
     def duration(self):
@@ -302,12 +726,36 @@ class Window:
 
     @property
     def context(self):
-        return self.app.casefold(), self.raw_title
+        return self.context_key or (self.app.casefold(), self.raw_title)
 
 
-def active_windows(events, start, end, pauses, distractions):
+def active_windows(events, start, end, pauses, distractions, web_events=(),
+                   work_domains=frozenset(), distraction_domains=None):
     ordered = sorted(events, key=lambda row: row[0])
+    prepared_tabs = prepare_web_tabs(web_events) if web_events else {}
     windows = []
+    title_weights = defaultdict(Counter)
+    skipped_transient = False
+
+    def append_window(window):
+        nonlocal skipped_transient
+        weight = max(0.1, window.duration) * (0.001 if window.generic_title else 1.0)
+        merge_gap = 5.0 if skipped_transient else (2.0 if window.context_key else 1.0)
+        if windows and windows[-1].context == window.context and window.start - windows[-1].end < merge_gap:
+            prev = windows[-1]
+            prev.end = max(prev.end, window.end)
+            if window.context_key:
+                bucket = title_weights[id(prev)]
+                bucket[window.title] += weight
+                prev.title = bucket.most_common(1)[0][0]
+                if prev.display_task or window.display_task:
+                    prev.display_task = prev.title
+        else:
+            if window.context_key:
+                title_weights[id(window)][window.title] += weight
+            windows.append(window)
+        skipped_transient = False
+
     for index, (left, right, data) in enumerate(ordered):
         raw_app = ntpath.basename(str(data.get("app") or "")).strip()
         key = raw_app.casefold()
@@ -318,29 +766,68 @@ def active_windows(events, start, end, pauses, distractions):
         if right < start or left >= end or not key or key == "lockapp.exe":
             continue
         if app_type in {"explorer", "shellexperiencehost"} and right - left < 5 and raw_title.casefold() in SHELL_TITLES:
+            skipped_transient = True
             continue
-        title = clean(raw_title)
         browser = app_type in BROWSERS
-        web_distraction = browser and bool(WEB_DISTRACTION.search(BROWSER_SUFFIX.sub("", raw_title)))
-        distraction = key in distractions or app_type in distractions or web_distraction
-        host = AI_HOSTS.get(app_type)
-        if browser and WEB_AI.search(title):
-            host = f"{FLOW_APP_NAMES.get(app_type, raw_app.removesuffix('.exe'))} (Web AI)"
-        app = ("X" if web_distraction else
-               DISTRACTION_LABELS.get(app_type, AI_HOSTS.get(app_type, FLOW_APP_NAMES.get(app_type, raw_app))))
-        task = format_task_title(app_type, title, browser)
-        work = bool(host or app_type in WORK_APPS or (browser and WEB_WORK.search(title))) and not distraction
-        if host:
-            ai_task = ("ai", host, task or host)
-        elif work and (task or app):
-            ai_task = ("work", app, task or app)
+        browser_label = FLOW_APP_NAMES.get(app_type, raw_app.removesuffix(".exe") or "Browser")
+        if browser and prepared_tabs:
+            slices = slice_browser_window(left, right, app_browser_tag(app_type), raw_title, prepared_tabs)
         else:
-            ai_task = None
-        window = Window(left, right, app, title, raw_title, work, distraction, ai_task)
-        if windows and windows[-1].context == window.context and left - windows[-1].end < 1:
-            windows[-1].end = max(windows[-1].end, right)
-        else:
-            windows.append(window)
+            slices = [(left, right, None, "")]
+
+        for piece_left, piece_right, web_url, web_title in slices:
+            if web_url:
+                classified = classify_web_url(
+                    web_url, web_title or raw_title, browser_label, work_domains, distraction_domains,
+                )
+                if classified:
+                    if classified["transient_newtab"] and piece_right - piece_left < 5:
+                        skipped_transient = True
+                        continue
+                    kind = classified["kind"]
+                    append_window(Window(
+                        piece_left, piece_right, classified["app"], classified["title"], raw_title,
+                        kind in {"work", "ai"}, kind == "distraction", classified["task"],
+                        context_key=classified["context"],
+                        display_task=classified.get("display_task", ""),
+                        generic_title=bool(classified.get("generic_title")),
+                    ))
+                    continue
+
+            stripped_browser = BROWSER_SUFFIX.sub("", raw_title).strip() if browser else raw_title
+            if browser and piece_right - piece_left < 5 and stripped_browser.casefold() in NEWTAB_TITLES:
+                skipped_transient = True
+                continue
+            title = clean(raw_title)
+            web_distraction = browser and bool(WEB_DISTRACTION.search(stripped_browser))
+            distraction_label = None
+            if web_distraction:
+                lower_tail = stripped_browser.casefold()
+                for token, mapped in (
+                    ("bilibili", "Bilibili"), ("哔哩哔哩", "Bilibili"), ("youtube", "YouTube"),
+                    ("知乎", "Zhihu"), ("小红书", "小红书"), ("微博", "Weibo"),
+                    ("抖音", "抖音"), ("tiktok", "TikTok"), ("reddit", "Reddit"),
+                ):
+                    if token in lower_tail:
+                        distraction_label = mapped
+                        break
+                distraction_label = distraction_label or "X"
+            distraction = key in distractions or app_type in distractions or web_distraction
+            host = AI_HOSTS.get(app_type)
+            if browser and WEB_AI.search(title):
+                host = f"{browser_label} (Web AI)"
+            app = (distraction_label if web_distraction else
+                   DISTRACTION_LABELS.get(app_type, AI_HOSTS.get(app_type, FLOW_APP_NAMES.get(app_type, raw_app))))
+            task = format_task_title(app_type, title, browser)
+            work = bool(host or app_type in WORK_APPS or (browser and WEB_WORK.search(title))) and not distraction
+            if host:
+                ai_task = ("ai", host, task or host)
+            elif work and (task or app):
+                ai_task = ("work", app, task or app)
+            else:
+                ai_task = None
+            append_window(Window(piece_left, piece_right, app, title, raw_title, work, distraction, ai_task))
+
     pause_ends = [right for _, right in pauses]
     for window in windows:
         left, right = max(start, window.start), min(end, window.end)
@@ -356,10 +843,16 @@ def collect_feeds(buckets):
     feeds = defaultdict(lambda: defaultdict(list))
     seen = set()
     for name, bucket in buckets.items():
-        kind = bucket_kind(name)
+        if not isinstance(bucket, dict):
+            continue
+        kind = bucket_kind(name, bucket.get("type"))
         if not kind:
             continue
-        host = str(bucket.get("hostname") or name.partition("_")[2]).casefold()
+        raw_host = str(bucket.get("hostname") or "").strip()
+        if not raw_host and "_" in name:
+            raw_host = name.partition("_")[2]
+        host = raw_host.casefold()
+        browser_tag = web_bucket_browser(name, str(bucket.get("client") or "")) if kind == "web" else ""
         for row in bucket.get("events", []):
             if not isinstance(row, dict) or not isinstance(row.get("data"), dict):
                 continue
@@ -376,10 +869,20 @@ def collect_feeds(buckets):
                 if key in seen:
                     continue
                 seen.add(key)
-            feeds[host][kind].append((left, left + duration, data))
-    window_hosts = [host for host, feed in feeds.items() if host and feed["window"]]
-    if "" in feeds and not feeds[""]["window"] and len(window_hosts) == 1:
-        feeds[window_hosts[0]]["agent"].extend(feeds.pop("")["agent"])
+            if kind == "web":
+                feeds[host]["web"].append((left, left + duration, data, browser_tag))
+            else:
+                feeds[host][kind].append((left, left + duration, data))
+    window_hosts = [host for host, feed in feeds.items() if host not in {"", "unknown"} and feed["window"]]
+    if not window_hosts:
+        window_hosts = [host for host, feed in feeds.items() if host and feed["window"]]
+    if len(window_hosts) == 1:
+        primary = window_hosts[0]
+        for orphan in ("", "unknown"):
+            if orphan in feeds and orphan != primary and not feeds[orphan]["window"]:
+                orphan_feed = feeds.pop(orphan)
+                feeds[primary]["agent"].extend(orphan_feed["agent"])
+                feeds[primary]["web"].extend(orphan_feed["web"])
     return feeds
 
 
@@ -592,11 +1095,18 @@ class Analyzer:
         self.mode = mode
         self.aw_url = dataset.get("aw_url", aw_url)
         self.aw_healthy = dataset.get("aw_healthy", mode == "demo")
-        self.feeds = collect_feeds(dataset.get("buckets", {}))
+        raw_buckets = dataset.get("buckets", {})
+        self.web_buckets = sorted(
+            name for name, meta in raw_buckets.items()
+            if isinstance(meta, dict) and bucket_kind(name, meta.get("type")) == "web"
+        )
+        self.web_watcher = bool(self.web_buckets)
+        self.feeds = collect_feeds(raw_buckets)
         self.annotations = dataset.get("annotations", [])
         self.guard_events = dataset.get("guard_events", [])
         apps = os.environ.get("AW_FOCUS_DISTRACTIONS", DEFAULT_DISTRACTIONS)
         self.distractions = {app.strip().casefold() for app in apps.split(",") if app.strip()}
+        self.web_work_domains, self.web_distraction_domains = parse_domain_overrides()
 
     def day(self, day):
         start, end = day_bounds(parse_date(day))
@@ -607,11 +1117,15 @@ class Analyzer:
         segments, pins, glances, escapes, lag_episodes, active = [], [], [], [], [], []
         offline_lags, distraction_lags, annotation_windows = [], [], []
         triggers, task_durations = defaultdict(list), defaultdict(list)
+        task_titles = defaultdict(Counter)
         distraction_seconds = 0.0
         for feed in self.feeds.values():
             pauses = union((max(left, start), min(right, end)) for left, right, data in feed["afk"]
                            if data.get("status") == "afk" and max(left, start) < min(right, end))
-            windows = list(active_windows(feed["window"], start, end, pauses, self.distractions))
+            windows = list(active_windows(
+                feed["window"], start, end, pauses, self.distractions,
+                feed["web"], self.web_work_domains, self.web_distraction_domains,
+            ))
             if annotations:
                 annotation_windows.extend(windows)
             local_pins = list(lifecycle(feed["agent"], start, end))
@@ -633,6 +1147,9 @@ class Analyzer:
                     if window.opening or task_session != window.ai_task:
                         task_durations[window.ai_task].append(0.0)
                     task_durations[window.ai_task][-1] += window.duration
+                    if window.display_task:
+                        weight = max(0.1, window.duration) * (0.001 if window.generic_title else 1.0)
+                        task_titles[window.ai_task][window.display_task] += weight
                 task_session = window.ai_task
                 changed, opening = index in switched, index in opening_indices
                 if flow_previous is not None:
@@ -734,16 +1251,21 @@ class Analyzer:
                 diagnosis += f"提交提示词后 60 秒内切离工作应用的比例为 {kpis['escape_rate_60s']:g}%。"
         else:
             diagnosis = "当天没有可分析的前台活动记录。"
+        resolved_tasks = defaultdict(list)
+        for key, values in task_durations.items():
+            category, host, label_key = key
+            best_label = task_titles[key].most_common(1)[0][0] if key in task_titles else label_key
+            resolved_tasks[(category, host, best_label)].extend(values)
         visible = [*active, *annotated]
         return dict(
-            date=day, mode=self.mode, diagnosis=diagnosis, kpis=kpis,
+            date=day, mode=self.mode, web_watcher=self.web_watcher, diagnosis=diagnosis, kpis=kpis,
             sankey=sankey_data(triggers, len(glances)),
             timeline=dict(day_start_epoch=start, day_end_epoch=end,
                           active_span_start=min((left for left, _ in visible), default=start),
                           active_span_end=max((right for _, right in visible), default=start),
                           segments=segments, agent_pins=sorted(pins, key=lambda pin: pin["timestamp"]),
                           annotations=annotations),
-            ai_sessions=ai_sessions(task_durations),
+            ai_sessions=ai_sessions(resolved_tasks),
             lag_episodes=[episode for _, episode in sorted(lag_episodes, key=lambda item: item[0])],
             hourly=hourly,
         )
@@ -758,4 +1280,5 @@ class Analyzer:
         selected = next((row["date"] for row in reversed(days) if row["active_minutes"]),
                         days[-1]["date"] if days else date.today().isoformat())
         return dict(mode=self.mode, aw_url=self.aw_url, aw_healthy=self.aw_healthy,
+                    web_watcher=self.web_watcher, web_buckets=self.web_buckets,
                     selected_date=selected, days=days)

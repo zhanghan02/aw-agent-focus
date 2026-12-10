@@ -21,7 +21,8 @@ python3 server.py --demo
 ## 接上自己的机器
 
 1. 安装并启动 [ActivityWatch](https://activitywatch.net/)（默认监听 `http://127.0.0.1:5600`）。
-2. 将窗口采样间隔调至 1 秒，并把生命周期打点脚本挂入本机 Claude Code（`~/.claude/settings.json`）与 Codex（`~/.codex/hooks.json`）：
+2. （推荐）在常用浏览器安装官方 [ActivityWatch Web Watcher (`aw-watcher-web`)](https://github.com/ActivityWatch/aw-watcher-web) 扩展（支持 Chrome / Edge / Firefox / Brave），开启浏览器域名级精准归类与同站点翻页合并；未安装时自动回退到窗口标题规则。
+3. 将窗口采样间隔调至 1 秒，并把生命周期打点脚本挂入本机 Claude Code（`~/.claude/settings.json`）与 Codex（`~/.codex/hooks.json`）：
 
    ```sh
    python3 setup_hooks.py configure-aw --poll-time 1 --autostart --start
@@ -29,15 +30,15 @@ python3 server.py --demo
    python3 setup_hooks.py status
    ```
 
-3. 启动本地实时可视化面板：
+4. 启动本地实时可视化面板：
 
    ```sh
    python3 server.py
    ```
 
-   打开 <http://127.0.0.1:8765/> 即可查看本机实时数据；点击全天光谱轴上的任意片段可一键将其标记或取消为「线下讨论 / 会议」。
+   打开 <http://127.0.0.1:8765/> 即可查看本机实时数据（右上角显示 `Live 在线 · Web 域名` 表示已检测到网页扩展桶）；点击全天光谱轴上的任意片段可一键将其标记或取消为「线下讨论 / 会议」。可通过 `AW_FOCUS_WEB_WORK` 与 `AW_FOCUS_WEB_DISTRACTIONS` 环境变量自定义工作或干扰域名（逗号分隔）。
 
-4. （可选，仅 Windows）积累基线后开启 2.5 秒微摩擦防抖遮罩：
+5. （可选，仅 Windows）积累基线后开启 2.5 秒微摩擦防抖遮罩：
 
    ```powershell
    python wechat_guard.py --run
@@ -48,7 +49,8 @@ python3 server.py --demo
 ## 几个设计决定
 
 - **看状态转移拓扑，不看粗粒度总时长。** 真正打碎多 Agent 开发心流的不是“今天聊了 40 分钟微信”，而是每 70 秒点开看 3 秒就关的微逃避循环，以及在同一面板里对 5 个 AI 会话每 8 秒切换一次的人肉轮询。面板重点计算 `前序应用 → 干扰源` 的桑基流向、`<15s` 短切占比与 AI 会话过载轮询标记。
-- **穿透任务栏与托盘的瞬态点击。** 在 Windows 上从右下角系统托盘点击打开聊天软件时，焦点会先在 `explorer.exe`（系统托盘溢出窗口）停留 0.1~1 秒。`analyzer.py` 自动穿透 `<3 秒` 的系统壳层中转，把触发源准确归因到点击前的真实工作窗口。
+- **窗口焦点与 `aw-watcher-web` 域名级时间轴融合。** 仅看窗口标题会把 `localhost` 联调页和技术博客误判成离开工作，也会把同一文档站内的连续点击翻页算成高频闪切。`analyzer.py` 以操作系统前台窗口为真源，在时间轴上叠加 `aw-watcher-web` 激活标签页域名（自动剥离 URL 中的 Query / Hash / 凭证并将内网地址归并为 `localhost` / `intranet`）：将同站点或同代码仓内的连续翻页合并为一段沉浸阅读，对多个网页版 AI 会话标签页之间的快速轮询保留过载告警，并把切向视频、社交与问答站点的行为按具体站点记入桑基图流向。
+- **穿透任务栏、托盘与新标签页的瞬态点击。** 在 Windows 上从右下角系统托盘打开聊天软件或按 `Ctrl+T` 新开标签页输入网址时，焦点会先在 `explorer.exe` 或空白新标签页停留 0.1~3 秒。`analyzer.py` 自动穿透 `<5 秒` 的壳层与新标签页中转，把触发源准确归因到前序真实工作窗口，也不会误记为离开工作。
 - **用原生 Agent Hooks 代替全局键盘钩子。** 不挂 `WH_KEYBOARD_LL` 低级键盘钩子（避免 Windows UIPI 管理员窗口盲区、输入掉帧与安全软件误报），也不截屏喂视觉模型。直接用 Claude Code / Codex 的 `UserPromptSubmit` 与 `Stop` 钩子记录精确时间戳，且**绝不保存 Prompt 原文或环境变量密钥**（仅记录字符长度与项目名）。
 - **区分“线下同事打断”与“切屏分心”。** 纯屏幕探针看不到有人走到工位找你讨论业务，但这类时段通常表现为单一业务页面长停留或伴随交谈产生的键鼠静止（AFK）。分析器将其单列为「线下讨论 / 业务占线」，并支持在时间轴上一键人工标注，不混充失焦损耗。
 - **防抖宽限期从“离开聊天窗口”开始滑动计时。** 如果从打开微信那一刻固定倒计时 90 秒，正常聊了 2 分钟后临时切去浏览器复制一段文字再切回来就会被遮罩误拦。`wechat_guard.py` 改为在已放行会话中持续续期，只有真正离开聊天窗口连续工作满 90 秒后才重新上锁。

@@ -13,15 +13,18 @@ THREADS = (
     ("Claude", "rag-benchmark / Review ranking metrics"),
 )
 WORK = (
-    ("Code", "focus-cli / Build the export fixture"),
-    ("Terminal", "rag-benchmark / Run benchmarks"),
-    ("Code", "shader-lab / Profile the render loop"),
-    ("Terminal", "order-worker / Replay test jobs"),
+    ("Code", "focus-cli / Build the export fixture", None),
+    ("chrome.exe", "asyncio — Asynchronous I/O - Google Chrome", "https://docs.python.org/3/library/asyncio.html"),
+    ("Terminal", "rag-benchmark / Run benchmarks", None),
+    ("chrome.exe", "Trace Inspector - Google Chrome", "http://localhost:5173/inspector"),
+    ("Code", "shader-lab / Profile the render loop", None),
+    ("Terminal", "order-worker / Replay test jobs", None),
 )
 DISTRACTIONS = (
-    ("weixin.exe", "WeChat"),
-    ("chrome.exe", "Home / X - Google Chrome"),
-    ("discord.exe", "Discord Dev"),
+    ("weixin.exe", "WeChat", None),
+    ("chrome.exe", "Home / X - Google Chrome", "https://x.com/home"),
+    ("chrome.exe", "GPU Kernel Deep Dive - YouTube - Google Chrome", "https://www.youtube.com/watch?v=demo"),
+    ("discord.exe", "Discord Dev", None),
 )
 FOCUS_MINUTES = ((40, 38, 37), (58, 64), (43, 45, 45), (46, 49, 50))
 
@@ -29,7 +32,7 @@ FOCUS_MINUTES = ((40, 38, 37), (58, 64), (43, 45, 45), (46, 49, 50))
 def build_demo_dataset(anchor_date: str | None = None):
     anchor = date.fromisoformat(anchor_date) if anchor_date else date.today()
     rng = Random(2468)
-    feeds = {kind: [] for kind in ("window", "afk", "agent")}
+    feeds = {kind: [] for kind in ("window", "afk", "agent", "web-chrome")}
     guards, annotations, dates = [], [], []
 
     def stamp(at):
@@ -45,21 +48,33 @@ def build_demo_dataset(anchor_date: str | None = None):
         at = datetime.combine(day, time(9, 5 + day_index)).timestamp()
         start = at
         daily_opens = (18, 17, 16, 15)[day_index - 3] if guarded else (51, 48, 54)[day_index]
-        wechat, twitter = round(daily_opens * .62), round(daily_opens * .24)
-        targets = [0] * wechat + [1] * twitter + [2] * (daily_opens - wechat - twitter)
+        wechat = round(daily_opens * .54)
+        twitter = round(daily_opens * .20)
+        youtube = round(daily_opens * .14)
+        targets = [0] * wechat + [1] * twitter + [2] * youtube + [3] * (daily_opens - wechat - twitter - youtube)
         rng.shuffle(targets)
         glances = 0
         work_index = 0
 
-        def window(seconds, app, title):
+        def window(seconds, app, title, url=None):
             nonlocal at
             add("window", at, seconds, app=app, title=title)
+            if url:
+                tab_title = title.removesuffix(" - Google Chrome")
+                add("web-chrome", at, seconds, url=url, title=tab_title, audible=False, incognito=False)
             at += seconds
 
         def work(seconds):
             nonlocal work_index
-            window(seconds, *WORK[work_index % len(WORK)])
+            app, title, url = WORK[work_index % len(WORK)]
             work_index += 1
+            if url and "docs.python.org" in url and seconds >= 24:
+                first = round(seconds * .35, 1)
+                window(first, app, "Coroutines and Tasks - Google Chrome",
+                       "https://docs.python.org/3/library/asyncio-task.html")
+                window(seconds - first, app, title, url)
+            else:
+                window(seconds, app, title, url)
 
         def pause(seconds):
             nonlocal at
@@ -80,7 +95,7 @@ def build_demo_dataset(anchor_date: str | None = None):
 
         def glance():
             nonlocal glances
-            sources = (THREADS[0], WORK[0], THREADS[1], WORK[1], THREADS[2])
+            sources = ((*THREADS[0], None), WORK[0], (*THREADS[1], None), WORK[1], (*THREADS[2], None))
             durations = (32, 38, 54, 35, 42) if guarded else (8,) * len(sources)
             source = (0, 0, 2, 0, 1, 2, 0, 4, 3, 0, 2, 1, 0, 4, 2)[glances % 15]
             before = at
@@ -137,7 +152,8 @@ def build_demo_dataset(anchor_date: str | None = None):
             finish_hour(12)
             meeting = at
             agent(at - 15, "UserPromptSubmit", 1)
-            window(900, "Browser", "Browser - Architecture RFC")
+            window(900, "chrome.exe", "Architecture RFC - Google Chrome",
+                   "https://docs.example.com/rfc/agent-gateway")
             agent(meeting + 38, "Stop", 1)
             add("afk", meeting + 180, 540, status="afk")
             work(300)
@@ -181,7 +197,11 @@ def build_demo_dataset(anchor_date: str | None = None):
 
     return {
         "buckets": {
-            f"aw-watcher-{kind}_{HOST}": {"hostname": HOST, "events": events}
+            f"aw-watcher-{kind}_{HOST}": {
+                "hostname": HOST,
+                "type": "web.tab.current" if kind.startswith("web-") else kind,
+                "events": events,
+            }
             for kind, events in feeds.items()
         },
         "guard_events": guards,

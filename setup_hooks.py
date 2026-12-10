@@ -276,8 +276,15 @@ def status(args):
     info = get_aw("info")
     buckets = get_aw("buckets/")
     counts = {}
+    web_buckets = []
     if isinstance(buckets, dict):
         for bucket_id in sorted(buckets):
+            meta = buckets.get(bucket_id)
+            btype = meta.get("type") if isinstance(meta, dict) else None
+            lower_id = bucket_id.casefold()
+            if (lower_id == "aw-watcher-web" or lower_id.startswith(("aw-watcher-web-", "aw-watcher-web_"))
+                    or str(btype or "").casefold() == "web.tab.current"):
+                web_buckets.append(bucket_id)
             count = get_aw(bucket_path(bucket_id) + "/events/count")
             counts[bucket_id] = count if type(count) is int else None
     spool = DATA_DIR / "spool.jsonl"
@@ -292,7 +299,12 @@ def status(args):
         "poll_time": poll_time,
         "config_error": config_error,
         "autostart": startup_status(),
-        "api": {"healthy": isinstance(info, dict) and isinstance(buckets, dict), "info": info, "buckets": counts},
+        "api": {
+            "healthy": isinstance(info, dict) and isinstance(buckets, dict),
+            "info": info,
+            "buckets": counts,
+            "web_watcher_buckets": web_buckets,
+        },
         "hooks": {agent: hook_registration(path, agent) for agent, path in hook_paths(args).items()},
         "pending_spool_events": pending,
     }
@@ -308,6 +320,7 @@ def status(args):
     print(f"ActivityWatch API healthy: {result['api']['healthy']}")
     for bucket_id, count in counts.items():
         print(f"  {bucket_id}: {count if count is not None else 'count unavailable'}")
+    print(f"Web watcher buckets: {', '.join(web_buckets) if web_buckets else 'not detected (install aw-watcher-web extension)'}")
     for agent, registration in result["hooks"].items():
         print(f"{agent} hooks registered: {registration['registered']} ({registration['path']})")
     print(f"Pending spool events: {pending}")

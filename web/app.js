@@ -13,7 +13,16 @@ const appColors = {
   "T3 Code": "var(--cyan)", Claude: "var(--purple)", Code: "var(--blue)", "VS Code": "var(--blue)",
   Cursor: "var(--indigo)", Terminal: "var(--slate)", WeChat: "var(--rose)",
   X: "var(--amber)", Discord: "var(--fuchsia)", Telegram: "var(--blue)",
-  Chrome: "var(--cyan)", Edge: "var(--blue)", Obsidian: "var(--purple)", "WPS Office": "var(--indigo)",
+  Bilibili: "var(--rose)", YouTube: "var(--rose)", Zhihu: "var(--amber)",
+  "小红书": "var(--rose)", Weibo: "var(--amber)", Reddit: "var(--amber)",
+  "抖音": "var(--fuchsia)", TikTok: "var(--fuchsia)",
+  Chrome: "var(--cyan)", "Chrome (Web AI)": "var(--cyan)",
+  Edge: "var(--blue)", "Edge (Web AI)": "var(--blue)",
+  Firefox: "var(--indigo)", "Firefox (Web AI)": "var(--indigo)",
+  Brave: "var(--cyan)", "Brave (Web AI)": "var(--cyan)",
+  Safari: "var(--blue)", "Safari (Web AI)": "var(--blue)",
+  Browser: "var(--cyan)", "Browser (Web AI)": "var(--cyan)",
+  Obsidian: "var(--purple)", "WPS Office": "var(--indigo)",
 };
 const icons = {
   focus: "M2 12h4l2-5 4 10 3-8 2 3h5",
@@ -250,11 +259,18 @@ function scoreTone(score) {
 }
 
 function renderDates() {
-  const { days, mode, aw_healthy, aw_url } = state.dates;
+  const { days, mode, aw_healthy, aw_url, web_watcher, web_buckets } = state.dates;
   const badge = $("mode");
   badge.className = "mode " + (mode === "demo" ? "demo" : aw_healthy ? "live" : "offline");
-  badge.textContent = mode === "demo" ? "Demo 演示" : aw_healthy ? "Live 在线" : "Live 离线";
-  badge.title = mode === "live" ? aw_url || "" : "使用虚构工作日数据";
+  badge.textContent = mode === "demo"
+    ? "Demo 演示" + (web_watcher ? " · Web 域名" : "")
+    : aw_healthy
+      ? (web_watcher ? "Live 在线 · Web 域名" : "Live 在线 · 仅窗口标题")
+      : "Live 离线";
+  badge.title = mode === "live"
+    ? [aw_url, web_watcher ? "已接入域名桶: " + (web_buckets || []).join(", ")
+      : "未检测到 aw-watcher-web 浏览器扩展，当前使用窗口标题回退分类"].filter(Boolean).join(" · ")
+    : "使用虚构工作日数据（含 aw-watcher-web 域名级融合演示）";
   const maxFocus = peak(days.map(day => day.deep_focus_minutes));
   const maxOpens = peak(days.map(day => day.distraction_opens));
   const milestone = days.findIndex(day => day.guard_esc_saves > 0);
@@ -971,7 +987,7 @@ $("session-toggle").addEventListener("click", () => setSessionFilter(state.sessi
 function sessionBadge(session) {
   if (session.over_polling) return ["rose", "⚠ 高频轮询", "打地鼠轮询 · 至少 5 段，平均停留少于 15 秒"];
   if (session.category === "work") {
-    const reading = ["Obsidian", "WPS Office", "Chrome", "Edge", "Notion"].includes(session.host);
+    const reading = ["Obsidian", "WPS Office", "Chrome", "Edge", "Firefox", "Brave", "Safari", "Arc", "Browser", "Notion"].includes(session.host);
     if (session.avg_dwell_seconds >= 45) return ["focus", reading ? "● 沉浸阅读" : "● 沉浸创作", "单段平均驻留 ≥ 45 秒"];
     return ["neutral", reading ? "● 阅读浏览" : "● 常规创作", ""];
   }
