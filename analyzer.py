@@ -50,6 +50,11 @@ WORK_APPS = {"code", "visual studio code", "devenv", "idea", "idea64", "pycharm"
              "terminal", "windowsterminal", "windows terminal", "wt", "pwsh", "powershell",
              "iterm2", "gnome-terminal", "vim", "nvim", "obsidian", "notion", "winword",
              "wps", "wpspdf", "pages", "libreoffice", "soffice", "docs", "document"}
+AUX_APPS = {"clash-verge", "clash verge", "clash", "v2rayn", "flclash", "fleurdict", "eudic",
+            "goldendict", "1password", "bitwarden", "keepassxc", "snipaste", "pixpin",
+            "everything", "listary", "powertoys"}
+WEB_AUX_DOMAINS = {"translate.google.com", "deepl.com", "fanyi.baidu.com", "fanyi.youdao.com"}
+VALID_RULE_ROLES = {"work", "aux", "distraction"}
 SHELL_TITLES = {"", "系统托盘溢出窗口。", "系统托盘溢出窗口", "任务栏", "taskbar",
                 "system tray", "notification area", "新通知"}
 NEWTAB_TITLES = {"", "新标签页", "new tab", "无标题", "untitled", "空白页", "about:blank", "start page"}
@@ -323,6 +328,139 @@ def read_annotations(path):
     return rows
 
 
+def normalize_rule_target(kind, target):
+    text = str(target or "").strip().casefold()
+    if not text:
+        return ""
+    if kind == "domain":
+        text = text.lstrip(".").removeprefix("www.").split("/", 1)[0]
+    elif kind == "app":
+        text = ntpath.basename(text).removesuffix(".exe").strip()
+    return text
+
+
+def read_domain_rules(path):
+    empty_rules = {"domains": {}, "apps": {}}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, OSError, ValueError):
+        return empty_rules
+    if not isinstance(raw, dict):
+        return empty_rules
+    cleaned = {"domains": {}, "apps": {}}
+    for section, kind in (("domains", "domain"), ("apps", "app")):
+        mapping = raw.get(section)
+        if not isinstance(mapping, dict):
+            continue
+        for key, role in mapping.items():
+            norm_key = normalize_rule_target(kind, key)
+            norm_role = str(role or "").strip().casefold()
+            if norm_key and norm_role in VALID_RULE_ROLES:
+                cleaned[section][norm_key] = norm_role
+    return cleaned
+
+
+def read_t3_lifecycle(start, end, db_path=None):
+    """Read local T3 Code turn lifecycle timestamps in read-only mode without message content or account IDs."""
+    env_db = os.environ.get("AW_FOCUS_T3_DB")
+    if env_db is not None and env_db.strip().casefold() in {"", "0", "none", "off", "false"}:
+        return []
+    path = Path(env_db).expanduser() if env_db else (db_path or (Path.home() / ".t3/userdata/statev2.sqlite"))
+    if not path.is_file():
+        return []
+    lower_iso = datetime.fromtimestamp(max(0.0, start - 7200), timezone.utc).isoformat().replace("+00:00", "Z")
+    upper_iso = datetime.fromtimestamp(end + 60, timezone.utc).isoformat().replace("+00:00", "Z")
+    events = []
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as conn:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "orchestration_v2_projection_runs" in tables:
+                for run_id, status, requested_at, completed_at, proj_title, ws_root in conn.execute(
+                    """
+                    SELECT r.run_id, r.status, r.requested_at, r.completed_at, p.title, p.workspace_root
+                    FROM orchestration_v2_projection_runs r
+                    LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+                    LEFT JOIN projection_projects p ON p.project_id = t.project_id
+                    WHERE (r.requested_at >= ? AND r.requested_at <= ?)
+                       OR (r.completed_at IS NOT NULL AND r.completed_at >= ? AND r.completed_at <= ?)
+                    """,
+                    (lower_iso, upper_iso, lower_iso, upper_iso),
+                ):
+                    project = ntpath.basename(str(ws_root).rstrip("\\/")) if ws_root else clean(proj_title or "")
+                    session_id = f"t3:{run_id}"
+                    if requested_at:
+                        try:
+                            req_ts = timestamp(requested_at.replace("Z", "+00:00"))
+                            if start <= req_ts < end:
+                                events.append({
+                                    "timestamp": req_ts,
+                                    "duration": 0.0,
+                                    "data": {
+                                        "agent": "T3 Code",
+                                        "event": "UserPromptSubmit",
+                                        "phase": "thinking_start",
+                                        "session_id": session_id,
+                                        "project": project,
+                                    },
+                                })
+                        except (TypeError, ValueError, OSError):
+                            pass
+                    if completed_at:
+                        try:
+                            done_ts = timestamp(completed_at.replace("Z", "+00:00"))
+                            if start <= done_ts < end:
+                                st = str(status or "").casefold()
+                                ev_name = ("StopFailure" if st == "failed"
+                                           else "Interrupt" if st in {"cancelled", "canceled", "interrupted"}
+                                           else "Stop")
+                                events.append({
+                                    "timestamp": done_ts,
+                                    "duration": 0.0,
+                                    "data": {
+                                        "agent": "T3 Code",
+                                        "event": ev_name,
+                                        "phase": "turn_end",
+                                        "session_id": session_id,
+                                        "project": project,
+                                    },
+                                })
+                        except (TypeError, ValueError, OSError):
+                            pass
+            if "orchestration_v2_projection_runtime_requests" in tables:
+                for req_id, created_at, proj_title, ws_root in conn.execute(
+                    """
+                    SELECT r.runtime_request_id, r.created_at, p.title, p.workspace_root
+                    FROM orchestration_v2_projection_runtime_requests r
+                    LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+                    LEFT JOIN projection_projects p ON p.project_id = t.project_id
+                    WHERE r.created_at >= ? AND r.created_at <= ?
+                    """,
+                    (lower_iso, upper_iso),
+                ):
+                    if not created_at:
+                        continue
+                    try:
+                        req_ts = timestamp(created_at.replace("Z", "+00:00"))
+                    except (TypeError, ValueError, OSError):
+                        continue
+                    if start <= req_ts < end:
+                        project = ntpath.basename(str(ws_root).rstrip("\\/")) if ws_root else clean(proj_title or "")
+                        events.append({
+                            "timestamp": req_ts,
+                            "duration": 0.0,
+                            "data": {
+                                "agent": "T3 Code",
+                                "event": "PermissionRequest",
+                                "phase": "blocked_waiting",
+                                "session_id": f"t3req:{req_id}",
+                                "project": project,
+                            },
+                        })
+    except (OSError, sqlite3.Error, ValueError):
+        return []
+    return events
+
+
 def load_live_dataset(start, end, aw_url=None, data_dir=None, extra_state_dir=None):
     aw_url = normalize_aw_url(aw_url or os.environ.get("AW_BASE_URL") or DEFAULT_AW_URL)
     primary, dirs = state_paths(data_dir, extra_state_dir)
@@ -335,6 +473,9 @@ def load_live_dataset(start, end, aw_url=None, data_dir=None, extra_state_dir=No
             buckets = read_sqlite(sqlite_path(), start, end)
         except (OSError, ValueError, sqlite3.Error):
             buckets = {}
+    t3_events = read_t3_lifecycle(start, end)
+    if t3_events:
+        buckets.setdefault("aw-watcher-agent_unknown", {"hostname": "unknown", "events": []})["events"].extend(t3_events)
     guards = {}
     for directory in dirs:
         for row in read_jsonl(directory / "spool.jsonl"):
@@ -348,6 +489,8 @@ def load_live_dataset(start, end, aw_url=None, data_dir=None, extra_state_dir=No
             guards[json.dumps(row, sort_keys=True)] = row
     return dict(buckets=buckets, guard_events=list(guards.values()),
                 annotations=read_annotations(primary / "annotations.json"),
+                domain_rules=read_domain_rules(primary / "domain_rules.json"),
+                t3_probe=bool(t3_events) or (Path.home() / ".t3/userdata/statev2.sqlite").is_file(),
                 aw_url=aw_url, aw_healthy=healthy)
 
 
@@ -429,7 +572,8 @@ def domain_in(host, domains):
     return any(candidate in domains for candidate in domain_suffixes(host))
 
 
-def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozenset(), distraction_overrides=None):
+def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozenset(),
+                     distraction_overrides=None, aux_overrides=frozenset()):
     """Parse an aw-watcher-web URL without retaining query, fragment or credentials."""
     distraction_overrides = distraction_overrides or {}
     text = str(raw_url or "").strip()
@@ -499,13 +643,15 @@ def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozense
             if "." not in host and host.isalnum():
                 local_scope = f"{host}:{port}" if port else host
 
-    # Check user overrides first (work override beats default distractions)
+    # Check user overrides first (work / aux overrides beat default distractions)
     user_work = domain_in(host, work_overrides)
-    _, user_distraction = (None, None) if user_work else lookup_domain(host, distraction_overrides)
+    user_aux = not user_work and domain_in(host, aux_overrides)
+    _, user_distraction = (None, None) if (user_work or user_aux) else lookup_domain(host, distraction_overrides)
     if user_distraction:
-        return dict(kind="distraction", app=user_distraction, title=title or host,
-                    task=None, display_task="",
-                    context=("web-distraction", user_distraction.casefold(), host), transient_newtab=False)
+        label_dist = DISTRACTION_LABELS.get(user_distraction.casefold(), user_distraction)
+        return dict(kind="distraction", app=label_dist, title=title or host,
+                    task=None, display_task="", rule_target=("domain", host),
+                    context=("web-distraction", label_dist.casefold(), host), transient_newtab=False)
 
     # Web AI hosts (including x.com/i/grok and github.com/copilot)
     _, ai_brand = lookup_domain(host, WEB_AI_DOMAINS)
@@ -526,11 +672,11 @@ def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozense
                     generic_title=generic,
                     context=("web-ai", ai_host.casefold(), thread_scope), transient_newtab=False)
 
-    if not user_work and not local_scope:
+    if not user_work and not user_aux and not local_scope:
         _, dist_label = lookup_domain(host, WEB_DISTRACTION_DOMAINS)
         if dist_label:
             return dict(kind="distraction", app=dist_label, title=title or host,
-                        task=None, display_task="",
+                        task=None, display_task="", rule_target=("domain", host),
                         context=("web-distraction", dist_label.casefold(), host), transient_newtab=False)
 
     matched_forge, _ = lookup_domain(host, {d: d for d in CODE_FORGE_DOMAINS})
@@ -540,6 +686,12 @@ def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozense
         site_scope = local_scope
     else:
         site_scope = f"{host}:{port}" if port and port not in {80, 443} else host
+
+    if user_aux or (not user_work and domain_in(host, WEB_AUX_DOMAINS)):
+        aux_title = f"{site_scope} / {title}" if title and title.casefold() != site_scope.casefold() else site_scope
+        return dict(kind="aux", app=browser_label, title=aux_title,
+                    task=None, display_task="", rule_target=("domain", host),
+                    context=("web-aux", browser_label.casefold(), site_scope.casefold()), transient_newtab=False)
 
     first_label = host.split(".", 1)[0]
     raw_path = parts.path.casefold()
@@ -564,12 +716,12 @@ def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozense
             generic = True
         return dict(kind="work", app=browser_label, title=display,
                     task=("work", browser_label, site_scope), display_task=display,
-                    generic_title=generic,
+                    generic_title=generic, rule_target=("domain", host),
                     context=("web-work", browser_label.casefold(), site_scope.casefold()), transient_newtab=False)
 
     neutral_title = f"{site_scope} / {title}" if title and title.casefold() != site_scope.casefold() else site_scope
     return dict(kind="neutral", app=browser_label, title=neutral_title,
-                task=None, display_task="",
+                task=None, display_task="", rule_target=("domain", host),
                 context=("web-neutral", browser_label.casefold(), site_scope.casefold()), transient_newtab=False)
 
 
@@ -719,6 +871,8 @@ class Window:
     context_key: tuple[str, ...] | None = None
     display_task: str = ""
     generic_title: bool = False
+    aux: bool = False
+    rule_target: tuple[str, str] | None = None
 
     @property
     def duration(self):
@@ -730,7 +884,9 @@ class Window:
 
 
 def active_windows(events, start, end, pauses, distractions, web_events=(),
-                   work_domains=frozenset(), distraction_domains=None):
+                   work_domains=frozenset(), distraction_domains=None,
+                   aux_domains=frozenset(), app_rules=None):
+    app_rules = app_rules or {}
     ordered = sorted(events, key=lambda row: row[0])
     prepared_tabs = prepare_web_tabs(web_events) if web_events else {}
     windows = []
@@ -778,7 +934,8 @@ def active_windows(events, start, end, pauses, distractions, web_events=(),
         for piece_left, piece_right, web_url, web_title in slices:
             if web_url:
                 classified = classify_web_url(
-                    web_url, web_title or raw_title, browser_label, work_domains, distraction_domains,
+                    web_url, web_title or raw_title, browser_label,
+                    work_domains, distraction_domains, aux_domains,
                 )
                 if classified:
                     if classified["transient_newtab"] and piece_right - piece_left < 5:
@@ -791,6 +948,8 @@ def active_windows(events, start, end, pauses, distractions, web_events=(),
                         context_key=classified["context"],
                         display_task=classified.get("display_task", ""),
                         generic_title=bool(classified.get("generic_title")),
+                        aux=(kind == "aux"),
+                        rule_target=classified.get("rule_target"),
                     ))
                     continue
 
@@ -799,6 +958,7 @@ def active_windows(events, start, end, pauses, distractions, web_events=(),
                 skipped_transient = True
                 continue
             title = clean(raw_title)
+            custom_app_role = None if browser else app_rules.get(app_type)
             web_distraction = browser and bool(WEB_DISTRACTION.search(stripped_browser))
             distraction_label = None
             if web_distraction:
@@ -812,21 +972,38 @@ def active_windows(events, start, end, pauses, distractions, web_events=(),
                         distraction_label = mapped
                         break
                 distraction_label = distraction_label or "X"
-            distraction = key in distractions or app_type in distractions or web_distraction
+            if custom_app_role in {"work", "aux"}:
+                distraction = False
+            elif custom_app_role == "distraction":
+                distraction = True
+            else:
+                distraction = key in distractions or app_type in distractions or web_distraction
             host = AI_HOSTS.get(app_type)
             if browser and WEB_AI.search(title):
                 host = f"{browser_label} (Web AI)"
             app = (distraction_label if web_distraction else
                    DISTRACTION_LABELS.get(app_type, AI_HOSTS.get(app_type, FLOW_APP_NAMES.get(app_type, raw_app))))
             task = format_task_title(app_type, title, browser)
-            work = bool(host or app_type in WORK_APPS or (browser and WEB_WORK.search(title))) and not distraction
-            if host:
+            aux = bool(not browser and not distraction and (
+                custom_app_role == "aux" or (custom_app_role is None and (app_type in AUX_APPS or app.casefold() in AUX_APPS))
+            ))
+            work = bool(
+                not distraction and not aux and (
+                    custom_app_role == "work" or host or app_type in WORK_APPS
+                    or (browser and WEB_WORK.search(title))
+                )
+            )
+            if host and work:
                 ai_task = ("ai", host, task or host)
             elif work and (task or app):
                 ai_task = ("work", app, task or app)
             else:
                 ai_task = None
-            append_window(Window(piece_left, piece_right, app, title, raw_title, work, distraction, ai_task))
+            rule_target = None if browser or app_type in FLOW_HELPERS else ("app", app_type)
+            append_window(Window(
+                piece_left, piece_right, app, title, raw_title, work, distraction, ai_task,
+                aux=aux, rule_target=rule_target,
+            ))
 
     pause_ends = [right for _, right in pauses]
     for window in windows:
@@ -903,7 +1080,7 @@ def day_annotations(rows, day, start, end):
 
 
 def traffic(windows, pauses):
-    switches, flashes, opens, escapes, bursts = set(), set(), [], [], set()
+    switches, flashes, opens, escapes, bursts, co_work = set(), set(), [], [], set(), set()
     rapid = deque()
     glance = None
     pause_ends = [right for _, right in pauses]
@@ -922,12 +1099,23 @@ def traffic(windows, pauses):
                 while window.start - windows[rapid[0]].start > 120:
                     rapid.popleft()
                 if len(rapid) >= 6:
-                    bursts.update(range(rapid[0] - 1, index + int(window.duration < 15)))
+                    span_indices = list(range(rapid[0] - 1, index + int(window.duration < 15)))
+                    span_wins = [windows[i] for i in span_indices]
+                    clean_cowork = (
+                        all((w.work or w.aux) and not w.distraction for w in span_wins)
+                        and any(w.work for w in span_wins)
+                        and len({w.context for w in span_wins}) <= 3
+                    )
+                    if clean_cowork:
+                        co_work.update(i for i in span_indices if i not in bursts)
+                    else:
+                        co_work.difference_update(span_indices)
+                        bursts.update(span_indices)
             else:
                 rapid.clear()
         elif not adjacent or not window.opening:
             rapid.clear()
-        if window.opening and not window.work and (changed or not adjacent):
+        if window.opening and not window.work and not window.aux and (changed or not adjacent):
             escapes.append(window.start)
         resumed = previous is not None and not window.opening and previous.context == window.context
         same_distraction = (adjacent or resumed) and previous.distraction and previous.app == window.app
@@ -938,15 +1126,65 @@ def traffic(windows, pauses):
             glance = None
         if glance is not None:
             glance[1] += window.duration
-    return switches, flashes, opens, escapes, bursts
+    return switches, flashes, opens, escapes, bursts, co_work
 
 
-def segment(start, end, kind, app, title, switches=0, annotation_id=None):
-    return dict(start=start, end=end, kind=kind, app=app, title=title,
-                switches=switches, annotation_id=annotation_id)
+def segment(start, end, kind, app, title, switches=0, annotation_id=None, _work=False, _aux=False):
+    row = dict(start=start, end=end, kind=kind, app=app, title=title,
+               switches=switches, annotation_id=annotation_id)
+    if _work:
+        row["_work"] = True
+    if _aux:
+        row["_aux"] = True
+    return row
 
 
-def work_segments(windows, switches, bursts, annotated, pauses):
+def stitch_focus_segments(segments, gaps, gap_ends):
+    """Allow <=2 brief auxiliary lookups (<=15s) or Esc-aborted micro-glances (<=4s, total <=20s) inside focus spans."""
+    stitched = []
+    index = 0
+    while index < len(segments):
+        current = dict(segments[index])
+        grace_used = 0.0
+        grace_count = 0
+        while (current.get("_work") and current.get("annotation_id") is None
+               and index + 2 < len(segments) and grace_count < 2):
+            bridge = segments[index + 1]
+            nxt = segments[index + 2]
+            if (bridge.get("annotation_id") is not None or nxt.get("annotation_id") is not None
+                    or not nxt.get("_work")):
+                break
+            if (current["app"], current["title"]) != (nxt["app"], nxt["title"]):
+                break
+            if max(current["end"] - current["start"], nxt["end"] - nxt["start"]) < 90.0:
+                break
+            gap1 = bisect_right(gap_ends, current["end"])
+            gap2 = bisect_right(gap_ends, bridge["end"])
+            if not ((gap1 == len(gaps) or gaps[gap1][0] >= bridge["start"])
+                    and (gap2 == len(gaps) or gaps[gap2][0] >= nxt["start"])):
+                break
+            if bridge["start"] - current["end"] > 5.0 or nxt["start"] - bridge["end"] > 5.0:
+                break
+            bridge_span = nxt["start"] - current["end"]
+            is_aux_bridge = (bridge.get("_aux") or bridge.get("_work") or bridge["kind"] == "co_work") and bridge_span <= 15.0
+            is_esc_bounce = bridge["kind"] == "distraction_glance" and (bridge["end"] - bridge["start"]) <= 4.0 and bridge_span <= 5.0
+            if not (is_aux_bridge or is_esc_bounce) or grace_used + bridge_span > 20.0:
+                break
+            grace_used += bridge_span
+            grace_count += 1
+            current["end"] = nxt["end"]
+            current["switches"] += bridge["switches"] + nxt["switches"]
+            total_span = current["end"] - current["start"]
+            current["kind"] = "deep_focus" if total_span >= 1200 else ("focused_work" if total_span >= 120 else "normal_work")
+            index += 2
+        current.pop("_work", None)
+        current.pop("_aux", None)
+        stitched.append(current)
+        index += 1
+    return stitched
+
+
+def work_segments(windows, switches, bursts, annotated, pauses, co_work=frozenset()):
     output = []
     annotation_ends = [right for _, right in annotated]
     gaps = union([*pauses, *annotated])
@@ -957,6 +1195,8 @@ def work_segments(windows, switches, bursts, annotated, pauses):
                 kind = "distraction_glance"
             elif index in bursts:
                 kind = "thrashing_burst"
+            elif index in co_work and right - left < 120:
+                kind = "co_work"
             elif window.work and right - left >= 1200:
                 kind = "deep_focus"
             elif window.work and right - left >= 120:
@@ -967,20 +1207,22 @@ def work_segments(windows, switches, bursts, annotated, pauses):
             app, title = window.app, window.title
             if kind == "thrashing_burst":
                 app, title = "Multiple apps", "Rapid context switches"
+            elif kind == "co_work":
+                app, title = "联调工作集", f"{window.app} · 跨窗口协作联调"
             previous = output[-1] if output else None
             if previous and previous["kind"] == kind:
                 gap = bisect_right(gap_ends, previous["end"])
                 clear = gap == len(gaps) or gaps[gap][0] >= left
                 same_context = (previous["app"], previous["title"]) == (app, title)
                 distance = left - previous["end"]
-                merge = (0 <= distance <= SWITCH_GAP if kind == "thrashing_burst" else
+                merge = (0 <= distance <= SWITCH_GAP if kind in {"thrashing_burst", "co_work"} else
                          0 <= distance <= 1 and kind not in {"deep_focus", "focused_work"} and same_context)
                 if clear and merge:
                     previous["end"] = right
                     previous["switches"] += switched
                     continue
-            output.append(segment(left, right, kind, app, title, switched))
-    return output
+            output.append(segment(left, right, kind, app, title, switched, _work=window.work, _aux=window.aux))
+    return stitch_focus_segments(output, gaps, gap_ends)
 
 
 def annotation_segments(annotations, windows):
@@ -999,12 +1241,24 @@ def annotation_segments(annotations, windows):
 
 
 def lifecycle(events, start, end):
+    emitted = []
     for at, _, data in sorted(events, key=lambda row: row[0]):
         event = str(data.get("event") or "")
         phase = PHASES.get(event.casefold(), data.get("phase"))
-        if start <= at < end and phase in ("thinking_start", "turn_end", "blocked_waiting"):
-            yield dict(timestamp=at, time_label=label(at), agent=clean(data.get("agent") or "agent"),
-                       event=clean(event), phase=phase, project=clean(data.get("project")))
+        if not (start <= at < end and phase in ("thinking_start", "turn_end", "blocked_waiting")):
+            continue
+        agent = clean(data.get("agent") or "agent")
+        project = clean(data.get("project"))
+        # Deduplicate overlapping T3 Code + delegated CLI hook pins within 2.5s on the same phase & project.
+        if any(abs(at - prev["timestamp"]) <= 2.5 and prev["phase"] == phase
+               and (not project or not prev["project"] or prev["project"].casefold() == project.casefold())
+               and prev["agent"] != agent
+               for prev in reversed(emitted[-8:])):
+            continue
+        pin = dict(timestamp=at, time_label=label(at), agent=agent,
+                   event=clean(event), phase=phase, project=project)
+        emitted.append(pin)
+        yield pin
 
 
 def idle_lags(pins, windows, pauses, annotated, switches):
@@ -1095,6 +1349,7 @@ class Analyzer:
         self.mode = mode
         self.aw_url = dataset.get("aw_url", aw_url)
         self.aw_healthy = dataset.get("aw_healthy", mode == "demo")
+        self.t3_probe = bool(dataset.get("t3_probe", False))
         raw_buckets = dataset.get("buckets", {})
         self.web_buckets = sorted(
             name for name, meta in raw_buckets.items()
@@ -1104,9 +1359,21 @@ class Analyzer:
         self.feeds = collect_feeds(raw_buckets)
         self.annotations = dataset.get("annotations", [])
         self.guard_events = dataset.get("guard_events", [])
+        raw_rules = dataset.get("domain_rules") or {}
+        self.domain_rules = {
+            "domains": dict(raw_rules.get("domains") or {}) if isinstance(raw_rules, dict) else {},
+            "apps": dict(raw_rules.get("apps") or {}) if isinstance(raw_rules, dict) else {},
+        }
         apps = os.environ.get("AW_FOCUS_DISTRACTIONS", DEFAULT_DISTRACTIONS)
         self.distractions = {app.strip().casefold() for app in apps.split(",") if app.strip()}
-        self.web_work_domains, self.web_distraction_domains = parse_domain_overrides()
+        env_work, env_dist = parse_domain_overrides()
+        rule_work = {d for d, r in self.domain_rules["domains"].items() if r == "work"}
+        rule_aux = {d for d, r in self.domain_rules["domains"].items() if r == "aux"}
+        rule_dist = {d: d for d, r in self.domain_rules["domains"].items() if r == "distraction"}
+        self.web_work_domains = env_work | rule_work
+        self.web_aux_domains = rule_aux
+        self.web_distraction_domains = {**rule_dist, **env_dist}
+        self.app_rules = self.domain_rules["apps"]
 
     def day(self, day):
         start, end = day_bounds(parse_date(day))
@@ -1118,6 +1385,9 @@ class Analyzer:
         offline_lags, distraction_lags, annotation_windows = [], [], []
         triggers, task_durations = defaultdict(list), defaultdict(list)
         task_titles = defaultdict(Counter)
+        rule_candidates_dur = Counter()
+        rule_candidates_cnt = Counter()
+        rule_candidates_titles = defaultdict(Counter)
         distraction_seconds = 0.0
         for feed in self.feeds.values():
             pauses = union((max(left, start), min(right, end)) for left, right, data in feed["afk"]
@@ -1125,13 +1395,14 @@ class Analyzer:
             windows = list(active_windows(
                 feed["window"], start, end, pauses, self.distractions,
                 feed["web"], self.web_work_domains, self.web_distraction_domains,
+                self.web_aux_domains, self.app_rules,
             ))
             if annotations:
                 annotation_windows.extend(windows)
             local_pins = list(lifecycle(feed["agent"], start, end))
             prompts = [pin["timestamp"] for pin in local_pins if pin["phase"] == "thinking_start"]
-            switched, flashed, opened, departures, bursts = traffic(windows, pauses)
-            segments.extend(work_segments(windows, switched, bursts, annotated, pauses))
+            switched, flashed, opened, departures, bursts, co_work = traffic(windows, pauses)
+            segments.extend(work_segments(windows, switched, bursts, annotated, pauses, co_work))
             pins.extend(local_pins)
             opening_indices = {index for index, _ in opened}
             rolling = deque()
@@ -1143,6 +1414,16 @@ class Analyzer:
                 active.append((window.start, window.end))
                 if window.distraction:
                     distraction_seconds += window.duration
+                if window.rule_target:
+                    rk, rt = window.rule_target
+                    configured = (self.domain_rules["domains"].get(rt) if rk == "domain"
+                                  else self.domain_rules["apps"].get(rt))
+                    is_unclassified = not window.work and not window.distraction and not window.aux
+                    if is_unclassified or configured:
+                        rule_candidates_dur[(rk, rt)] += window.duration
+                        rule_candidates_cnt[(rk, rt)] += 1
+                        sample = window.title or window.app or rt
+                        rule_candidates_titles[(rk, rt)][sample] += max(0.1, window.duration)
                 if window.ai_task:
                     if window.opening or task_session != window.ai_task:
                         task_durations[window.ai_task].append(0.0)
@@ -1172,8 +1453,9 @@ class Analyzer:
                 hour["switches"] += int(changed)
                 hour["flashes"] += int(index in flashed)
                 hour["distraction_opens"] += int(opening)
-                rolling.append((window.start, changed, opening))
-                rolling_switches += changed
+                cowork_hop = index in co_work and not opening
+                rolling.append((window.start, 0 if cowork_hop else int(changed), opening))
+                rolling_switches += 0 if cowork_hop else int(changed)
                 rolling_opens += opening
                 while window.start - rolling[0][0] > 1800:
                     _, old_switch, old_open = rolling.popleft()
@@ -1200,8 +1482,10 @@ class Analyzer:
                        start_label=label(row["start"]), end_label=label(row["end"]))
         deep = [row for row in segments if row["kind"] == "deep_focus"]
         focused = [row for row in segments if row["kind"] == "focused_work"]
+        cowork_segs = [row for row in segments if row["kind"] == "co_work"]
         deep_intervals = union((row["start"], row["end"]) for row in deep)
         focused_intervals = union((row["start"], row["end"]) for row in focused)
+        cowork_intervals = union((row["start"], row["end"]) for row in cowork_segs)
         # UTC hour steps preserve elapsed time on 23- and 25-hour local days.
         at = start
         while at < end:
@@ -1221,14 +1505,18 @@ class Analyzer:
                 continue
             if start <= at < end:
                 event = str(row.get("event") or row.get("outcome") or "")
-                guard[event] += 1
+                if event in {"dismissed_esc", "dismissed_timeout", "dismissed_lock"}:
+                    guard["dismissed_esc"] += 1
+                else:
+                    guard[event] += 1
                 if row.get("circuit_breaker") or event in {"circuit_break", "circuit_breaker"}:
                     guard["breaks"] += 1
                     hourly[datetime.fromtimestamp(at).hour]["oom_warning"] = True
         kpis = dict(
             active_minutes=minutes(active_seconds), deep_focus_minutes=minutes(covers(deep_intervals, start, end)),
             deep_focus_blocks=len(deep), focused_work_minutes=minutes(covers(focused_intervals, start, end)),
-            focused_work_blocks=len(focused), distraction_opens=len(glances),
+            focused_work_blocks=len(focused), co_work_minutes=minutes(covers(cowork_intervals, start, end)),
+            distraction_opens=len(glances),
             distraction_minutes=minutes(distraction_seconds), median_distraction_seconds=midpoint(glances),
             short_glance_rate=percent(sum(duration < 15 for duration in glances), len(glances)),
             switches_per_hour=round(switches * 3600 / active_seconds, 1) if active_seconds else 0.0,
@@ -1238,15 +1526,17 @@ class Analyzer:
             distraction_lag_minutes=minutes(covers(union(distraction_lags), start, end)),
             offline_hold_minutes=minutes(covers(union(offline_lags), start, end)),
             guard_esc_saves=guard["dismissed_esc"], guard_allowed=guard["allowed"],
-            guard_circuit_breaks=guard["breaks"],
+            guard_circuit_breaks=guard["breaks"], guard_nudges=guard["agent_nudge"],
         )
         if active_seconds:
-            focus_tail = (f"形成 {len(deep)} 段深水区专注。"
+            focus_tail = (f"形成 {len(deep)} 段深水区专注（{kpis['deep_focus_minutes']:g} 分钟）。"
                           if deep else
                           f"形成 0 段 ≥20 分钟深水区（另有 {len(focused)} 段 2–20 分钟沉浸专注，共 {kpis['focused_work_minutes']:g} 分钟）。"
                           if focused else
                           "形成 0 段深度专注。")
             diagnosis = f"每小时切换 {kpis['switches_per_hour']:g} 次，打开干扰应用 {len(glances)} 次，{focus_tail}"
+            if kpis["co_work_minutes"] > 0:
+                diagnosis += f"识别出 {kpis['co_work_minutes']:g} 分钟跨窗口事务联调。"
             if prompt_count:
                 diagnosis += f"提交提示词后 60 秒内切离工作应用的比例为 {kpis['escape_rate_60s']:g}%。"
         else:
@@ -1256,9 +1546,36 @@ class Analyzer:
             category, host, label_key = key
             best_label = task_titles[key].most_common(1)[0][0] if key in task_titles else label_key
             resolved_tasks[(category, host, best_label)].extend(values)
+        unclassified_items = []
+        seen_rules = set()
+        for (rk, rt), sec in rule_candidates_dur.most_common():
+            role = (self.domain_rules["domains"].get(rt) if rk == "domain"
+                    else self.domain_rules["apps"].get(rt))
+            if sec < 10.0 and not role:
+                continue
+            seen_rules.add((rk, rt))
+            sample_title = rule_candidates_titles[(rk, rt)].most_common(1)[0][0]
+            display_target = FLOW_APP_NAMES.get(rt, rt) if rk == "app" else rt
+            unclassified_items.append(dict(
+                kind=rk, target=rt, display_target=display_target,
+                sample_title=sample_title, active_minutes=minutes(sec),
+                segments=rule_candidates_cnt[(rk, rt)], role=role or "unclassified",
+            ))
+            if len(unclassified_items) >= 25:
+                break
+        for section, rk in (("domains", "domain"), ("apps", "app")):
+            for rt, role in sorted(self.domain_rules[section].items()):
+                if (rk, rt) not in seen_rules:
+                    display_target = FLOW_APP_NAMES.get(rt, rt) if rk == "app" else rt
+                    unclassified_items.append(dict(
+                        kind=rk, target=rt, display_target=display_target,
+                        sample_title="已保存的自定义归类规则", active_minutes=0.0,
+                        segments=0, role=role,
+                    ))
         visible = [*active, *annotated]
         return dict(
-            date=day, mode=self.mode, web_watcher=self.web_watcher, diagnosis=diagnosis, kpis=kpis,
+            date=day, mode=self.mode, web_watcher=self.web_watcher, t3_probe=self.t3_probe,
+            diagnosis=diagnosis, kpis=kpis,
             sankey=sankey_data(triggers, len(glances)),
             timeline=dict(day_start_epoch=start, day_end_epoch=end,
                           active_span_start=min((left for left, _ in visible), default=start),
@@ -1266,6 +1583,7 @@ class Analyzer:
                           segments=segments, agent_pins=sorted(pins, key=lambda pin: pin["timestamp"]),
                           annotations=annotations),
             ai_sessions=ai_sessions(resolved_tasks),
+            unclassified_items=unclassified_items,
             lag_episodes=[episode for _, episode in sorted(lag_episodes, key=lambda item: item[0])],
             hourly=hourly,
         )
@@ -1281,4 +1599,4 @@ class Analyzer:
                         days[-1]["date"] if days else date.today().isoformat())
         return dict(mode=self.mode, aw_url=self.aw_url, aw_healthy=self.aw_healthy,
                     web_watcher=self.web_watcher, web_buckets=self.web_buckets,
-                    selected_date=selected, days=days)
+                    t3_probe=self.t3_probe, selected_date=selected, days=days)

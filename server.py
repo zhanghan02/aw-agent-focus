@@ -13,10 +13,12 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from analyzer import (
-    Analyzer, DEFAULT_AW_URL, day_bounds, load_live_dataset, normalize_aw_url,
-    parse_date, read_annotations, state_paths, timestamp,
+    Analyzer, DEFAULT_AW_URL, VALID_RULE_ROLES, day_bounds, load_live_dataset,
+    normalize_aw_url, normalize_rule_target, parse_date, read_annotations,
+    read_domain_rules, state_paths, timestamp,
 )
 from demo import build_demo_dataset
+from wechat_guard import read_focus_lock, write_focus_lock
 
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -39,14 +41,96 @@ class Dashboard:
         self.aw_url = normalize_aw_url(aw_url or os.environ.get("AW_BASE_URL") or DEFAULT_AW_URL)
         self.data_dir = data_dir
         self.extra_state_dir = extra_state_dir
-        self.annotations_path = state_paths(data_dir, extra_state_dir)[0] / "annotations.json"
+        primary = state_paths(data_dir, extra_state_dir)[0]
+        self.primary_dir = primary
+        self.annotations_path = primary / "annotations.json"
+        self.rules_path = primary / "domain_rules.json"
         self.demo = build_demo_dataset() if demo else None
         self.lock = RLock()
+
+    def _atomic_save(self, path, payload):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(json_bytes(payload, indent=2) + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def focus_lock_state(self):
+        if self.demo is not None:
+            with self.lock:
+                until = float(self.demo.get("focus_lock_until") or 0.0)
+                duration = int(self.demo.get("focus_lock_minutes") or 0)
+            import time as _time
+            rem = max(0.0, until - _time.time())
+            return {
+                "active": rem > 0.5,
+                "until": until if rem > 0.5 else 0.0,
+                "remaining_seconds": round(rem, 1) if rem > 0.5 else 0.0,
+                "duration_minutes": duration if rem > 0.5 else 0,
+            }
+        return read_focus_lock(self.primary_dir)
+
+    def change_focus_lock(self, payload):
+        minutes = payload.get("minutes", 0)
+        if type(minutes) not in (int, float) or not (-1 <= minutes <= 240):
+            raise ValueError("minutes must be between 0 and 240")
+        if self.demo is not None:
+            import time as _time
+            with self.lock:
+                if minutes <= 0:
+                    self.demo["focus_lock_until"] = 0.0
+                    self.demo["focus_lock_minutes"] = 0
+                else:
+                    clamped = max(1, int(round(minutes)))
+                    self.demo["focus_lock_until"] = round(_time.time() + clamped * 60.0, 1)
+                    self.demo["focus_lock_minutes"] = clamped
+            return {"ok": True, "focus_lock": self.focus_lock_state()}
+        with self.lock:
+            state = write_focus_lock(minutes, self.primary_dir)
+        return {"ok": True, "focus_lock": state}
+
+    def change_rule(self, payload):
+        kind = str(payload.get("kind") or "").strip().casefold()
+        role = str(payload.get("role") or "").strip().casefold()
+        target = normalize_rule_target(kind, payload.get("target"))
+        if kind not in {"domain", "app"} or not target or len(target) > 120:
+            raise ValueError("valid kind ('domain' or 'app') and target are required")
+        if role not in (*VALID_RULE_ROLES, "reset", "unclassified"):
+            raise ValueError("role must be 'work', 'aux', 'distraction', or 'reset'")
+        section = "domains" if kind == "domain" else "apps"
+        with self.lock:
+            if self.demo is not None:
+                rules = self.demo.setdefault("domain_rules", {"domains": {}, "apps": {}})
+                rules = {"domains": dict(rules.get("domains") or {}), "apps": dict(rules.get("apps") or {})}
+            else:
+                rules = read_domain_rules(self.rules_path)
+            if role in {"reset", "unclassified"}:
+                rules[section].pop(target, None)
+            else:
+                rules[section][target] = role
+            if self.demo is not None:
+                self.demo["domain_rules"] = rules
+            else:
+                self._atomic_save(self.rules_path, rules)
+        return {"ok": True, "rules": rules}
 
     def analyze(self, dates):
         if self.demo is not None:
             with self.lock:
-                dataset = dict(self.demo, annotations=list(self.demo["annotations"]))
+                raw_rules = self.demo.get("domain_rules") or {"domains": {}, "apps": {}}
+                dataset = dict(
+                    self.demo,
+                    annotations=list(self.demo["annotations"]),
+                    domain_rules={"domains": dict(raw_rules.get("domains") or {}),
+                                  "apps": dict(raw_rules.get("apps") or {})},
+                )
         else:
             start, _ = day_bounds(parse_date(min(dates)))
             _, end = day_bounds(parse_date(max(dates)))
@@ -58,7 +142,9 @@ class Dashboard:
                 [(date.today() - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)])
         analyzer = self.analyze(days)
         reports = {day: analyzer.day(day) for day in days}
-        return analyzer.dates(reports), reports
+        summary = analyzer.dates(reports)
+        summary["focus_lock"] = self.focus_lock_state()
+        return summary, reports
 
     def change_annotation(self, payload, delete=False):
         if delete:
@@ -87,18 +173,7 @@ class Dashboard:
             if self.demo is not None:
                 self.demo["annotations"] = updated
             elif updated != rows:
-                self.annotations_path.parent.mkdir(parents=True, exist_ok=True)
-                temporary = None
-                try:
-                    with NamedTemporaryFile(dir=self.annotations_path.parent, delete=False) as stream:
-                        temporary = Path(stream.name)
-                        stream.write(json_bytes(updated, indent=2) + b"\n")
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    temporary.replace(self.annotations_path)
-                finally:
-                    if temporary is not None:
-                        temporary.unlink(missing_ok=True)
+                self._atomic_save(self.annotations_path, updated)
         return {"ok": True} if delete else {"ok": True, "annotation": annotation}
 
 
@@ -155,7 +230,17 @@ class Handler(BaseHTTPRequestHandler):
                 params = parse_qs(route.query)
                 day = params.get("date", [""])[0]
                 parse_date(day)
-                self.json_response(self.server.dashboard.analyze([day]).day(day))
+                report = self.server.dashboard.analyze([day]).day(day)
+                report["focus_lock"] = self.server.dashboard.focus_lock_state()
+                self.json_response(report)
+            elif route.path == "/api/rules":
+                with self.server.dashboard.lock:
+                    rules = (self.server.dashboard.demo.get("domain_rules") or {"domains": {}, "apps": {}}
+                             if self.server.dashboard.demo is not None
+                             else read_domain_rules(self.server.dashboard.rules_path))
+                self.json_response({"ok": True, "rules": rules})
+            elif route.path == "/api/focus-lock":
+                self.json_response({"ok": True, "focus_lock": self.server.dashboard.focus_lock_state()})
             else:
                 self.json_response({"error": "Not found"}, HTTPStatus.NOT_FOUND)
         except FileNotFoundError:
@@ -173,7 +258,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_host() or (origin and origin.casefold() != f"http://{authority}"):
             self.json_response({"error": "Invalid request origin"}, HTTPStatus.FORBIDDEN)
             return
-        if self.path not in ("/api/annotations", "/api/annotations/delete"):
+        if self.path not in ("/api/annotations", "/api/annotations/delete", "/api/rules", "/api/focus-lock"):
             self.json_response({"error": "Not found"}, HTTPStatus.NOT_FOUND)
             return
         if self.headers.get_content_type() != "application/json":
@@ -189,7 +274,12 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
-            self.json_response(self.server.dashboard.change_annotation(payload, self.path.endswith("/delete")))
+            if self.path == "/api/rules":
+                self.json_response(self.server.dashboard.change_rule(payload))
+            elif self.path == "/api/focus-lock":
+                self.json_response(self.server.dashboard.change_focus_lock(payload))
+            else:
+                self.json_response(self.server.dashboard.change_annotation(payload, self.path.endswith("/delete")))
         except (OverflowError, UnicodeError, ValueError) as error:
             message = error.msg if isinstance(error, json.JSONDecodeError) else str(error)
             self.json_response({"error": message}, HTTPStatus.BAD_REQUEST)

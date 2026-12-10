@@ -104,6 +104,23 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
 
                 deleted = http_json(f"{base}/api/annotations/delete", {"id": ann_id})
                 self.assertTrue(deleted.get("ok"))
+
+                # Test interactive domain/app classification rules and focus lock endpoints
+                rule_res = http_json(f"{base}/api/rules", {
+                    "kind": "domain",
+                    "target": "otp-portal.example.org",
+                    "role": "aux",
+                })
+                self.assertTrue(rule_res.get("ok"))
+                self.assertEqual(rule_res["rules"]["domains"].get("otp-portal.example.org"), "aux")
+
+                lock_on = http_json(f"{base}/api/focus-lock", {"minutes": 25})
+                self.assertTrue(lock_on.get("ok"))
+                self.assertTrue(lock_on["focus_lock"]["active"])
+                self.assertEqual(lock_on["focus_lock"]["duration_minutes"], 25)
+
+                lock_off = http_json(f"{base}/api/focus-lock", {"minutes": 0})
+                self.assertFalse(lock_off["focus_lock"]["active"])
             finally:
                 proc.terminate()
                 try:
@@ -158,11 +175,18 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertIsNone(policy.observe("Weixin.exe", 180))
         self.assertIsNone(policy.observe("chrome.exe", 200))
         self.assertIsNone(policy.observe("Weixin.exe", 215))
-        # Leaving WeChat continuously for >= 90s re-arms the 2.5s debounce overlay
+        # Leaving WeChat continuously for >= 90s re-arms the overlay (escalated to 4.0s by backoff)
         self.assertIsNone(policy.observe("Codex.exe", 230))
         rearmed = policy.observe("Weixin.exe", 325)
         self.assertIsNotNone(rearmed)
-        self.assertEqual(rearmed.seconds, 2.5)
+        self.assertEqual(rearmed.seconds, 4.0)
+        self.assertEqual(rearmed.backoff_level, 1)
+        # Pressing Esc decays one backoff step back down to 2.5s
+        policy.resolve("dismissed_esc", 326)
+        self.assertIsNone(policy.observe("Codex.exe", 327))
+        decayed = policy.observe("Weixin.exe", 330)
+        self.assertEqual(decayed.seconds, 2.5)
+        self.assertEqual(decayed.backoff_level, 0)
 
     def test_obsidian_reading_session_and_focused_work_tier(self):
         import analyzer
@@ -329,6 +353,126 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertIn(("Chrome", "localhost:5173 / Local Preview"), sessions)
         self.assertIn(("Edge", "intranet:8080 / Gateway Console"), sessions)
         self.assertIn(("Chrome (Web AI)", "Gemini / State Machine Review"), sessions)
+
+    def test_t3_probe_cowork_cluster_soft_grace_and_idle_nudge(self):
+        from contextlib import closing
+        import sqlite3
+        import analyzer
+        import wechat_guard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "statev2.sqlite"
+            with closing(sqlite3.connect(db_path)) as conn, conn:
+                conn.executescript("""
+                    CREATE TABLE projection_projects (
+                        project_id TEXT, title TEXT, workspace_root TEXT
+                    );
+                    CREATE TABLE orchestration_v2_projection_threads (
+                        thread_id TEXT, project_id TEXT, title TEXT
+                    );
+                    CREATE TABLE orchestration_v2_projection_runs (
+                        run_id TEXT, thread_id TEXT, provider TEXT, status TEXT,
+                        requested_at TEXT, completed_at TEXT
+                    );
+                    CREATE TABLE orchestration_v2_projection_runtime_requests (
+                        runtime_request_id TEXT, thread_id TEXT, kind TEXT, status TEXT,
+                        created_at TEXT, resolved_at TEXT
+                    );
+                """)
+                conn.execute(
+                    "INSERT INTO projection_projects VALUES ('p1', 'Gateway', '/secret/user/path/gateway-core')"
+                )
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES ('t1', 'p1', 'Private Thread Title')"
+                )
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_runs VALUES "
+                    "('r1', 't1', 'antigravity_private_account_123', 'completed', "
+                    "'2026-12-09T10:00:05Z', '2026-12-09T10:02:00Z')"
+                )
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_runtime_requests VALUES "
+                    "('req1', 't1', 'user_input', 'pending', '2026-12-09T10:03:00Z', NULL)"
+                )
+
+            day_start, day_end = analyzer.day_bounds(analyzer.parse_date("2026-12-09"))
+            t3_events = analyzer.read_t3_lifecycle(day_start, day_end, db_path=db_path)
+            raw_t3 = json.dumps(t3_events, ensure_ascii=False)
+            self.assertNotIn("private_account_123", raw_t3)
+            self.assertNotIn("/secret/user/path", raw_t3)
+            self.assertNotIn("Private Thread Title", raw_t3)
+            self.assertEqual(len(t3_events), 3)
+
+            # Verify AgentIdleMonitor detects completed/blocked T3 runs while lingering in WeChat
+            monitor = wechat_guard.AgentIdleMonitor(t3_db_path=db_path)
+            done_epoch = analyzer.timestamp("2026-12-09T10:02:00+00:00")
+            nudge = monitor.poll_ready_event(distraction_entered_epoch=done_epoch - 5, now_epoch=done_epoch + 20)
+            self.assertIsNotNone(nudge)
+            self.assertEqual(nudge["project"], "gateway-core")
+            self.assertEqual(nudge["host"], "T3 Code")
+
+            # Verify Focus Lock forces hard_locked Friction decision
+            lock_state = wechat_guard.write_focus_lock(25, data_dir=tmp_path, now_epoch=1000.0)
+            self.assertTrue(lock_state["active"])
+            policy = wechat_guard.FrictionPolicy()
+            policy.observe("T3 Code.exe", 0)
+            locked_decision = policy.observe("Weixin.exe", 5, lock_remaining=lock_state["remaining_seconds"])
+            self.assertTrue(locked_decision.hard_locked)
+
+            # Verify Soft-Grace Deep Focus (11m reading + 6s translate + 3s Esc WeChat + 10m reading -> >=20m deep_focus)
+            # AND Transactional Co-work Cluster (8 rapid hops between T3 Code & auxiliary OTP portal -> co_work, not thrashing)
+            win_events = [
+                {"timestamp": "2026-12-09T10:00:00+00:00", "duration": 660.0,
+                 "data": {"app": "Obsidian.exe", "title": "Agent Design - vault - Obsidian 1.15.1"}},
+                {"timestamp": "2026-12-09T10:11:00+00:00", "duration": 6.0,
+                 "data": {"app": "FleurDict.exe", "title": "FleurDict Lookup"}},
+                {"timestamp": "2026-12-09T10:11:06+00:00", "duration": 600.0,
+                 "data": {"app": "Obsidian.exe", "title": "Agent Design - vault - Obsidian 1.15.1"}},
+                {"timestamp": "2026-12-09T10:21:06+00:00", "duration": 3.0,
+                 "data": {"app": "Weixin.exe", "title": "微信"}},
+                {"timestamp": "2026-12-09T10:21:09+00:00", "duration": 180.0,
+                 "data": {"app": "Obsidian.exe", "title": "Agent Design - vault - Obsidian 1.15.1"}},
+            ]
+            cursor_ts = analyzer.timestamp("2026-12-09T10:25:00+00:00")
+            for hop in range(8):
+                is_t3 = hop % 2 == 0
+                win_events.append({
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(cursor_ts)),
+                    "duration": 8.0,
+                    "data": {
+                        "app": "T3 Code.exe" if is_t3 else "Clash-Verge.exe",
+                        "title": "gateway-core / Setup proxy" if is_t3 else "Clash Verge",
+                    },
+                })
+                cursor_ts += 8.0
+            win_events.append({
+                "timestamp": "2026-12-09T10:27:00+00:00", "duration": 45.0,
+                "data": {"app": "CustomTool.exe", "title": "Unclassified Utility"},
+            })
+
+            dataset = {
+                "buckets": {
+                    "aw-watcher-window_box": {"hostname": "box", "events": win_events},
+                    "aw-watcher-agent_box": {"hostname": "box", "events": t3_events},
+                    "aw-watcher-afk_box": {
+                        "hostname": "box",
+                        "events": [{"timestamp": "2026-12-09T10:00:00+00:00", "duration": 2400.0,
+                                    "data": {"status": "not-afk"}}],
+                    },
+                },
+                "t3_probe": True,
+            }
+            report = analyzer.Analyzer(dataset).day("2026-12-09")
+            self.assertEqual(report["kpis"]["deep_focus_blocks"], 1)
+            self.assertGreaterEqual(report["kpis"]["deep_focus_minutes"], 24.0)
+            self.assertGreater(report["kpis"]["co_work_minutes"], 0.8)
+            seg_kinds = {seg["kind"] for seg in report["timeline"]["segments"]}
+            self.assertIn("deep_focus", seg_kinds)
+            self.assertIn("co_work", seg_kinds)
+            self.assertNotIn("thrashing_burst", seg_kinds)
+            unclassified_targets = {item["target"] for item in report["unclassified_items"]}
+            self.assertIn("customtool", unclassified_targets)
 
 
 if __name__ == "__main__":

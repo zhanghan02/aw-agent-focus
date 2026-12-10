@@ -24,6 +24,7 @@
         </div>
       </div>
       <div class="actions">
+        <button id="focus-lock" class="focus-lock-btn" type="button" title="开启 25 分钟深水区硬锁：锁定期间打开微信自动拦截退回">🔒 25m 深水区锁</button>
         <button id="compare" class="compare" type="button" hidden>⚡ 对比防抖前 / 后</button>
         <span class="keyboard"><kbd>←</kbd><kbd>→</kbd> 切日</span>
         <span class="mode" id="mode" role="status">连接中</span>
@@ -121,7 +122,7 @@
         <div id="session-filters" class="session-filters" role="group" aria-label="筛选专注任务与 AI 会话" hidden></div>
         <div class="table-scroll" id="session-table" tabindex="0" role="region" aria-label="专注任务与 AI 会话明细">
           <table>
-            <thead><tr><th scope="col">宿主</th><th scope="col">项目 / 任务</th><th scope="col">活跃时长</th><th scope="col">访问段</th><th scope="col">状态 / 驻留</th></tr></thead>
+            <thead id="session-thead"><tr><th scope="col">宿主</th><th scope="col">项目 / 任务</th><th scope="col">活跃时长</th><th scope="col">访问段</th><th scope="col">状态 / 驻留</th></tr></thead>
             <tbody id="sessions"></tbody>
           </table>
         </div>

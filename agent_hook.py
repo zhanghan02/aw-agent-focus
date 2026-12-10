@@ -109,8 +109,8 @@ def bucket_path(bucket_id):
     return "buckets/" + quote(bucket_id, safe="")
 
 
-def send_events(url, bucket_id, events):
-    marker = DATA_DIR / f"bucket_ready_{bucket_id}.flag"
+def send_events(url, bucket_id, events, data_dir=None):
+    marker = (data_dir or DATA_DIR) / f"bucket_ready_{bucket_id}.flag"
     endpoint = bucket_path(bucket_id)
 
     def create_bucket():
@@ -186,7 +186,7 @@ def replay_spool(url, spool):
         for bucket_id, batch in batches.items():
             if monotonic() >= deadline:
                 break
-            if send_events(url, bucket_id, [event for _, event in batch]):
+            if send_events(url, bucket_id, [event for _, event in batch], spool.parent):
                 sent.update(index for index, _ in batch)
         if not sent:
             return
@@ -246,6 +246,7 @@ def main():
     parser.add_argument("--agent", choices=("claude", "codex"))
     parser.add_argument("--event")
     parser.add_argument("--aw-url", default=os.environ.get("AW_BASE_URL", DEFAULT_AW_URL))
+    parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--spool-path", type=Path)
     parser.add_argument("--replay-only", action="store_true")
     parser.add_argument("--verbose", action="store_true")
@@ -257,7 +258,8 @@ def main():
         if unknown:
             return
         url = loopback_url(args.aw_url)
-        spool = args.spool_path or DATA_DIR / "spool.jsonl"
+        data_dir = args.data_dir.expanduser() if args.data_dir else DATA_DIR
+        spool = args.spool_path or data_dir / "spool.jsonl"
         if args.replay_only:
             replay_spool(url, spool)
             return
@@ -275,7 +277,7 @@ def main():
         event = event_from_payload(payload, agent, args.event)
         if event is None:
             return
-        if send_events(url, bucket_id, [event]):
+        if send_events(url, bucket_id, [event], data_dir):
             replay_spool(url, spool)
         else:
             append_event(spool, bucket_id, event)

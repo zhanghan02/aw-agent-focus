@@ -118,7 +118,11 @@ def build_demo_dataset(anchor_date: str | None = None):
             if permission:
                 agent(at + 210, "PermissionRequest")
             agent(at + block_minutes * 60 - 160, "Stop")
-            window(block_minutes * 60, *THREADS[0])
+            half = round(block_minutes * 30, 1)
+            window(half, *THREADS[0])
+            # Brief 6s translation lookup mid-reading stitches cleanly via soft-grace deep focus
+            window(6, "chrome.exe", "Google 翻译 - Google Chrome", "https://translate.google.com/?sl=en&tl=zh-CN")
+            window(block_minutes * 60 - half, *THREADS[0])
 
         def session_wave(pairs, escapes):
             for visit in range(pairs):
@@ -171,6 +175,7 @@ def build_demo_dataset(anchor_date: str | None = None):
             for _ in range(2):
                 glance()
                 work(150)
+            window(35, "chrome.exe", "OTP Sandbox Portal - Google Chrome", "https://otp-portal.example.org/verify")
             finish_hour(16)
             for visit in range(10):
                 window(54, *THREADS[1])

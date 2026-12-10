@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 const kinds = {
   deep_focus: "深水区 ≥20m",
   focused_work: "沉浸段 2–20m",
+  co_work: "事务联调",
   normal_work: "常规推进",
   thrashing_burst: "高频闪切簇",
   distraction_glance: "干扰闪看",
@@ -35,10 +36,11 @@ const metricKeys = ["deep_focus_minutes", "distraction_opens", "escape_rate_60s"
 const state = {
   dates: null, day: null, reports: new Map(), history: new Map(),
   request: 0, loading: false, saving: false, refreshing: false,
-  sessionFilter: "top", loadedAt: 0,
+  sessionFilter: "top", loadedAt: 0, focusLockUntil: 0,
 };
 const query = new URLSearchParams(location.search);
 const instantMotion = query.get("instant") === "1";
+if (instantMotion) document.documentElement.dataset.instant = "1";
 const motion = matchMedia("(prefers-reduced-motion: reduce)");
 const animations = new WeakMap();
 const number = (value, digits = 1) => Number.isFinite(value)
@@ -207,7 +209,10 @@ async function load(date, refreshDates = false, restoreDayFocus = false) {
     const day = selected ? await getReport(selected, reports) : null;
     if (request !== state.request) return false;
     state.dates = dates;
-    if (state.day?.date !== day?.date) state.sessionFilter = "top";
+    const lockInfo = day?.focus_lock || dates?.focus_lock;
+    state.focusLockUntil = lockInfo?.active ? Number(lockInfo.until) || 0 : 0;
+    renderFocusLockButton();
+    if (state.day?.date !== day?.date && state.sessionFilter !== "rules") state.sessionFilter = "top";
     state.day = day;
     state.reports = reports;
     state.loadedAt = Date.now();
@@ -258,18 +263,57 @@ function scoreTone(score) {
   return score >= 75 ? "focus" : score >= 45 ? "amber" : "rose";
 }
 
+function renderFocusLockButton() {
+  const btn = $("focus-lock");
+  if (!btn) return;
+  const remaining = Math.max(0, Math.round(state.focusLockUntil - Date.now() / 1000));
+  if (remaining > 0) {
+    const mins = String(Math.floor(remaining / 60)).padStart(2, "0");
+    const secs = String(remaining % 60).padStart(2, "0");
+    btn.classList.add("locked");
+    btn.textContent = "🔒 深水区锁 " + mins + ":" + secs + " · 解除";
+    btn.title = "深水区硬锁生效中：打开微信将自动拦截退回。点击立即解除锁定";
+  } else {
+    btn.classList.remove("locked");
+    btn.textContent = "🔒 25m 深水区锁";
+    btn.title = "开启 25 分钟深水区硬锁：锁定期间打开微信自动拦截退回";
+  }
+}
+
+async function toggleFocusLock() {
+  if (state.saving) return;
+  const active = state.focusLockUntil - Date.now() / 1000 > 0.5;
+  const btn = $("focus-lock");
+  state.saving = true;
+  btn.disabled = true;
+  try {
+    const res = await api("/api/focus-lock", { minutes: active ? 0 : 25 });
+    state.focusLockUntil = res.focus_lock?.active ? Number(res.focus_lock.until) || 0 : 0;
+    renderFocusLockButton();
+    feedback(active ? "已解除深水区硬锁。" : "已开启 25 分钟深水区硬锁，期间切向微信将自动退回专注窗口。");
+  } catch (error) {
+    feedback("切换深水区锁失败。" + (error.message ? " " + error.message : ""), true);
+  } finally {
+    btn.disabled = false;
+    state.saving = false;
+  }
+}
+
 function renderDates() {
-  const { days, mode, aw_healthy, aw_url, web_watcher, web_buckets } = state.dates;
+  const { days, mode, aw_healthy, aw_url, web_watcher, web_buckets, t3_probe } = state.dates;
   const badge = $("mode");
   badge.className = "mode " + (mode === "demo" ? "demo" : aw_healthy ? "live" : "offline");
+  const probeSuffix = (web_watcher ? " · Web 域名" : " · 仅窗口标题") + (t3_probe ? " · T3 探针" : "");
   badge.textContent = mode === "demo"
     ? "Demo 演示" + (web_watcher ? " · Web 域名" : "")
     : aw_healthy
-      ? (web_watcher ? "Live 在线 · Web 域名" : "Live 在线 · 仅窗口标题")
+      ? "Live 在线" + probeSuffix
       : "Live 离线";
   badge.title = mode === "live"
-    ? [aw_url, web_watcher ? "已接入域名桶: " + (web_buckets || []).join(", ")
-      : "未检测到 aw-watcher-web 浏览器扩展，当前使用窗口标题回退分类"].filter(Boolean).join(" · ")
+    ? [aw_url,
+       web_watcher ? "已接入域名桶: " + (web_buckets || []).join(", ")
+         : "未检测到 aw-watcher-web 浏览器扩展，当前使用窗口标题回退分类",
+       t3_probe ? "已接入 T3 Code 本地只读生命周期探针" : ""].filter(Boolean).join(" · ")
     : "使用虚构工作日数据（含 aw-watcher-web 域名级融合演示）";
   const maxFocus = peak(days.map(day => day.deep_focus_minutes));
   const maxOpens = peak(days.map(day => day.distraction_opens));
@@ -396,12 +440,16 @@ function buildGauge() {
 function renderKpis(data) {
   const focusDetail = number(data.deep_focus_blocks, 0) + " 段 ≥20m"
     + (data.focused_work_minutes ? " · 沉浸段 " + number(data.focused_work_minutes) + "m" : "");
+  const switchDetail = percent(data.micro_switch_ratio) + " 停留 <15s"
+    + (data.co_work_minutes ? " · 联调 " + number(data.co_work_minutes) + "m" : "");
+  const shieldDetail = "Esc/超时挽回 · " + number(data.guard_allowed, 0) + " 次放行"
+    + (data.guard_nudges ? " · 召回 " + number(data.guard_nudges, 0) + " 次" : "");
   const cards = [
     ["深水区心流", "focus", "分钟", focusDetail, "分钟", 1],
     ["微逃避闪看", "rose", "次", "中位 " + number(data.median_distraction_seconds) + " 秒 · 短看 " + percent(data.short_glance_rate), "次", 0],
     ["Agent 等待期逃避", "purple", "%", "60 秒内 · " + number(data.agent_prompts, 0) + " 次提交", "百分点", 1],
-    ["上下文闪切密度", "amber", "/ 小时", percent(data.micro_switch_ratio) + " 停留 <15 秒", "次/小时", 1],
-    ["微摩擦护盾战绩", "shield", "次", "Esc 挽回 · " + number(data.guard_allowed, 0) + " 次放行", "次", 0],
+    ["上下文闪切密度", "amber", "/ 小时", switchDetail, "次/小时", 1],
+    ["微摩擦护盾战绩", "shield", "次", shieldDetail, "次", 0],
   ];
   const days = state.dates.days;
   const selected = days.findIndex(day => day.date === state.day?.date);
@@ -972,10 +1020,30 @@ function renderTimeline(data, hourly) {
 function setSessionFilter(filter) {
   if (filter === state.sessionFilter) return;
   state.sessionFilter = filter;
-  renderSessions(state.day?.ai_sessions || []);
+  renderSessions(state.day?.ai_sessions || [], state.day?.unclassified_items || []);
 }
 
-const sessionFilterKeys = ["top", "work", "ai", "polling", "all"];
+async function applyDomainRule(kind, target, role, btn) {
+  if (state.loading || state.saving) return;
+  const date = state.day?.date;
+  state.saving = true;
+  btn.disabled = true;
+  try {
+    await api("/api/rules", { kind, target, role });
+    const loaded = await load(date, true);
+    if (loaded) {
+      const roleLabel = { work: "工作/创作", aux: "事务辅助（联调免罚）", distraction: "干扰源", reset: "默认自动识别" }[role] || role;
+      feedback("已将 " + target + " 设为「" + roleLabel + "」，当日指标已重算。");
+    }
+  } catch (error) {
+    feedback("保存归类规则失败。" + (error.message ? " " + error.message : ""), true);
+  } finally {
+    btn.disabled = false;
+    state.saving = false;
+  }
+}
+
+const sessionFilterKeys = ["top", "work", "ai", "polling", "rules", "all"];
 const sessionFilters = sessionFilterKeys.map(filter => {
   const choice = button(null, "", () => setSessionFilter(filter));
   choice.setAttribute("aria-controls", "session-table");
@@ -995,7 +1063,58 @@ function sessionBadge(session) {
   return ["neutral", "● 常规协作", ""];
 }
 
-function renderSessions(sessions) {
+function renderRuleRows(root, items) {
+  $("session-thead").innerHTML = '<tr><th scope="col">类型</th><th scope="col">域名 / 应用</th><th scope="col">前台时长</th><th scope="col">片段</th><th scope="col">一键归类（实时重算）</th></tr>';
+  if (!items.length) {
+    const cell = element("td", "empty-cell", "当前无未归类域名或自定义规则");
+    cell.colSpan = 5;
+    const row = element("tr");
+    row.append(cell);
+    root.replaceChildren(row);
+    return;
+  }
+  root.style.setProperty("--session-count", Math.max(1, Math.min(8, items.length)));
+  root.replaceChildren(...items.map(item => {
+    const row = element("tr");
+    const kindTd = element("td");
+    const pill = element("span", "host-pill", item.kind === "domain" ? "域名" : "应用");
+    pill.style.setProperty("--host", item.kind === "domain" ? "var(--cyan)" : "var(--indigo)");
+    kindTd.append(pill);
+
+    const targetTd = element("td", "session-task");
+    targetTd.title = item.display_target + " · " + item.sample_title;
+    targetTd.append(
+      element("span", "repo-tag", item.display_target),
+      element("span", "task-name", item.sample_title),
+    );
+
+    const minTd = element("td", "session-minutes", number(item.active_minutes) + "m");
+    const segTd = element("td", "session-visits", number(item.segments, 0));
+    const actTd = element("td");
+    const actions = element("div", "rule-actions");
+    for (const [role, text, cls] of [
+      ["work", "工作", "active-work"],
+      ["aux", "事务辅助", "active-aux"],
+      ["distraction", "干扰", "active-distraction"],
+    ]) {
+      const active = item.role === role;
+      const btn = button(text, "rule-btn" + (active ? " " + cls : ""), () => {
+        applyDomainRule(item.kind, item.target, active ? "reset" : role, btn);
+      });
+      btn.title = active ? "当前已生效，再次点击恢复默认自动识别" : "将 " + item.display_target + " 归类为" + text;
+      actions.append(btn);
+    }
+    if (item.role && item.role !== "unclassified") {
+      const resetBtn = button("重置", "rule-btn", () => applyDomainRule(item.kind, item.target, "reset", resetBtn));
+      actions.append(resetBtn);
+    }
+    actTd.append(actions);
+    row.append(kindTd, targetTd, minTd, segTd, actTd);
+    return row;
+  }));
+}
+
+function renderSessions(sessions, unclassifiedItems = []) {
   const root = $("sessions");
   const scrolling = $("session-table");
   const previousWidths = new Map([...root.querySelectorAll(".session-bar i")]
@@ -1004,32 +1123,40 @@ function renderSessions(sessions) {
   const aiList = sessions.filter(session => session.category !== "work");
   const polling = sessions.filter(session => session.over_polling);
   const pollingCount = polling.length;
+  const pendingCount = unclassifiedItems.filter(item => item.role === "unclassified").length;
   const filter = state.sessionFilter, all = filter === "all";
-  const visible = all ? sessions
-    : filter === "work" ? workSessions
-    : filter === "ai" ? aiList
-    : filter === "polling" ? polling
-    : sessions.slice(0, 8);
-  root.style.setProperty("--session-count", Math.max(1, Math.min(8, visible.length)));
-  $("session-total").textContent = sessions.length
-    ? workSessions.length + " 项阅读/创作 · " + aiList.length + " 条 AI 会话 · " + pollingCount + " 条高频轮询" : "";
-  $("session-filters").hidden = !sessions.length;
-  $("session-footer").hidden = sessions.length <= 8;
+  $("session-total").textContent = (sessions.length || unclassifiedItems.length)
+    ? workSessions.length + " 项阅读/创作 · " + aiList.length + " 条 AI 会话"
+      + (pendingCount ? " · " + pendingCount + " 项待归类" : "") : "";
+  $("session-filters").hidden = !(sessions.length || unclassifiedItems.length);
+  $("session-footer").hidden = filter === "rules" || sessions.length <= 8;
   const labels = [
     "主力 Top 8",
     "阅读/创作 (" + workSessions.length + ")",
     "AI 会话 (" + aiList.length + ")",
     "高频轮询 (" + pollingCount + ")",
+    "待归类/规则 (" + (pendingCount || unclassifiedItems.length) + ")",
     "全部 (" + sessions.length + ")",
   ];
   sessionFilters.forEach((choice, index) => {
     choice.textContent = labels[index];
     choice.setAttribute("aria-pressed", String(filter === sessionFilterKeys[index]));
   });
+  scrolling.scrollTop = 0;
+  if (filter === "rules") {
+    renderRuleRows(root, unclassifiedItems);
+    return;
+  }
+  $("session-thead").innerHTML = '<tr><th scope="col">宿主</th><th scope="col">项目 / 任务</th><th scope="col">活跃时长</th><th scope="col">访问段</th><th scope="col">状态 / 驻留</th></tr>';
+  const visible = all ? sessions
+    : filter === "work" ? workSessions
+    : filter === "ai" ? aiList
+    : filter === "polling" ? polling
+    : sessions.slice(0, 8);
+  root.style.setProperty("--session-count", Math.max(1, Math.min(8, visible.length)));
   const toggle = $("session-toggle");
   toggle.textContent = all ? "收起至 Top 8" : "展开全部 " + sessions.length + " 项任务与会话";
   toggle.setAttribute("aria-expanded", String(all));
-  scrolling.scrollTop = 0;
   if (!visible.length) {
     const emptyMsg = !sessions.length ? "当天暂无专注任务或 AI 会话记录"
       : filter === "work" ? "当天暂无阅读 / 创作任务记录"
@@ -1151,7 +1278,7 @@ function render() {
   renderSankey(day?.sankey || { nodes: [], links: [] }, day?.kpis.distraction_opens);
   renderTrend(days, day?.date);
   renderTimeline(day?.timeline || { segments: [], agent_pins: [], annotations: [] }, day?.hourly || []);
-  renderSessions(day?.ai_sessions || []);
+  renderSessions(day?.ai_sessions || [], day?.unclassified_items || []);
   renderHourly(day?.hourly || []);
   renderShield(day?.kpis || {});
   renderLag(day?.lag_episodes || []);
@@ -1201,6 +1328,12 @@ if (storedTheme !== "light" && storedTheme !== "dark") {
 }
 applyTheme(storedTheme === "light" ? "light" : "dark");
 $("refresh").addEventListener("click", () => load(state.day?.date, true));
+$("focus-lock")?.addEventListener("click", toggleFocusLock);
+if (!instantMotion) {
+  setInterval(() => {
+    if (state.focusLockUntil > 0) renderFocusLockButton();
+  }, 1000);
+}
 $("spectrum-legend").append(...Object.entries(kinds).map(([kind, label]) => {
   const entry = element("span");
   const dot = element("i", "dot " + kind);
