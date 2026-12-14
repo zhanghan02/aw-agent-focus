@@ -44,6 +44,7 @@ class Dashboard:
         primary = state_paths(data_dir, extra_state_dir)[0]
         self.primary_dir = primary
         self.annotations_path = primary / "annotations.json"
+        self.reviews_path = primary / 'task_reviews.json'
         self.rules_path = primary / "domain_rules.json"
         self.demo = build_demo_dataset() if demo else None
         self.lock = RLock()
@@ -120,6 +121,36 @@ class Dashboard:
             else:
                 self._atomic_save(self.rules_path, rules)
         return {"ok": True, "rules": rules}
+
+    def review_task(self, payload):
+        day, key, decision = payload.get('date'), payload.get('id'), payload.get('decision')
+        if not isinstance(day, str) or not isinstance(key, str) or len(key) != 24:
+            raise ValueError('A date and route id are required')
+        parse_date(day)
+        if decision not in ('same', 'different', 'reset'):
+            raise ValueError('Invalid task decision')
+        with self.lock:
+            report = self.analyze([day]).day(day)
+            route = next((row for row in report['task_flow']['routes'] if row['id'] == key), None)
+            if route is None:
+                raise ValueError('该段记录已变化，请刷新后重试')
+            step = payload.get('step')
+            targets = {page['id'] for page in route['pages']}
+            if step is not None:
+                if not isinstance(step, str) or step not in targets:
+                    raise ValueError('该步骤已变化，请刷新后重试')
+                targets = {step}
+            rows = (self.demo.get('task_reviews', []) if self.demo is not None
+                    else read_annotations(self.reviews_path))
+            replaced = targets if step else targets | {key}
+            updated = [row for row in rows if row.get('id') not in replaced or row.get('date') != day]
+            if decision != 'reset':
+                updated.extend(dict(date=day, id=target, decision=decision) for target in sorted(targets))
+            if self.demo is not None:
+                self.demo['task_reviews'] = updated
+            else:
+                self._atomic_save(self.reviews_path, updated)
+        return {'ok': True}
 
     def analyze(self, dates):
         if self.demo is not None:
@@ -258,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_host() or (origin and origin.casefold() != f"http://{authority}"):
             self.json_response({"error": "Invalid request origin"}, HTTPStatus.FORBIDDEN)
             return
-        if self.path not in ("/api/annotations", "/api/annotations/delete", "/api/rules", "/api/focus-lock"):
+        if self.path not in ("/api/annotations", "/api/annotations/delete", "/api/rules", "/api/focus-lock", "/api/task-review"):
             self.json_response({"error": "Not found"}, HTTPStatus.NOT_FOUND)
             return
         if self.headers.get_content_type() != "application/json":
@@ -276,6 +307,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Expected a JSON object")
             if self.path == "/api/rules":
                 self.json_response(self.server.dashboard.change_rule(payload))
+            elif self.path == '/api/task-review':
+                self.json_response(self.server.dashboard.review_task(payload))
             elif self.path == "/api/focus-lock":
                 self.json_response(self.server.dashboard.change_focus_lock(payload))
             else:

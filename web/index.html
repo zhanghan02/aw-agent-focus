@@ -73,6 +73,30 @@
       <section id="kpis" aria-label="当日关键指标" class="kpi-grid"></section>
     </div>
 
+    <section class="card task-flow" aria-labelledby="task-heading">
+      <div class="card-head">
+        <h2 id="task-heading">任务连续性</h2>
+        <span class="card-meta" id="task-summary"></span>
+      </div>
+      <p id="task-longest"></p>
+      <details id="task-details">
+        <summary id="task-toggle"></summary>
+        <div class="task-toolbar">
+          <label>查看路径 <select id="task-filter" aria-label="查看路径">
+            <option value="paths">往返与连续操作</option><option value="return">返回原窗口</option>
+            <option value="chain">连续操作</option><option value="pair">相邻两步</option>
+            <option value="all">全部</option><option value="review">疑似关联与未知</option>
+            <option value="same">同一任务</option><option value="different">不同任务</option>
+            <option value="interrupted">疑似干扰</option><option value="manual">手动修正</option>
+          </select></label>
+          <span>展开路径，可从某一步拆开或与上一步合并。只改本次记录，不改变软件规则和原始光谱。</span>
+        </div>
+        <div id="task-routes" tabindex="-1"></div>
+        <button id="task-more" type="button" class="rule-btn" hidden>查看更多</button>
+        <div id="task-message" role="status"></div>
+      </details>
+    </section>
+
     <div class="grid analysis">
       <section class="card">
         <div class="card-head">

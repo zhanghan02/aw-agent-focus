@@ -367,6 +367,34 @@ main.shell { padding-block: 15px 34px; }
 .analysis .empty { min-height: 196px; }
 
 .spectrum-card { margin-block: 12px; }
+.task-flow { margin-block: 12px; font-size: 13px; }
+.task-flow summary { cursor: pointer; color: var(--text); }
+.task-flow summary:hover, #task-toggle, .route-same { color: var(--focus-ink); }
+#task-longest { margin: 6px 0 10px; overflow-wrap: anywhere; }
+.task-toolbar, .task-route { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 20px; padding-block: 12px; color: var(--muted); font-size: 12px; }
+.task-toolbar select { color: var(--text); background: var(--raised); border: 1px solid var(--line-strong); padding: 6px; border-radius: 5px; }
+#task-routes { max-height: min(55vh, 490px); overflow-y: auto; scrollbar-color: var(--line-strong) transparent; }
+.task-route { border-top: 1px solid var(--line); padding-right: 8px; }
+.route-meta { display: grid; gap: 4px; flex: 0 0 144px; font-variant-numeric: tabular-nums; }
+.route-description { flex: 1 1 300px; min-width: 0; overflow-wrap: anywhere; line-height: 1.65; }
+.route-context { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--text); }
+.route-path summary { font-size: 13px; font-weight: 600; }
+.route-path p { margin: 4px 0; }
+.route-step { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; border-top: 1px solid var(--line); padding: 8px 0; }
+.route-step > span { flex: 1 1 210px; }
+.route-step .rule-btn { font-size: 11px; padding: 5px 7px; }
+.route-path[open] { margin-block: 4px 8px; }
+#task-more { margin-top: 10px; font-size: 12px; padding: 6px 12px; }
+.route-possible, #task-message { color: var(--amber-ink); }
+.route-interrupted { color: var(--rose-ink); }
+.task-route .rule-btn { font-size: 12px; padding: 7px 10px; }
+.task-route .rule-btn:disabled { color: var(--focus-ink); background: var(--green-glass); }
+#task-message:not(:empty) { margin-top: 8px; }
+@media (max-width: 680px) {
+  .route-meta { display: flex; flex-basis: 100%; justify-content: space-between; }
+  .task-route .rule-actions { flex-basis: 100%; }
+  .task-flow .card-meta { white-space: normal; }
+}
 .heading-sub { color: var(--muted); font-size: 12px; font-weight: 500; }
 .spectrum-key { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 5px 14px; margin-block: 5px 10px; }
 .spectrum-key i { width: 9px; height: 8px; border-radius: 2px; }

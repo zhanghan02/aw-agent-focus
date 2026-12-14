@@ -32,7 +32,7 @@ const icons = {
   amber: "M3 7h6l2 4 3-6 2 2h5m-18 10h5l3-4 3 6 2-2h5",
   shield: "M12 3 4 6v5c0 5 3 8 8 10 5-2 8-5 8-10V6l-8-3Zm-4 9 3 3 5-5",
 };
-const metricKeys = ["deep_focus_minutes", "distraction_opens", "escape_rate_60s", "switches_per_hour", "guard_esc_saves"];
+const metricKeys = ["task_deep_minutes", "task_interruptions", "task_distraction_rate_60s", "unlinked_switches_per_hour", "guard_esc_saves"];
 const state = {
   dates: null, day: null, reports: new Map(), history: new Map(),
   request: 0, loading: false, saving: false, refreshing: false,
@@ -253,9 +253,9 @@ function selectDate(date, focusDay = false) {
 function focusScore(day) {
   if (!day?.active_minutes) return null;
   // This display heuristic uses fields available in both the day report and the weekly summary.
-  return cap(Math.round(80 + Math.min(25, day.deep_focus_minutes * .165)
-    - Math.min(28, day.distraction_opens * .45) - Math.min(18, day.switches_per_hour * .23)
-    - day.micro_switch_ratio * .055 - Math.min(12, day.oom_hours * 2)), 0, 100);
+  return cap(Math.round(80 + Math.min(25, day.task_deep_minutes * .165)
+    - Math.min(28, day.task_interruptions * .45) - day.task_distraction_rate_60s * .12
+    - Math.min(12, day.oom_hours * 2)), 0, 100);
 }
 
 function scoreTone(score) {
@@ -432,24 +432,22 @@ function buildGauge() {
   }
   svg.append(graphic("text", { x: 90, y: 95, class: "gauge-number", "text-anchor": "middle" }),
     graphic("text", { x: 90, y: 113, class: "gauge-scale", "text-anchor": "middle" }, "/ 100"));
-  svg.append(graphic("title", {}, "综合专注时长、干扰打开、切换密度、闪切比例与过载小时"));
+  svg.append(graphic("title", {}, "参考任务专注时长、疑似干扰次数、提交后打开干扰应用的比例与过载小时，不直接按窗口切换扣分"));
   $("gauge").replaceChildren(svg);
   return svg;
 }
 
 function renderKpis(data) {
-  const focusDetail = number(data.deep_focus_blocks, 0) + " 段 ≥20m"
-    + (data.focused_work_minutes ? " · 沉浸段 " + number(data.focused_work_minutes) + "m" : "");
-  const switchDetail = percent(data.micro_switch_ratio) + " 停留 <15s"
-    + (data.co_work_minutes ? " · 联调 " + number(data.co_work_minutes) + "m" : "");
+  const focusDetail = number(data.task_deep_blocks, 0) + " 段 ≥20m · 原光谱 " + number(data.deep_focus_minutes) + "m";
+  const switchDetail = "原始 " + number(data.switches_per_hour) + "/h · 已合并 " + number(data.linked_switches, 0) + " 次";
   const shieldDetail = "Esc/超时挽回 · " + number(data.guard_allowed, 0) + " 次放行"
     + (data.guard_work_chats ? "（含工作沟通 " + number(data.guard_work_chats, 0) + " 次）" : "")
     + (data.guard_nudges ? " · 召回 " + number(data.guard_nudges, 0) + " 次" : "");
   const cards = [
-    ["深水区心流", "focus", "分钟", focusDetail, "分钟", 1],
-    ["微逃避闪看", "rose", "次", "中位 " + number(data.median_distraction_seconds) + " 秒 · 短看 " + percent(data.short_glance_rate), "次", 0],
-    ["Agent 等待期逃避", "purple", "%", "60 秒内 · " + number(data.agent_prompts, 0) + " 次提交", "百分点", 1],
-    ["上下文闪切密度", "amber", "/ 小时", switchDetail, "次/小时", 1],
+    ["任务连续专注", "focus", "分钟", focusDetail, "分钟", 1],
+    ["疑似干扰", "rose", "次", "原始打开 " + number(data.distraction_opens, 0) + " 次 · 不含已确认协作", "次", 0],
+    ["提交后打开干扰应用", "purple", "%", "60 秒内 · " + number(data.agent_prompts, 0) + " 次提交", "百分点", 1],
+    ["未合并窗口切换", "amber", "/ 小时", switchDetail, "次/小时", 1],
     ["微摩擦护盾战绩", "shield", "次", shieldDetail, "次", 0],
   ];
   const days = state.dates.days;
@@ -476,7 +474,7 @@ function renderKpis(data) {
     const favorable = (index === 0 || index === 4) ? diff > 0 : diff < 0;
     const change = element("span", "badge kpi-delta " + (diff ? favorable ? "focus" : "rose" : "neutral"), baseline);
     change.title = "对比首个活跃日" + (firstActive >= 0 ? " " + days[firstActive].date : "");
-    if (index === 2) heading.title = "提交提示词后 15 秒内切离工作的比例 " + percent(data.escape_rate_15s);
+    if (index === 2) heading.title = "提交后 15 秒内打开干扰应用的比例 " + percent(data.task_distraction_rate_15s);
     card.append(heading, metric, element("p", "kpi-detail", detail), change, sparkline(series, selected, unit, name, index));
     return card;
   }));
@@ -781,6 +779,106 @@ async function updateAnnotation(payload, remove, source) {
 function duration(seconds) {
   return seconds < 60 ? number(seconds) + " 秒" : number(seconds / 60) + " 分钟";
 }
+
+async function reviewRoute(route, decision, source, step) {
+  if (state.saving || state.loading) return;
+  const date = state.day.date;
+  state.saving = true;
+  source.disabled = true;
+  const message = $("task-message");
+  message.textContent = "正在重算…";
+  try {
+    await api("/api/task-review", { date, id: route.id, decision, step });
+    const loaded = await load(date, true);
+    message.textContent = loaded ? (decision === "reset" ? "已恢复自动判定。" : "已按你的选择重算。") : "已保存，请刷新查看新结果。";
+    const updated = $("task-" + route.id);
+    const controls = step ? updated?.querySelector(`[data-step="${step}"]`) : updated?.querySelector(":scope > .rule-actions");
+    (controls?.querySelector("button:not(:disabled)") || $("task-routes")).focus({ preventScroll: true });
+  } catch (error) {
+    message.textContent = "保存失败：" + error.message;
+  } finally {
+    state.saving = false;
+    source.disabled = false;
+  }
+}
+
+let taskLimit = 40;
+
+function renderTaskFlow(day) {
+  const rows = day?.task_flow?.routes || [];
+  const longest = day?.task_flow?.longest;
+  const metrics = day?.kpis || {};
+  const pending = row => ["possible", "unknown"].includes(row.status);
+  const labels = { same: "同一任务", possible: "疑似关联", unknown: "未知", different: "不同任务", interrupted: "疑似干扰", mixed: "部分调整" };
+  const routeTypes = { return: "往返", chain: "连续操作", pair: "相邻两步" };
+  $("task-summary").textContent = `跨窗口协作 ${number(metrics.task_linked_minutes)} 分钟 · 识别到任务切换 ${metrics.task_switches || 0} 次`
+    + (metrics.task_return_seconds == null ? "" : ` · 干扰后返回中位 ${duration(metrics.task_return_seconds)}`);
+  $("task-summary").title = "任务切换只计明确不同的步骤；返回用时从离开到切回，不代表思路已恢复。";
+  $("task-longest").textContent = longest
+    ? `最长 ${duration(longest.seconds)}　${longest.start_label} – ${longest.end_label}　${longest.app} · ${longest.title}（合并 ${longest.switches} 次切换）`
+    : "暂无可识别的连续工作片段";
+  $("task-toggle").textContent = `查看路径 · ${rows.filter(row => row.kind === "return").length} 段往返 · ${rows.filter(row => row.kind === "chain").length} 段连续操作 · ${rows.filter(row => row.kind === "pair").length} 组相邻步骤`;
+  const root = $("task-routes");
+  const filter = $("task-filter").value;
+  const visible = rows.filter(row => filter === "all" || row.status === filter || row.kind === filter
+    || (filter === "paths" && row.kind !== "pair") || (filter === "manual" && row.manual) || (filter === "review" && pending(row)));
+  $("task-more").hidden = visible.length <= taskLimit;
+  $("task-more").textContent = `再显示 ${Math.min(40, visible.length - taskLimit)} 条（共 ${visible.length} 条）`;
+  if (!visible.length) return empty(root, filter === "paths" && rows.length ? "目前只有相邻步骤，可切换到「相邻两步」查看。" : "没有符合条件的记录。");
+  const open = new Set([...root.querySelectorAll("details[open]")].map(node => node.closest(".task-route").id));
+  root.replaceChildren(...visible.slice(0, taskLimit).map(row => {
+    const item = element("article", "task-route");
+    item.id = "task-" + row.id;
+    const meta = element("div", "route-meta");
+    meta.append(element("strong", "route-" + row.status, (row.manual ? "手动 · " : "") + labels[row.status]),
+      element("span", "", `${row.start_label} – ${row.end_label}`));
+    const path = element("details", "route-path");
+    path.open = open.has(item.id);
+    const apps = [row.app, ...row.pages.map(page => page.app)];
+    const trail = apps.length > 5 ? `${apps.slice(0, 3).join(" → ")} → … → ${apps.at(-1)}` : apps.join(" → ");
+    path.append(element("summary", "", `${routeTypes[row.kind]} · ${trail} · ${row.kind === "return" ? "离开 " : ""}${duration(row.seconds)}`),
+      element("p", "", `起点：${row.app} · ${row.title || "无标题"} · ${duration(row.origin_seconds)}`));
+    for (const page of row.pages) {
+      const line = element("div", "route-step");
+      line.dataset.step = page.id;
+      line.append(element("span", "", `${page.time}　${page.app} · ${page.title || "无标题"} · ${duration(page.seconds)}`));
+      const controls = element("div", "rule-actions");
+      for (const [value, caption] of [["same", "与上一步合并"], ["different", "从这里拆开"], ["reset", "撤销这步"]]) {
+        if (value === "reset" && !page.manual) continue;
+        const control = button(caption, "rule-btn", () => reviewRoute(row, value, control, page.id));
+        control.disabled = page.status === value;
+        control.setAttribute("aria-label", page.time + " " + caption);
+        controls.append(control);
+      }
+      line.append(controls);
+      path.append(line);
+    }
+    const description = element("div", "route-description");
+    const context = element("div", "route-context", row.title + " → " + (row.pages[0].title || row.pages[0].app));
+    context.title = context.textContent;
+    description.append(context, path, element("span", "", (row.manual ? "自动依据：" : "") + row.reasons.join("；")));
+    const actions = element("div", "rule-actions");
+    for (const [decision, text] of [["same", "同一任务"], ["different", "不同任务"], ["reset", "撤销"]]) {
+      if (decision === "reset" && !row.manual) continue;
+      const choice = button(text, "rule-btn", () => reviewRoute(row, decision, choice));
+      choice.disabled = row.manual && row.status === decision;
+      choice.setAttribute("aria-label", row.start_label + " " + text);
+      actions.append(choice);
+    }
+    item.append(meta, description, actions);
+    return item;
+  }));
+}
+
+$("task-filter").addEventListener("change", () => {
+  taskLimit = 40;
+  $("task-routes").scrollTop = 0;
+  renderTaskFlow(state.day);
+});
+$("task-more").addEventListener("click", () => {
+  taskLimit += 40;
+  renderTaskFlow(state.day);
+});
 
 function openSegment(segment, selected) {
   const wasOpen = selected.getAttribute("aria-expanded") === "true";
@@ -1277,6 +1375,13 @@ function render() {
   const days = state.dates.days;
   renderHero(day, days.find(item => item.date === day?.date), days.find(item => item.active_minutes > 0));
   renderKpis(day?.kpis || {});
+  if ($("task-details").dataset.date !== day?.date) {
+    $("task-details").dataset.date = day?.date || "";
+    $("task-filter").value = "paths";
+    taskLimit = 40;
+    $("task-message").textContent = "";
+  }
+  renderTaskFlow(day);
   renderSankey(day?.sankey || { nodes: [], links: [] }, day?.kpis.distraction_opens);
   renderTrend(days, day?.date);
   renderTimeline(day?.timeline || { segments: [], agent_pins: [], annotations: [] }, day?.hourly || []);
@@ -1360,7 +1465,7 @@ document.addEventListener("keydown", event => {
 });
 function maybeAutoRefresh() {
   if (instantMotion || document.hidden || state.loading || state.saving || state.refreshing) return;
-  if (state.dates?.mode !== "live" || !$("segment-popover").hidden) return;
+  if (state.dates?.mode !== "live" || !$("segment-popover").hidden || $("task-details").open) return;
   if (Date.now() - state.loadedAt > 5000) load(state.day?.date, true);
 }
 document.addEventListener("visibilitychange", maybeAutoRefresh);

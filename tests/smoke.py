@@ -86,6 +86,27 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                 self.assertIn("timeline", day)
                 self.assertIn("ai_sessions", day)
                 self.assertTrue(day["timeline"]["segments"])
+                route = next(row for row in day['task_flow']['routes'] if row['status'] == 'same' and len(row['pages']) >= 2)
+                review = dict(date=day['date'], id=route['id'])
+                step = route['pages'][0]['id']
+                for decision in ('different', 'same', 'reset'):
+                    http_json(f'{base}/api/task-review', dict(review, step=step, decision=decision))
+                    updated = http_json(f"{base}/api/day?date={day['date']}")
+                    result = next(row for row in updated['task_flow']['routes'] if row['id'] == route['id'])
+                    self.assertEqual(result['status'], 'mixed' if decision == 'different' else 'same')
+                    self.assertEqual(result['pages'][0]['manual'], decision != 'reset')
+                    self.assertEqual(result['pages'][1]['status'], 'same')
+                    self.assertEqual(result['pages'][1]['manual'], False)
+                    self.assertEqual(updated['kpis']['task_switches'], day['kpis']['task_switches'] + int(decision == 'different'))
+                for decision in ('different', 'same', 'reset'):
+                    http_json(f'{base}/api/task-review', dict(review, decision=decision))
+                    updated = http_json(f"{base}/api/day?date={day['date']}")
+                    result = next(row for row in updated['task_flow']['routes'] if row['id'] == route['id'])
+                    self.assertEqual(result['manual'], decision != 'reset')
+                    self.assertEqual(result['status'], 'different' if decision == 'different' else 'same')
+                    self.assertEqual(updated['timeline']['segments'], day['timeline']['segments'])
+                    self.assertEqual(updated['kpis']['raw_switches'], day['kpis']['raw_switches'])
+                    self.assertEqual(updated['kpis']['linked_switches'] < day['kpis']['linked_switches'], decision == 'different')
 
                 # Test interactive offline annotation creation and deletion
                 seg = day["timeline"]["segments"][0]
@@ -360,6 +381,145 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertIn(("Edge", "intranet:8080 / Gateway Console"), sessions)
         self.assertIn(("Chrome (Web AI)", "Gemini / State Machine Review"), sessions)
 
+    def test_task_flow_cross_page_return_and_boundaries(self):
+        import analyzer
+
+        day = '2026-12-09'
+        start = analyzer.day_bounds(analyzer.parse_date(day))[0] + 3600
+        task = 'gateway-core / Check report'
+
+        def analyze(steps, *, pause=False, meeting=False, reviews=(), duplicate=False):
+            windows = []
+            at = start
+            for app, title, seconds in steps:
+                windows.append(dict(timestamp=at, duration=seconds, data=dict(app=app, title=title)))
+                at += seconds
+            events = [dict(timestamp=start + 495, duration=0, data=dict(agent='T3 Code', event='UserPromptSubmit')),
+                      dict(timestamp=start + 499, duration=0, data=dict(agent='T3 Code', event='Stop', thread_key='main'))]
+            buckets = {'aw-watcher-window_box': {'events': windows}, 'aw-watcher-agent_box': {'events': events}}
+            if pause:
+                buckets['aw-watcher-afk_box'] = {'events': [dict(timestamp=start + 520, duration=2, data={'status': 'afk'})]}
+            annotations = [dict(id='meeting', date=day, note='meeting', start=start+520, end=start+522)] if meeting else []
+            keys = {'main', 'other'} if duplicate else {'main'}
+            return analyzer.Analyzer(dict(buckets=buckets, annotations=annotations, task_reviews=reviews,
+                                          thread_index={analyzer.fingerprint(steps[0][1].casefold()): keys})).day(day)
+
+        anchor = ('T3 Code', task, 500)
+        browser = ('chrome.exe', 'gateway-core Actions - Google Chrome', 120)
+        editor = ('Code', 'gateway-core / Checks', 90)
+        steps = [anchor, browser, editor, anchor, browser, anchor]
+        report = analyze(steps)
+        self.assertEqual(report['kpis']['task_deep_blocks'], 1)
+        self.assertEqual(report['kpis']['linked_switches'], 5)
+        self.assertEqual(report['task_flow']['longest']['seconds'], 1830)
+        self.assertEqual(report['kpis']['task_linked_minutes'], 5.5)
+        self.assertEqual(report['kpis']['unlinked_switches_per_hour'], 0)
+        self.assertEqual(report['kpis']['deep_focus_blocks'], 0)
+        for options in ({'pause': True}, {'meeting': True}):
+            separated = analyze(steps[:4], **options)['task_flow']
+            self.assertFalse(any(row['start'] < start + 521 < row['end'] for row in separated['routes']))
+            self.assertLess(separated['longest']['seconds'], 1200)
+        self.assertEqual(analyze(steps, duplicate=True)['kpis']['linked_switches'], 0)
+        for trip in ([anchor, browser, ('T3 Code', 'other / test', 45)], [anchor, ('Chrome', task, 901), anchor]):
+            self.assertFalse(any(row['kind'] == 'return' for row in analyze(trip)['task_flow']['routes']))
+        chinese = 'gateway-core / 核对生产数据报表'
+        same = analyze([('T3 Code', chinese, 500), ('Chrome', '生产数据报表 - Google Chrome', 240),
+                        ('T3 Code', chinese, 500)])
+        self.assertEqual(same['kpis']['task_deep_blocks'], 1)
+        for app, title, expected in [('Chrome', 'ChatGPT', 'possible'), ('Chrome', 'News', 'possible'),
+                                     ('Code', 'different / Topic', 'different'), ('WeChat', 'chat', 'interrupted')]:
+            trip = [anchor, (app, title, 250), anchor]
+            original = analyze(trip)
+            route = original['task_flow']['routes'][0]
+            self.assertEqual(route['status'], expected)
+            self.assertEqual(original['kpis']['task_deep_blocks'], 0)
+            self.assertEqual(original['kpis']['task_distraction_rate_60s'], 100 if app == 'WeChat' else 0)
+            fixed = analyze(trip, reviews=[dict(id=route['id'], date=day, decision='same')])
+            self.assertEqual(fixed['kpis']['task_deep_blocks'], 1)
+            self.assertEqual(fixed['kpis']['task_distraction_rate_60s'], 0)
+            self.assertEqual(fixed['kpis']['raw_switches'], 2)
+
+    def test_overnight_idle_event_clipped_at_query_boundary(self):
+        import analyzer
+        from io import BytesIO
+        from unittest.mock import patch
+        from urllib.parse import parse_qs, urlsplit
+
+        day = '2026-12-14'
+        start, end = analyzer.day_bounds(analyzer.parse_date(day))
+        idle_start = start - 97000
+
+        def response(url, timeout):
+            query = parse_qs(urlsplit(url).query)
+            if not query:
+                data = {'aw-watcher-afk_box': {}, 'aw-watcher-window_box': {}}
+            elif 'window' in url:
+                data = [dict(timestamp=start, duration=28860, data=dict(app='Code', title='Review'))]
+            elif 'limit' in query:
+                data = [dict(timestamp=idle_start, duration=start-idle_start, data=dict(status='afk'))]
+            else:
+                self.assertLess(analyzer.timestamp(query['start'][0]), idle_start)
+                data = [dict(timestamp=idle_start, duration=start-idle_start+28800, data=dict(status='afk'))]
+            return BytesIO(json.dumps(data).encode())
+
+        with patch('analyzer.urlopen', response):
+            buckets = analyzer.read_api('http://127.0.0.1:5600', start, end)
+        report = analyzer.Analyzer(dict(buckets=buckets)).day(day)
+        self.assertEqual(report['kpis']['active_minutes'], 1)
+        self.assertEqual(report['task_flow']['longest']['seconds'], 60)
+
+    def test_generic_task_paths_tabs_work_chat_and_conflicts(self):
+        import analyzer
+
+        day = '2026-12-09'
+        start = analyzer.day_bounds(analyzer.parse_date(day))[0] + 3600
+
+        def analyze(steps, *, guard=False, web=()):
+            events = [dict(timestamp=start + index * 320, duration=320, data=dict(app=app, title=title))
+                      for index, (app, title) in enumerate(steps)]
+            tabs = [dict(timestamp=start + index * 320, duration=320,
+                         data=dict(url=f'https://inbox.example.org/{path}?private=secret', title=steps[index][1]))
+                    for index, path in enumerate(web)]
+            buckets = {'aw-watcher-window_box': {'events': events}, 'aw-watcher-web-chrome_box': {'events': tabs}}
+            guards = [dict(timestamp=start + 4, event='allowed', detail='allowed_work_chat')] if guard else []
+            return analyzer.Analyzer(dict(buckets=buckets, guard_events=guards)).day(day)
+
+        steps = [('NewApp.exe', '工单 NI-20266'), ('UnlistedViewer', 'NI-20266 复核'),
+                 ('UnknownEditor', 'NI-20266 修订'), ('AnotherApp', 'NI-20266 提交')]
+        report = analyze(steps)
+        chain = report['task_flow']['routes'][0]
+        self.assertEqual((chain['kind'], chain['status']), ('chain', 'same'))
+        self.assertEqual(report['task_flow']['longest']['seconds'], 1280)
+        self.assertEqual(report['kpis']['task_deep_blocks'], 1)
+        self.assertEqual(report['kpis']['linked_switches'], 3)
+        self.assertEqual(analyze(steps[:2] + [steps[0]])['task_flow']['routes'][0]['status'], 'same')
+        for middle, expected in [(('NewApp.exe', 'NI-20267'), 'different'), (('Other', '帮助'), 'unknown'),
+                                 (('WeChat', 'NI-20266'), 'interrupted')]:
+            row = analyze([steps[0], middle, steps[0]])['task_flow']['routes'][0]
+            self.assertEqual((row['kind'], row['status']), ('return', expected))
+        same_file = analyze([('Excel', '库存核对表.xlsx - Excel'), ('Other', '预览 库存核对表.xlsx')])
+        self.assertEqual(same_file['kpis']['linked_switches'], 1)
+        browser = [('Chrome', 'NI-20266 详情'), ('Chrome', 'NI-20266 进度'), ('Chrome', 'NI-20266 详情')]
+        report = analyze(browser, web=('detail', 'flow', 'detail'))
+        self.assertEqual(report['kpis']['raw_switches'], 0)
+        self.assertEqual(report['task_flow']['routes'][0]['kind'], 'return')
+        self.assertEqual(report['task_flow']['routes'][0]['status'], 'same')
+        self.assertNotIn('secret', json.dumps(report))
+        same_title = [('Chrome', 'Order status information portal')] * 3
+        uncertain = analyze(same_title, web=('first', 'second', 'first'))
+        self.assertEqual(uncertain['task_flow']['routes'][0]['status'], 'possible')
+        conflict = analyze(same_title, web=('orders/12345', 'orders/12346', 'orders/12345'))
+        self.assertEqual(conflict['task_flow']['routes'][0]['status'], 'different')
+        self.assertNotIn('orders/12345', json.dumps(conflict))
+        nested = analyze([('Extra', 'Other'), *steps[:2], steps[0], ('Extra', 'Other')])
+        self.assertEqual(nested['kpis']['linked_switches'], 2)
+        self.assertEqual(sum(len(row['pages']) for row in nested['task_flow']['routes']), 4)
+        chat = [('WeChat', 'NI-20266'), steps[1], ('WeChat', 'NI-20266')]
+        self.assertEqual(analyze(chat, guard=True)['kpis']['task_interruptions'], 1)
+        self.assertEqual(analyze(chat, guard=True)['task_flow']['routes'][0]['status'], 'interrupted')
+        self.assertEqual(analyze(chat[:2], guard=True)['kpis']['linked_switches'], 1)
+        self.assertEqual(analyze(chat[:2])['kpis']['linked_switches'], 0)
+
     def test_t3_probe_cowork_cluster_soft_grace_and_idle_nudge(self):
         from contextlib import closing
         import sqlite3
@@ -403,7 +563,11 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                 )
 
             day_start, day_end = analyzer.day_bounds(analyzer.parse_date("2026-12-09"))
-            t3_events = analyzer.read_t3_lifecycle(day_start, day_end, db_path=db_path)
+            thread_index = {}
+            t3_events = analyzer.read_t3_lifecycle(day_start, day_end, db_path=db_path, thread_index=thread_index)
+            title_key = analyzer.fingerprint('gateway-core / private thread title')
+            self.assertEqual(thread_index[title_key], {t3_events[0]['data']['thread_key']})
+            self.assertEqual(t3_events[0]['data']['thread_key'], t3_events[1]['data']['thread_key'])
             raw_t3 = json.dumps(t3_events, ensure_ascii=False)
             self.assertNotIn("private_account_123", raw_t3)
             self.assertNotIn("/secret/user/path", raw_t3)

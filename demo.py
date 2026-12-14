@@ -176,6 +176,17 @@ def build_demo_dataset(anchor_date: str | None = None):
                 glance()
                 work(150)
             window(35, "chrome.exe", "OTP Sandbox Portal - Google Chrome", "https://otp-portal.example.org/verify")
+            window(95, *THREADS[0])
+            window(85, 'chrome.exe', 'Retrieval checks - Google Chrome',
+                   'https://github.com/example/rag-benchmark/actions')
+            window(65, 'Code', 'rag-benchmark / Verify scores')
+            window(35, *THREADS[0])
+            window(52, 'chrome.exe', 'Evaluation guide - Google Chrome', 'https://docs.example.org/eval')
+            window(60, *THREADS[0])
+            pause(10)
+            window(64, 'SheetTool', '复核订单 SO-64218.xlsx')
+            window(75, 'chrome.exe', 'SO-64218 订单进度 - Google Chrome', 'https://work.example.org/orders/SO-64218')
+            window(48, 'DispatchDesk', 'SO-64218 确认交付')
             finish_hour(16)
             for visit in range(10):
                 window(54, *THREADS[1])
