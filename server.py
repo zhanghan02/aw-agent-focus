@@ -171,9 +171,11 @@ class Dashboard:
     def week(self):
         days = (self.demo["dates"] if self.demo is not None else
                 [(date.today() - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)])
-        analyzer = self.analyze(days)
+        prior = [(parse_date(days[0]) - timedelta(days=offset)).isoformat() for offset in range(1, 8)]
+        analyzer = self.analyze(prior + days)
         reports = {day: analyzer.day(day) for day in days}
-        summary = analyzer.dates(reports)
+        history = {day: {'kpis': analyzer.day(day)['kpis']} for day in prior} if self.demo is None else {}
+        summary = analyzer.dates({**history, **reports}, days)
         summary["focus_lock"] = self.focus_lock_state()
         return summary, reports
 

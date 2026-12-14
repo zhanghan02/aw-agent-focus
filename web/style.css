@@ -367,9 +367,45 @@ main.shell { padding-block: 15px 34px; }
 .analysis .empty { min-height: 196px; }
 
 .spectrum-card { margin-block: 12px; }
-.task-flow { margin-block: 12px; font-size: 13px; }
+.day-review { margin: 14px 0 0; padding: 20px 24px; font-size: 14px; line-height: 1.6; }
+.day-review .card-head { flex-wrap: wrap; }
+.day-review .card-meta { color: var(--muted); font-size: 13px; }
+.day-review h3 { font-size: 15px; }
+#review-lead { margin: 8px 0 4px; font-size: clamp(18px, 1.7vw, 24px); font-weight: 660; line-height: 1.45; overflow-wrap: anywhere; }
+#review-baseline, #review-unknown { color: var(--muted); font-size: 13px; }
+.review-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; border-top: 1px solid var(--line); margin-top: 18px; padding-block: 16px; }
+.review-columns section { min-width: 0; }
+.review-columns section + section { border-left: 1px solid var(--line); padding-left: 32px; }
+#review-topics, #review-actions, #review-patterns { list-style: none; margin: 0; padding: 0; }
+#review-topics li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 3px 10px; margin: 12px 0; }
+#review-topics strong { font-weight: 550; overflow-wrap: anywhere; }
+#review-topics small, #review-patterns dd, .no-topic { color: var(--muted); font-size: 13px; }
+#review-topics small, .topic-meter { grid-column: 1 / -1; }
+.topic-time { color: var(--focus-ink); font-weight: 650; }
+.topic-meter { background: var(--line); height: 3px; }
+.topic-meter::after { content: ""; display: block; width: var(--share); background: var(--focus); height: 100%; }
+#review-patterns dt { font-size: 15px; margin-top: 12px; font-weight: 600; }
+#review-patterns dd { margin: 4px 0 0; }
+#review-patterns dd + dt { border-top: 1px solid var(--line); padding-top: 12px; }
+#review-advice { display: flex; align-items: baseline; gap: 24px; padding-top: 15px; border-top: 1px solid var(--line); }
+#review-advice h3 { color: var(--focus-ink); flex-shrink: 0; }
+#review-actions li { overflow-wrap: anywhere; }
+#review-actions li + li { margin-top: 4px; }
+.metrics-drawer, .task-flow { margin-block: 12px; font-size: 13px; }
+.metrics-drawer > summary, .task-flow > summary { cursor: pointer; color: var(--muted); padding-block: 5px; }
+.metrics-drawer > summary:hover, .task-flow > summary:hover { color: var(--text); }
+#task-summary { margin-top: 10px; }
+.task-toolbar input { accent-color: var(--focus); vertical-align: middle; }
+@media (max-width: 820px) {
+  .day-review { padding: 15px; }
+  .review-columns { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .review-columns section + section { border-left: 0; border-top: 1px solid var(--line); padding: 14px 0 0; }
+  #review-advice { display: block; }
+  #review-actions { margin-top: 6px; }
+  .day-review .card-meta { text-align: left; }
+}
 .task-flow summary { cursor: pointer; color: var(--text); }
-.task-flow summary:hover, #task-toggle, .route-same { color: var(--focus-ink); }
+.task-flow summary:hover, .route-same { color: var(--focus-ink); }
 #task-longest { margin: 6px 0 10px; overflow-wrap: anywhere; }
 .task-toolbar, .task-route { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 20px; padding-block: 12px; color: var(--muted); font-size: 12px; }
 .task-toolbar select { color: var(--text); background: var(--raised); border: 1px solid var(--line-strong); padding: 6px; border-radius: 5px; }

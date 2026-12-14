@@ -34,7 +34,7 @@ const icons = {
 };
 const metricKeys = ["task_deep_minutes", "task_interruptions", "task_distraction_rate_60s", "unlinked_switches_per_hour", "guard_esc_saves"];
 const state = {
-  dates: null, day: null, reports: new Map(), history: new Map(),
+  dates: null, day: null, reports: new Map(),
   request: 0, loading: false, saving: false, refreshing: false,
   sessionFilter: "top", loadedAt: 0, focusLockUntil: 0,
 };
@@ -204,8 +204,7 @@ async function load(date, refreshDates = false, restoreDayFocus = false) {
   try {
     const dates = refreshDates ? await api("/api/dates") : state.dates;
     const selected = dates.days.some(day => day.date === date) ? date : dates.selected_date;
-    const reports = refreshDates ? new Map(state.saving ? state.reports : []) : state.reports;
-    if (state.saving) reports.delete(selected);
+    const reports = refreshDates ? new Map() : state.reports;
     const day = selected ? await getReport(selected, reports) : null;
     if (request !== state.request) return false;
     state.dates = dates;
@@ -216,22 +215,12 @@ async function load(date, refreshDates = false, restoreDayFocus = false) {
     state.day = day;
     state.reports = reports;
     state.loadedAt = Date.now();
-    if (refreshDates && !state.saving) state.history.clear();
-    if (day) state.history.set(day.date, day.kpis);
     render();
     if (restoreDayFocus) $("dates").querySelector('[aria-pressed="true"]')?.focus();
-    if (refreshDates) {
-      Promise.allSettled(dates.days.filter(item => item.date !== selected && item.active_minutes > 0).map(async item => {
-        const detail = await getReport(item.date, reports);
-        if (state.reports === reports) state.history.set(item.date, detail.kpis);
-      })).then(() => {
-        if (state.reports === reports) renderKpis(state.day?.kpis || {});
-      });
-    }
     return true;
   } catch (error) {
     if (request === state.request) {
-      if (!state.day) $("diagnosis").textContent = "暂时无法读取注意力数据。";
+      if (!state.day) $("review-lead").textContent = "暂时无法读取注意力数据。";
       feedback("加载失败，请检查本地服务后刷新。" + (error.message ? " " + error.message : ""), true);
     }
     return false;
@@ -459,7 +448,7 @@ function renderKpis(data) {
   root.replaceChildren(...cards.map(([name, color, unit, detail, deltaUnit, digits], index) => {
     const key = metricKeys[index];
     const value = data[key];
-    const series = days.map(day => day.active_minutes ? state.history.get(day.date)?.[key] ?? day[key] : null);
+    const series = days.map(day => day.active_minutes ? day[key] : null);
     const diff = Number.isFinite(value) && Number.isFinite(series[firstActive]) ? value - series[firstActive] : null;
     const card = element("article", "card kpi " + color);
     const heading = element("header", "kpi-head");
@@ -780,6 +769,109 @@ function duration(seconds) {
   return seconds < 60 ? number(seconds) + " 秒" : number(seconds / 60) + " 分钟";
 }
 
+function appName(name) {
+  return name === "WeChat" ? "微信" : name.replace(/\.exe$/i, "").replace(" (Web AI)", " 网页 AI");
+}
+
+function reviewComparison(metrics, baseline) {
+  if (metrics.active_minutes < 30) return "当日活跃不足 30 分钟，暂不比较频率。";
+  const rate = metrics.interruptions_per_hour;
+  const current = "每活跃小时打开疑似干扰应用 " + number(rate) + " 次";
+  if (baseline?.rate == null) return current + "。此前 7 天可比较的记录不足 3 天。";
+  const diff = rate - baseline.rate;
+  const change = Math.abs(diff) < .05 ? "持平" : (diff > 0 ? "多 " : "少 ") + number(Math.abs(diff)) + " 次";
+  return current + "，比此前 7 天的中位数（" + number(baseline.rate) + " 次）" + change
+    + "。参考了 " + baseline.days + " 个活跃满 30 分钟的日期。";
+}
+
+function renderReview(day, baseline) {
+  const review = day?.review;
+  const metrics = day?.kpis;
+  const available = Boolean(metrics?.active_minutes && review);
+  $("review-heading").textContent = day ? shortDate(day.date) + " 工作复盘" : "当日复盘";
+  $("review-columns").hidden = !available;
+  $("review-advice").hidden = true;
+  $("review-coverage").textContent = available ? "前台活跃 " + number(metrics.active_minutes) + " 分钟" : "";
+  $("review-baseline").textContent = available ? reviewComparison(metrics, baseline) : "";
+  if (!available) {
+    $("review-lead").textContent = "这一天没有可分析的前台记录。";
+    $("review-topics").replaceChildren();
+    $("review-patterns").replaceChildren();
+    $("review-actions").replaceChildren();
+    $("review-unknown").textContent = "";
+    return;
+  }
+  const frequent = review.frequent;
+  const peak = review.ai_peak;
+  const target = frequent && appName(frequent.app);
+  const advice = [];
+  const patterns = $("review-patterns");
+  patterns.replaceChildren();
+  function pattern(title, detail) {
+    patterns.append(element("dt", "", title), element("dd", "", detail));
+  }
+  const top = review.topics[0];
+  let lead = top ? "在能识别的主题里，「" + top.name + "」用时最多，累计 " + duration(top.seconds) + "。"
+    : "现有标题不足以归纳主要工作。";
+  if (frequent && frequent.hits >= 4) {
+    lead = frequent.start + "–" + frequent.end + "，" + target + " 进入前台 " + frequent.hits + " 次。";
+    if (frequent.topic) lead += "这段时间也在看「" + frequent.topic + "」。";
+  } else if (peak) {
+    lead = peak.start + "–" + peak.end + "，你在多个 AI 窗口之间短暂回看了 " + peak.returns + " 次。";
+  }
+  $("review-lead").textContent = lead;
+  const topics = $("review-topics");
+  topics.replaceChildren();
+  for (const item of review.topics) {
+    const line = element("li");
+    const meter = element("span", "topic-meter");
+    meter.style.setProperty("--share", 100 * item.seconds / review.topics[0].seconds + "%");
+    const tools = item.apps.slice(0, 3).map(appName).join("、");
+    line.append(element("strong", "", item.name), element("span", "topic-time", duration(item.seconds)),
+      meter, element("small", "", tools + " · " + item.peak + " 这一小时最多 · 最长一段 " + duration(item.longest)));
+    topics.append(line);
+  }
+  if (!review.topics.length) topics.append(element("li", "no-topic", "暂时没有可辨认且累计满一分钟的主题。"));
+  const missed = review.unnamed_apps.map(appName).join("、");
+  $("review-unknown").textContent = "按标题、文件和业务编号归纳，能辨认主题的工作共 " + duration(review.named_seconds) + "。"
+    + (review.unnamed_seconds ? "另有 " + duration(review.unnamed_seconds) + " 看不出具体主题，主要来自 " + missed + "。" : "");
+  if (frequent) {
+    const from = frequent.source ? "其中 " + frequent.source[1] + " 次从 " + appName(frequent.source[0]) + " 切来。" : "";
+    pattern(target + " 进入前台 " + frequent.count + " 次，" + frequent.brief + " 次不到 15 秒",
+      from + "已扣除工作沟通通行证和同一任务内的记录，其他短看也可能是工作。");
+    if (frequent.hits >= 4 && frequent.brief >= 3 && frequent.brief * 2 >= frequent.count) {
+      advice.push(frequent.app === "WeChat"
+        ? "需要往返查资料时，在微信遮罩上按 F10。只想看一眼时，等手头这一步做完再看。"
+        : "下次连续点开" + target + "时，先完成手头这一步，再集中查看一次。");
+    }
+  }
+  if (peak) {
+    const scope = peak.projects >= 2 ? "涉及 " + peak.projects + " 个可识别项目。" : "仅凭切换无法确定是否换了任务。";
+    pattern("有 " + review.ai_periods + " 个十分钟时段反复查看 AI",
+      peak.start + "–" + peak.end + " 最密集，" + peak.apps.slice(0, 3).map(appName).join("、")
+      + " 中有 " + peak.returns + " 次短暂回看。" + scope);
+  }
+  if (review.waits) {
+    pattern("记录到 " + review.waits + " 次 AI 等待，其中 " + review.waits_interrupted + " 次切到疑似干扰应用",
+      "只看有前台记录且能配对的回合，最多统计前 60 秒，回复或请求确认时截止。");
+  }
+  if (review.waits >= 3 && review.waits_interrupted * 3 >= review.waits) {
+    advice.push("发出请求后，先在当前任务里写下一条验收条件，收到回复再核对。");
+  } else if (peak) {
+    advice.push("多个 AI 同时运行时，给后台任务开完成通知，等通知到了再切回去。");
+  }
+  if (!advice.length && metrics.active_minutes >= 30 && review.topics.length) {
+    const topic = review.topics[0];
+    advice.push(topic.longest >= 1200
+      ? "下次需要连续工作时，可以沿用 " + topic.peak + " 左右的时段，先留出 20 分钟。"
+      : "延续「" + topic.name + "」时，先给一个能独立完成的小步骤留出 10 分钟。");
+  }
+  if (!patterns.childElementCount) pattern("没有发现明显的重复切换", "可观测行为有限，暂不判断分心程度。");
+  $("review-actions").replaceChildren(...advice.slice(0, 2).map(text => element("li", "", text)));
+  $("review-advice").hidden = !advice.length;
+  if (review.longest_seconds) $("review-coverage").textContent += " · 最长连续记录 " + duration(review.longest_seconds);
+}
+
 async function reviewRoute(route, decision, source, step) {
   if (state.saving || state.loading) return;
   const date = state.day.date;
@@ -805,6 +897,7 @@ async function reviewRoute(route, decision, source, step) {
 let taskLimit = 40;
 
 function renderTaskFlow(day) {
+  if (!$("task-details").open) return;
   const rows = day?.task_flow?.routes || [];
   const longest = day?.task_flow?.longest;
   const metrics = day?.kpis || {};
@@ -817,7 +910,6 @@ function renderTaskFlow(day) {
   $("task-longest").textContent = longest
     ? `最长 ${duration(longest.seconds)}　${longest.start_label} – ${longest.end_label}　${longest.app} · ${longest.title}（合并 ${longest.switches} 次切换）`
     : "暂无可识别的连续工作片段";
-  $("task-toggle").textContent = `查看路径 · ${rows.filter(row => row.kind === "return").length} 段往返 · ${rows.filter(row => row.kind === "chain").length} 段连续操作 · ${rows.filter(row => row.kind === "pair").length} 组相邻步骤`;
   const root = $("task-routes");
   const filter = $("task-filter").value;
   const visible = rows.filter(row => filter === "all" || row.status === filter || row.kind === filter
@@ -850,7 +942,7 @@ function renderTaskFlow(day) {
         control.setAttribute("aria-label", page.time + " " + caption);
         controls.append(control);
       }
-      line.append(controls);
+      if ($("task-edit").checked) line.append(controls);
       path.append(line);
     }
     const description = element("div", "route-description");
@@ -865,11 +957,20 @@ function renderTaskFlow(day) {
       choice.setAttribute("aria-label", row.start_label + " " + text);
       actions.append(choice);
     }
-    item.append(meta, description, actions);
+    item.append(meta, description);
+    if ($("task-edit").checked) item.append(actions);
     return item;
   }));
 }
 
+$("task-details").addEventListener("toggle", () => {
+  if ($("task-details").open) renderTaskFlow(state.day);
+  else {
+    $("task-edit").checked = false;
+    $("task-routes").replaceChildren();
+  }
+});
+$("task-edit").addEventListener("change", () => renderTaskFlow(state.day));
 $("task-filter").addEventListener("change", () => {
   taskLimit = 40;
   $("task-routes").scrollTop = 0;
@@ -1373,11 +1474,14 @@ function render() {
   renderDates();
   const day = state.day;
   const days = state.dates.days;
+  renderReview(day, days.find(item => item.date === day?.date)?.baseline);
   renderHero(day, days.find(item => item.date === day?.date), days.find(item => item.active_minutes > 0));
   renderKpis(day?.kpis || {});
   if ($("task-details").dataset.date !== day?.date) {
     $("task-details").dataset.date = day?.date || "";
     $("task-filter").value = "paths";
+    $("task-edit").checked = false;
+    $("task-details").open = false;
     taskLimit = 40;
     $("task-message").textContent = "";
   }

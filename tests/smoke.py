@@ -86,6 +86,10 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                 self.assertIn("timeline", day)
                 self.assertIn("ai_sessions", day)
                 self.assertTrue(day["timeline"]["segments"])
+                self.assertEqual(first_day['baseline'], {'days': 0, 'rate': None})
+                self.assertEqual(last_day['baseline']['days'], 6)
+                self.assertTrue(day['review']['topics'])
+                self.assertLessEqual(len(day['review']['topics']), 4)
                 route = next(row for row in day['task_flow']['routes'] if row['status'] == 'same' and len(row['pages']) >= 2)
                 review = dict(date=day['date'], id=route['id'])
                 step = route['pages'][0]['id']
@@ -438,6 +442,61 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
             self.assertEqual(fixed['kpis']['task_deep_blocks'], 1)
             self.assertEqual(fixed['kpis']['task_distraction_rate_60s'], 0)
             self.assertEqual(fixed['kpis']['raw_switches'], 2)
+
+    def test_review_groups_work_and_separates_missing_titles(self):
+        import analyzer
+
+        date = '2026-12-09'
+        start = analyzer.day_bounds(analyzer.parse_date(date))[0] + 3600
+        sequence = [('Code', 'demo-repo / NI-21071 复核', 80), ('Viewer', 'NI-21071 明细', 30),
+                    ('Code', 'demo-repo / NI-21071 复核', 50), ('WeChat', '微信', 8),
+                    ('ChatGPT', 'ChatGPT', 180), ('WeChat', '微信', 10),
+                    ('Code', 'demo-repo / NI-21071 复核', 60), ('WeChat', '微信', 25)]
+        events = []
+        at = start
+        for app, title, seconds in sequence:
+            events.append(dict(timestamp=at, duration=seconds, data=dict(app=app, title=title)))
+            at += seconds
+        dataset = dict(buckets={'aw-watcher-window_box': {'events': events}})
+        report = analyzer.Analyzer(dataset).day(date)
+        review = report['review']
+        self.assertEqual(len(review['topics']), 1)
+        self.assertEqual(review['topics'][0]['seconds'], 220)
+        self.assertEqual(review['topics'][0]['longest'], 160)
+        self.assertEqual(review['unnamed_seconds'], 180)
+        self.assertEqual(review['frequent']['hits'], 3)
+        self.assertEqual(review['frequent']['brief'], 2)
+        self.assertEqual(review['frequent']['topic'], review['topics'][0]['name'])
+        dataset['guard_events'] = [dict(timestamp=start + 164, event='allowed', detail='allowed_work_chat')]
+        self.assertIsNone(analyzer.Analyzer(dataset).day(date)['review']['frequent'])
+        dataset['annotations'] = [dict(id='offline', date=date, start=start, end=start+160, note='meeting')]
+        self.assertEqual(analyzer.Analyzer(dataset).day(date)['review']['named_seconds'], 60)
+        blank = analyzer.Analyzer({}).day(date)
+        self.assertIsNone(blank['kpis']['interruptions_per_hour'])
+        self.assertEqual(blank['review']['topics'], [])
+
+    def test_review_pairs_waits_and_compares_only_earlier_active_days(self):
+        import analyzer
+
+        def agent(at, event, session):
+            return (at, at, dict(agent='T3 Code', thread_key='thread', event=event, session_id=session))
+
+        events = [agent(10, 'UserPromptSubmit', 'a'), agent(15, 'Stop', 'a'),
+                  agent(30, 'UserPromptSubmit', 'b'), agent(40, 'PermissionRequest', 'request'),
+                  agent(70, 'Stop', 'b'), agent(100, 'UserPromptSubmit', 'c'), agent(190, 'Stop', 'c'),
+                  agent(200, 'UserPromptSubmit', 'd'), agent(220, 'Stop', 'd'),
+                  agent(230, 'UserPromptSubmit', 'e')]
+        windows = [analyzer.Window(0, 300, 'Code', 'test', 'test', True, False, None)]
+        waits = analyzer.measured_waits(events, {10, 30, 100, 200, 230}, [16, 45, 170, 204, 235], [], 300, windows)
+        self.assertEqual(waits, [False, False, False, True])
+        windows[0].start = 180
+        self.assertEqual(analyzer.measured_waits(events, {10, 30, 100, 200}, [204], [], 300, windows), [True])
+        self.assertEqual(analyzer.measured_waits(events, {200}, [204], [(210, 215)], 300, windows), [])
+        history = {f'2026-12-{day:02}': dict(kpis=dict(active_minutes=minutes, interruptions_per_hour=rate))
+                   for day, minutes, rate in [(1, 60, 500), (2, 40, 8), (3, 10, 500), (4, 60, 2),
+                                              (8, 100, 4), (9, 60, 100), (10, 200, 200)]}
+        self.assertEqual(analyzer.review_baseline('2026-12-09', history), {'days': 3, 'rate': 4})
+        self.assertIsNone(analyzer.review_baseline('2026-12-04', history)['rate'])
 
     def test_overnight_idle_event_clipped_at_query_boundary(self):
         import analyzer

@@ -458,9 +458,9 @@ def read_t3_lifecycle(start, end, db_path=None, thread_index=None):
                         except (TypeError, ValueError, OSError):
                             pass
             if "orchestration_v2_projection_runtime_requests" in tables:
-                for req_id, created_at, proj_title, ws_root in conn.execute(
+                for req_id, thread, created_at, proj_title, ws_root in conn.execute(
                     """
-                    SELECT r.runtime_request_id, r.created_at, p.title, p.workspace_root
+                    SELECT r.runtime_request_id, r.thread_id, r.created_at, p.title, p.workspace_root
                     FROM orchestration_v2_projection_runtime_requests r
                     LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
                     LEFT JOIN projection_projects p ON p.project_id = t.project_id
@@ -483,7 +483,8 @@ def read_t3_lifecycle(start, end, db_path=None, thread_index=None):
                                 "agent": "T3 Code",
                                 "event": "PermissionRequest",
                                 "phase": "blocked_waiting",
-                                "session_id": f"t3req:{req_id}",
+                                "session_id": 't3req:' + fingerprint(str(req_id)),
+                                "thread_key": fingerprint(thread) if thread else '',
                                 "project": project,
                             },
                         })
@@ -1325,6 +1326,32 @@ def task_routes(windows, feed_name, barriers, agent_events, thread_index, review
     return routes, joined, changed
 
 
+def review_topic(window):
+    if window.distraction or window.aux or window.generic_title:
+        return None
+    title = window.display_task or format_task_title(window.app.casefold(), window.title, window.app.casefold() in BROWSERS)
+    scope, separator, name = title.partition(' / ')
+    if not separator:
+        scope, name = '', title
+    name = re.sub(r'\s+', ' ', name).strip()
+    if (name.casefold() in GENERIC_AI_TITLES | NEWTAB_TITLES or
+            name.casefold() in {window.app.casefold(), scope.casefold(), '设置', '登录', '首页', 'settings',
+                                'grok / x', 't3 code (beta)', '请稍候…', 'loading…', '新建会话', '<url>'}):
+        return None
+    if re.search(r'[\w.+-]+@[\w.-]+|https?://|<URL>|[a-zA-Z]:[\\/]|[A-Za-z0-9_=-]{30,}', name):
+        return None
+    evidence = task_evidence(window)
+    if len(evidence['ids']) == 1:
+        key = 'id:' + next(iter(evidence['ids']))
+    elif len(evidence['files']) == 1:
+        key = 'file:' + next(iter(evidence['files']))
+    elif window.work and len(name) >= 3:
+        key = 'title:' + title.casefold()
+    else:
+        return None
+    return key, name[:80]
+
+
 def task_blocks(windows, joined, barriers):
     blocks = []
     ends = [right for _, right in barriers]
@@ -1334,11 +1361,114 @@ def task_blocks(windows, joined, barriers):
             block['end'] = window.end
             block['seconds'] += window.duration
             block['switches'] += 1
+            if window.app not in block['apps']:
+                block['apps'].append(window.app)
         elif window.work or index + 1 in joined:
+            topic = review_topic(window)
             for left, right in subtract(window.start, window.end, barriers, ends):
                 blocks.append(dict(start=left, end=right, seconds=right - left, switches=0,
-                                   title=window.title, app=window.app))
+                                   title=window.title, app=window.app, apps=[window.app], topic=topic))
     return blocks
+
+
+def measured_waits(events, prompts, interruptions, barriers, day_end, windows):
+    pending = {}
+    waits = []
+    coverage = union((window.start - 2, window.end + 3) for window in windows if window.duration > 0)
+    ends = [right for _, right in coverage]
+    for at, _, event in sorted(events, key=lambda row: row[0]):
+        session = event.get('session_id')
+        if not session:
+            continue
+        key = (event.get('agent'), session)
+        thread = event.get('thread_key')
+        phase = PHASES.get(str(event.get('event')).casefold(), event.get('phase'))
+        if phase == 'thinking_start':
+            pending[key] = (at, thread)
+            continue
+        if phase not in ('turn_end', 'blocked_waiting'):
+            continue
+        if phase == 'blocked_waiting' and key not in pending and thread:
+            matches = [identity for identity, (_, owner) in pending.items() if owner == thread and identity[0] == key[0]]
+            if len(matches) == 1:
+                key = matches[0]
+        if key not in pending:
+            continue
+        start, _ = pending.pop(key)
+        stop = min(at, start + 60)
+        if start not in prompts or at > day_end or stop <= start or covers(barriers, start, stop):
+            continue
+        sample = bisect_left(ends, stop)
+        if sample == len(coverage) or coverage[sample][0] > start:
+            continue
+        position = bisect_left(interruptions, start)
+        waits.append(position < len(interruptions) and interruptions[position] < stop)
+    return waits
+
+
+def daily_review(blocks, openings, ai_visits, waits):
+    topics = {}
+    unnamed = Counter()
+    for block in blocks:
+        if not block['topic']:
+            unnamed[block['app']] += block['seconds']
+            continue
+        key, name = block['topic']
+        item = topics.setdefault(key, dict(name=name, seconds=0, longest=0, apps=[], periods=Counter()))
+        item['seconds'] += block['seconds']
+        item['longest'] = max(item['longest'], block['seconds'])
+        for app in block['apps']:
+            if app not in item['apps']:
+                item['apps'].append(app)
+        for hour in range(int(block['start'] // 3600), int(block['end'] // 3600) + 1):
+            item['periods'][hour] += min(block['end'], (hour + 1) * 3600) - max(block['start'], hour * 3600)
+    ranked = sorted(topics.values(), key=lambda item: -item['seconds'])
+    for item in ranked:
+        hour = item.pop('periods').most_common(1)[0][0]
+        item['peak'] = label(hour * 3600, False)
+        item['seconds'] = round(item['seconds'], 1)
+        item['longest'] = round(item['longest'], 1)
+    top = Counter(app for _, app, _, _ in openings).most_common(1)
+    frequent = None
+    if top:
+        app, count = top[0]
+        samples = [row for row in openings if row[1] == app]
+        sources = Counter(source for _, _, _, source in samples if source)
+        intervals = Counter(int(at // 600) for at, *_ in samples)
+        interval, hits = intervals.most_common(1)[0]
+        context = Counter()
+        for block in blocks:
+            if block['topic']:
+                overlap = min(block['end'], interval * 600 + 600) - max(block['start'], interval * 600)
+                if overlap > 0:
+                    context[block['topic'][1]] += overlap
+        main = context.most_common(1)
+        frequent = dict(app=app, count=count, brief=sum(seconds < 15 for _, _, seconds, _ in samples),
+                        start=label(interval * 600, False), end=label(interval * 600 + 600, False), hits=hits,
+                        topic=main[0][0] if main and main[0][1] >= 60 else None,
+                        source=sources.most_common(1)[0] if sources else None)
+    repeated = []
+    for (_, interval), visits in ai_visits.items():
+        contexts = Counter(context for context, _, _ in visits)
+        repeat_count = sum(count - 1 for count in contexts.values())
+        if len(contexts) >= 2 and repeat_count >= 3 and sum(count >= 2 for count in contexts.values()) >= 2:
+            repeated.append(dict(start=label(interval * 600, False), end=label(interval * 600 + 600, False),
+                                 visits=len(visits), returns=repeat_count, apps=list(dict.fromkeys(app for _, app, _ in visits)),
+                                 projects=len({project for _, _, project in visits if project})))
+    return dict(topics=[item for item in ranked if item['seconds'] >= 60][:4],
+                named_seconds=round(sum(item['seconds'] for item in ranked), 1),
+                unnamed_seconds=round(sum(unnamed.values()), 1), unnamed_apps=[app for app, _ in unnamed.most_common(2)],
+                frequent=frequent, ai_peak=max(repeated, key=lambda item: item['returns'], default=None),
+                ai_periods=len(repeated), waits=len(waits), waits_interrupted=sum(waits),
+                longest_seconds=round(max((block['seconds'] for block in blocks), default=0), 1))
+
+
+def review_baseline(day, reports):
+    selected = parse_date(day)
+    previous = [reports.get((selected - timedelta(days=offset)).isoformat()) for offset in range(1, 8)]
+    samples = [report['kpis'] for report in previous if report and report['kpis']['active_minutes'] >= 30]
+    return dict(days=len(samples), rate=midpoint([item['interruptions_per_hour'] for item in samples])
+                if len(samples) >= 3 else None)
 
 
 def traffic(windows, pauses):
@@ -1657,6 +1787,7 @@ class Analyzer:
                    if isinstance(row, dict) and row.get('date') == day and isinstance(row.get('id'), str)
                    and row.get('decision') in ('same', 'different')}
         routes, blocks, return_times, waiting_escapes = [], [], [], []
+        review_openings, ai_visits, waits = [], defaultdict(list), []
         chat_starts = []
         for event in self.guard_events:
             if 'allowed_work_chat' in (event.get('event'), event.get('detail')):
@@ -1699,6 +1830,23 @@ class Analyzer:
                              and windows[index].start not in chat_times
                              and not covers(annotated, windows[index].start, windows[index].end)]
             task_interruptions += len(interruptions)
+            waits.extend(measured_waits(feed['agent'], set(prompts), interruptions, barriers, end, windows))
+            interruption_times = set(interruptions)
+            for index, seconds in opened:
+                window = windows[index]
+                if window.start not in interruption_times:
+                    continue
+                previous = windows[index - 1] if index else None
+                source = None
+                if (previous and previous.work and window.start - previous.end <= SWITCH_GAP
+                        and not covers(barriers, previous.start, window.start)):
+                    source = previous.app
+                review_openings.append((window.start, window.app, seconds, source))
+            for index, window in enumerate(windows):
+                if (window.ai_task and window.ai_task[0] == 'ai' and window.opening and index not in joined
+                        and 1 <= window.duration < 15 and not covers(annotated, window.start, window.end)):
+                    project = window.title.partition(' / ')[0] if window.app == 'T3 Code' and ' / ' in window.title else ''
+                    ai_visits[feed_name, int(window.start // 600)].append((window.context, window.app, project))
             for at in prompts:
                 position = bisect_left(interruptions, at)
                 if position < len(interruptions) and interruptions[position] - at <= 60:
@@ -1802,8 +1950,11 @@ class Analyzer:
         switches = sum(hour["switches"] for hour in hourly)
         remaining = switches - linked_switches
         task_deep = [block for block in blocks if block['seconds'] >= 1200]
+        review = daily_review(blocks, review_openings, ai_visits, waits)
         longest = max(blocks, key=lambda block: block['seconds'], default=None)
         if longest:
+            longest.pop('topic')
+            longest.pop('apps')
             longest.update(start_label=label(longest['start']), end_label=label(longest['end']))
         guard = Counter()
         for row in self.guard_events:
@@ -1829,6 +1980,7 @@ class Analyzer:
         kpis = dict(
             raw_switches=switches, linked_switches=linked_switches,
             task_switches=task_changes, task_interruptions=task_interruptions,
+            interruptions_per_hour=round(task_interruptions * 3600 / active_seconds, 1) if active_seconds else None,
             task_deep_minutes=minutes(sum(block['seconds'] for block in task_deep)), task_deep_blocks=len(task_deep),
             task_linked_minutes=minutes(sum(row['linked_seconds'] for row in routes)),
             task_return_seconds=midpoint(return_times) if return_times else None,
@@ -1853,9 +2005,9 @@ class Analyzer:
             guard_circuit_breaks=guard["breaks"], guard_nudges=guard["agent_nudge"],
         )
         if active_seconds:
-            diagnosis = (f"最长连续任务 {minutes(longest['seconds']) if longest else 0:g} 分钟，"
-                         f"{switches} 次窗口切换中有 {linked_switches} 次属于同一任务。"
-                         f"任务级 ≥20 分钟共 {len(task_deep)} 段。")
+            diagnosis = (f"最长连续记录 {minutes(longest['seconds']) if longest else 0:g} 分钟，"
+                         f"达到 20 分钟的有 {len(task_deep)} 段。"
+                         f"{switches} 次窗口切换中，有 {linked_switches} 次归入同一任务。")
             if kpis["co_work_minutes"] > 0:
                 diagnosis += f"识别出 {kpis['co_work_minutes']:g} 分钟跨窗口事务联调。"
             if prompt_count:
@@ -1896,7 +2048,7 @@ class Analyzer:
         visible = [*active, *annotated]
         return dict(
             date=day, mode=self.mode, web_watcher=self.web_watcher, t3_probe=self.t3_probe,
-            diagnosis=diagnosis, kpis=kpis,
+            diagnosis=diagnosis, kpis=kpis, review=review,
             task_flow=dict(routes=sorted(routes, key=lambda row: row['start'], reverse=True), longest=longest),
             sankey=sankey_data(triggers, len(glances)),
             timeline=dict(day_start_epoch=start, day_end_epoch=end,
@@ -1910,14 +2062,17 @@ class Analyzer:
             hourly=hourly,
         )
 
-    def dates(self, reports):
+    def dates(self, reports, days_to_show=None):
         fields = ("active_minutes", "deep_focus_minutes", "switches_per_hour", "micro_switch_ratio",
                   "task_switches", "task_distraction_rate_60s",
                   "task_deep_minutes", "task_interruptions", "unlinked_switches_per_hour", "unlinked_micro_ratio",
                   "distraction_opens", "guard_esc_saves", "guard_allowed")
         days = []
         for day, report in sorted(reports.items()):
+            if days_to_show is not None and day not in days_to_show:
+                continue
             days.append(dict(date=day, **{key: report["kpis"][key] for key in fields},
+                             baseline=review_baseline(day, reports),
                              oom_hours=sum(hour["oom_warning"] for hour in report["hourly"])))
         selected = next((row["date"] for row in reversed(days) if row["active_minutes"]),
                         days[-1]["date"] if days else date.today().isoformat())

@@ -54,7 +54,9 @@
       <nav id="dates" aria-label="选择统计日期"></nav>
     </section>
 
-    <div class="hero-grid">
+    <details class="metrics-drawer">
+      <summary>查看评分和详细指标</summary>
+      <div class="hero-grid">
       <section class="card hero" aria-labelledby="hero-heading">
         <div class="card-head">
           <h2 id="hero-heading">注意力稳态指数</h2>
@@ -71,36 +73,13 @@
         </div>
       </section>
       <section id="kpis" aria-label="当日关键指标" class="kpi-grid"></section>
-    </div>
-
-    <section class="card task-flow" aria-labelledby="task-heading">
-      <div class="card-head">
-        <h2 id="task-heading">任务连续性</h2>
-        <span class="card-meta" id="task-summary"></span>
       </div>
-      <p id="task-longest"></p>
-      <details id="task-details">
-        <summary id="task-toggle"></summary>
-        <div class="task-toolbar">
-          <label>查看路径 <select id="task-filter" aria-label="查看路径">
-            <option value="paths">往返与连续操作</option><option value="return">返回原窗口</option>
-            <option value="chain">连续操作</option><option value="pair">相邻两步</option>
-            <option value="all">全部</option><option value="review">疑似关联与未知</option>
-            <option value="same">同一任务</option><option value="different">不同任务</option>
-            <option value="interrupted">疑似干扰</option><option value="manual">手动修正</option>
-          </select></label>
-          <span>展开路径，可从某一步拆开或与上一步合并。只改本次记录，不改变软件规则和原始光谱。</span>
-        </div>
-        <div id="task-routes" tabindex="-1"></div>
-        <button id="task-more" type="button" class="rule-btn" hidden>查看更多</button>
-        <div id="task-message" role="status"></div>
-      </details>
-    </section>
+    </details>
 
     <div class="grid analysis">
       <section class="card">
         <div class="card-head">
-          <h2>微逃避状态转移拓扑</h2>
+          <h2>从哪些应用切到了干扰应用</h2>
           <span class="card-meta" id="flow-total"></span>
         </div>
         <div id="sankey" class="chart flow-chart"></div>
@@ -108,7 +87,7 @@
 
       <section class="card">
         <div class="card-head">
-          <h2>7 日微摩擦干预与心流演化</h2>
+          <h2>近 7 天的专注与切换</h2>
           <span class="card-meta" id="trend-saves"></span>
         </div>
         <div class="key chart-key">
@@ -163,6 +142,49 @@
         <div id="lag" tabindex="0" role="region" aria-label="Agent 返回延迟明细"></div>
       </section>
     </div>
+    <details id="task-details" class="task-flow">
+      <summary id="task-toggle">排查任务判别 · 原始路径与历史修正</summary>
+      <p id="task-summary"></p>
+      <p id="task-longest"></p>
+      <div class="task-toolbar">
+        <label>查看路径 <select id="task-filter" aria-label="查看路径">
+          <option value="paths">往返与连续操作</option><option value="return">返回原窗口</option>
+          <option value="chain">连续操作</option><option value="pair">相邻两步</option>
+          <option value="all">全部</option><option value="review">疑似关联与未知</option>
+          <option value="same">同一任务</option><option value="different">不同任务</option>
+          <option value="interrupted">疑似干扰</option><option value="manual">手动修正</option>
+        </select></label>
+        <label><input id="task-edit" type="checkbox"> 修正这一天的判别</label>
+        <span>修正只影响选中记录，不会改变软件规则。</span>
+      </div>
+      <div id="task-routes" tabindex="-1"></div>
+      <button id="task-more" type="button" class="rule-btn" hidden>查看更多</button>
+      <div id="task-message" role="status"></div>
+    </details>
+
+    <section class="card day-review" aria-labelledby="review-heading">
+      <div class="card-head">
+        <h2 id="review-heading">当日复盘</h2>
+        <span class="card-meta" id="review-coverage"></span>
+      </div>
+      <p id="review-lead" aria-live="polite">正在整理工作主题和切换记录…</p>
+      <p id="review-baseline"></p>
+      <div class="review-columns" id="review-columns" hidden>
+        <section>
+          <h3>主要工作线索</h3>
+          <ol id="review-topics"></ol>
+          <p id="review-unknown"></p>
+        </section>
+        <section>
+          <h3>反复出现的行为</h3>
+          <dl id="review-patterns"></dl>
+        </section>
+      </div>
+      <section id="review-advice" hidden>
+        <h3>下次可以试试</h3>
+        <ul id="review-actions"></ul>
+      </section>
+    </section>
   </main>
   <div class="tooltip" id="tooltip" role="tooltip" aria-hidden="true"></div>
 </body>
