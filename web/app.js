@@ -6,6 +6,7 @@ const kinds = {
   focused_work: "沉浸段 2–20m",
   co_work: "事务联调",
   normal_work: "常规推进",
+  unclassified: "待识别",
   thrashing_burst: "高频闪切簇",
   distraction_glance: "干扰闪看",
   offline_meeting: "线下讨论",
@@ -32,7 +33,7 @@ const icons = {
   amber: "M3 7h6l2 4 3-6 2 2h5m-18 10h5l3-4 3 6 2-2h5",
   shield: "M12 3 4 6v5c0 5 3 8 8 10 5-2 8-5 8-10V6l-8-3Zm-4 9 3 3 5-5",
 };
-const metricKeys = ["task_deep_minutes", "task_interruptions", "task_distraction_rate_60s", "unlinked_switches_per_hour", "guard_esc_saves"];
+const metricKeys = ["task_deep_minutes", "task_interruptions", "task_distraction_rate_60s", "task_switches", "guard_esc_saves"];
 const state = {
   dates: null, day: null, reports: new Map(),
   request: 0, loading: false, saving: false, refreshing: false,
@@ -304,11 +305,11 @@ function renderDates() {
          : "未检测到 aw-watcher-web 浏览器扩展，当前使用窗口标题回退分类",
        t3_probe ? "已接入 T3 Code 本地只读生命周期探针" : ""].filter(Boolean).join(" · ")
     : "使用虚构工作日数据（含 aw-watcher-web 域名级融合演示）";
-  const maxFocus = peak(days.map(day => day.deep_focus_minutes));
-  const maxOpens = peak(days.map(day => day.distraction_opens));
+  const maxFocus = peak(days.map(day => day.task_deep_minutes));
+  const maxOpens = peak(days.map(day => day.task_interruptions));
   const milestone = days.findIndex(day => day.guard_esc_saves > 0);
   const before = days.slice(0, Math.max(0, milestone)).filter(day => day.active_minutes > 0)
-    .sort((a, b) => focusScore(a) - focusScore(b) || b.distraction_opens - a.distraction_opens)[0];
+    .sort((a, b) => focusScore(a) - focusScore(b) || b.task_interruptions - a.task_interruptions)[0];
   const after = days.slice(Math.max(0, milestone)).findLast(day => day.guard_esc_saves > 0);
   const compare = $("compare");
   compare.hidden = !(before && after);
@@ -327,7 +328,7 @@ function renderDates() {
     top.append(label, element("span", "weekday", dayName), element("span", "badge day-score " + scoreTone(score), number(score, 0)));
     const mini = element("span", "mini");
     const streams = element("span", "mini-streams");
-    for (const [value, max, color] of [[day.deep_focus_minutes, maxFocus, "focus"], [day.distraction_opens, maxOpens, "rose"]]) {
+    for (const [value, max, color] of [[day.task_deep_minutes, maxFocus, "focus"], [day.task_interruptions, maxOpens, "rose"]]) {
       const track = element("span", "mini-track");
       const bar = element("i");
       bar.style.width = (value / max * 100) + "%";
@@ -340,7 +341,7 @@ function renderDates() {
     mini.append(streams, dayShield);
     mini.setAttribute("aria-hidden", "true");
     choice.setAttribute("aria-label", day.date + " " + dayName + "，稳态 " + number(score, 0)
-      + "，深水区 " + number(day.deep_focus_minutes) + " 分钟，干扰打开 " + number(day.distraction_opens)
+      + "，深水区 " + number(day.task_deep_minutes) + " 分钟，疑似干扰 " + number(day.task_interruptions)
       + " 次，Esc 挽回 " + number(day.guard_esc_saves) + " 次");
     choice.append(top, mini);
     return choice;
@@ -364,12 +365,12 @@ function renderHero(day, dailySummary, baseline) {
   delta.hidden = score == null || !scores.length;
   if (!delta.hidden) {
     const scoreDelta = score - Math.round(scores.reduce((sum, value) => sum + value, 0) / scores.length);
-    const initial = baseline?.distraction_opens;
-    const openChange = initial ? Math.round((dailySummary.distraction_opens / initial - 1) * 100) : 0;
+    const initial = baseline?.task_interruptions;
+    const openChange = initial ? Math.round((dailySummary.task_interruptions / initial - 1) * 100) : 0;
     delta.className = "badge " + (scoreDelta >= 0 ? "focus" : "rose");
     delta.textContent = (scoreDelta < 0 ? "▼ " : "▲ ") + signed(scoreDelta, 0) + " 分"
       + (openChange ? " · 干扰" + (openChange < 0 ? "下降 " : "增加 ") + Math.abs(openChange) + "%" : "");
-    delta.title = "分数对比 7 日活跃均值，干扰打开对比首个活跃日";
+    delta.title = "分数对比 7 日活跃均值，疑似干扰对比首个活跃日";
   }
   const recovery = $("recovery");
   const saves = day?.kpis.guard_esc_saves || 0;
@@ -428,7 +429,7 @@ function buildGauge() {
 
 function renderKpis(data) {
   const focusDetail = number(data.task_deep_blocks, 0) + " 段 ≥20m · 原光谱 " + number(data.deep_focus_minutes) + "m";
-  const switchDetail = "原始 " + number(data.switches_per_hour) + "/h · 已合并 " + number(data.linked_switches, 0) + " 次";
+  const switchDetail = `跨项目 ${data.cross_project_switches || 0} 次 · 窗口 ${data.raw_switches} 次`;
   const shieldDetail = "Esc/超时挽回 · " + number(data.guard_allowed, 0) + " 次放行"
     + (data.guard_work_chats ? "（含工作沟通 " + number(data.guard_work_chats, 0) + " 次）" : "")
     + (data.guard_nudges ? " · 召回 " + number(data.guard_nudges, 0) + " 次" : "");
@@ -436,7 +437,7 @@ function renderKpis(data) {
     ["任务连续专注", "focus", "分钟", focusDetail, "分钟", 1],
     ["疑似干扰", "rose", "次", "原始打开 " + number(data.distraction_opens, 0) + " 次 · 不含已确认协作", "次", 0],
     ["提交后打开干扰应用", "purple", "%", "60 秒内 · " + number(data.agent_prompts, 0) + " 次提交", "百分点", 1],
-    ["未合并窗口切换", "amber", "/ 小时", switchDetail, "次/小时", 1],
+    ["任务切换", "amber", "次", switchDetail, "次", 0],
     ["微摩擦护盾战绩", "shield", "次", shieldDetail, "次", 0],
   ];
   const days = state.dates.days;
@@ -621,7 +622,7 @@ function renderTrend(days, selectedDate) {
   const root = $("trend");
   const summary = $("trend-summary");
   const activeDays = days.filter(day => day.active_minutes > 0);
-  const focusMinutes = days.reduce((sum, day) => sum + day.deep_focus_minutes, 0);
+  const focusMinutes = days.reduce((sum, day) => sum + day.task_deep_minutes, 0);
   const saves = days.reduce((sum, day) => sum + day.guard_esc_saves, 0);
   summary.hidden = !days.length;
   summary.replaceChildren(...[
@@ -642,9 +643,9 @@ function renderTrend(days, selectedDate) {
   }
   const width = 560, height = 200, left = 32, right = 531, top = 27, bottom = 144;
   const step = (right - left) / days.length;
-  const focusPeak = Math.max(0, ...activeDays.map(day => day.deep_focus_minutes));
+  const focusPeak = Math.max(0, ...activeDays.map(day => day.task_deep_minutes));
   const maxFocus = focusPeak > 0 ? chartLimit(focusPeak) : 60;
-  const maxOpens = chartLimit(peak(days.map(day => day.distraction_opens)));
+  const maxOpens = chartLimit(peak(days.map(day => day.task_interruptions)));
   const maxGuard = peak(days.map(day => day.guard_esc_saves));
   const firstGuard = days.findIndex(day => day.guard_esc_saves > 0);
   const milestone = left + step * firstGuard;
@@ -657,8 +658,8 @@ function renderTrend(days, selectedDate) {
     const x = left + (index + .5) * step;
     return {
       day, x,
-      focus: { x, y: bottom - day.deep_focus_minutes / maxFocus * (bottom - top) },
-      opens: { x, y: bottom - day.distraction_opens / maxOpens * (bottom - top) },
+      focus: { x, y: bottom - day.task_deep_minutes / maxFocus * (bottom - top) },
+      opens: { x, y: bottom - day.task_interruptions / maxOpens * (bottom - top) },
     };
   });
   const selectedPoint = points.find(point => point.day.date === selectedDate);
@@ -711,8 +712,8 @@ function renderTrend(days, selectedDate) {
       group.append(graphic("rect", { x: x - 8, y: 181 - barHeight, width: 16, height: barHeight, rx: 3, fill: guardFill }),
         graphic("text", { x: x + 12, y: 179, class: "guard-count" }, number(day.guard_esc_saves, 0)));
     }
-    tooltipFor(group, day.date + (sampled ? "\n深水区 " + number(day.deep_focus_minutes) + " 分钟 · 干扰打开 "
-      + number(day.distraction_opens) + " 次\nEsc 挽回 " + number(day.guard_esc_saves) + " 次" : "\n未采集前台活动"));
+    tooltipFor(group, day.date + (sampled ? "\n深水区 " + number(day.task_deep_minutes) + " 分钟 · 疑似干扰 "
+      + number(day.task_interruptions) + " 次\nEsc 挽回 " + number(day.guard_esc_saves) + " 次" : "\n未采集前台活动"));
     const select = () => selectDate(day.date, true);
     group.addEventListener("click", select);
     group.addEventListener("keydown", event => {
@@ -1074,7 +1075,34 @@ function timelineWave(samples) {
   return svg;
 }
 
+let windowMode = false;
+$("timeline-mode").addEventListener("click", () => {
+  windowMode = !windowMode;
+  renderTimeline(state.day.timeline, state.day.hourly);
+});
+
+function taskColor(id) {
+  const hue = 150 + (parseInt(id.slice(0, 6), 16) % 135);
+  return "hsl(" + hue + " 67% 60%)";
+}
+
 function renderTimeline(data, hourly) {
+  const goals = !windowMode && Array.isArray(data.task_segments);
+  const track = goals ? data.task_segments : data.segments;
+  const toggle = $("timeline-mode");
+  toggle.hidden = !Array.isArray(data.task_segments);
+  toggle.textContent = goals ? "查看窗口" : "查看任务";
+  $("spectrum-legend").hidden = goals;
+  const key = $("goal-key");
+  key.hidden = !goals;
+  const items = (state.day?.task_book?.tasks || []).filter(t => t.seconds > t.unknown).slice(0, 5);
+  key.replaceChildren(...items.map(t => {
+    const item = element("span");
+    const dot = element("i", "dot");
+    dot.style.background = taskColor(t.id);
+    item.append(dot, t.name + " · " + duration(t.seconds));
+    return item;
+  }), element("span", "", "灰色 · 待识别或其他"), element("span", "rose", "红色 · 疑似干扰"));
   closePopover();
   const root = $("timeline");
   const annotations = $("annotations");
@@ -1107,20 +1135,24 @@ function renderTimeline(data, hourly) {
   const position = epoch => cap((epoch - start) / span * 100, 0, 100);
   const tracks = element("div", "tracks");
   const wave = element("div", "timeline-track wave-track");
-  const samples = waveSamples(data.segments, hourly, start, end);
-  const waveLabel = element("span", "track-label", "切换密度");
+  const samples = waveSamples(track, hourly, start, end);
+  const waveLabel = element("span", "track-label", goals ? "任务切换" : "窗口切换");
   waveLabel.append(element("small", "", "次 / 4 分钟"));
   wave.append(waveLabel, timelineWave(samples));
 
   const segments = element("div", "timeline-track segment-track");
   segments.setAttribute("role", "group");
   segments.setAttribute("aria-label", "注意力片段，选择片段可编辑线下标记");
-  segments.append(element("span", "track-label", "心流光谱"));
-  for (const segment of data.segments) {
+  segments.append(element("span", "track-label", goals ? "任务轨迹" : "窗口光谱"));
+  for (const segment of track) {
     const left = position(segment.start), right = position(segment.end);
     if (right <= left) continue;
     const choice = button(null, "segment " + (kinds[segment.kind] ? segment.kind : "normal_work"));
     choice.dataset.start = segment.start;
+    if (goals && segment.known) {
+      choice.style.setProperty("--activity", taskColor(segment.task));
+      choice.dataset.task = segment.task;
+    }
     choice.style.left = left + "%";
     choice.style.width = (right - left) + "%";
     if (right - left > 4.5 && (segment.kind === "deep_focus" || segment.kind === "focused_work")) {
@@ -1130,7 +1162,7 @@ function renderTimeline(data, hourly) {
     choice.setAttribute("aria-expanded", "false");
     tooltipFor(choice, segment.start_label + " – " + segment.end_label + " · " + (kinds[segment.kind] || "活动")
       + "\n" + [displayApp(segment.app), segment.title].filter(Boolean).join(" · ")
-      + "\n" + duration(segment.duration_seconds) + " · " + number(segment.switches) + " 次切换");
+      + "\n" + duration(segment.duration_seconds) + " · " + (goals && segment.operations ? segment.operations + " 个操作" : number(segment.switches) + " 次切换"));
     choice.addEventListener("click", () => openSegment(segment, choice));
     segments.append(choice);
   }
@@ -1427,8 +1459,8 @@ function renderHourly(rows) {
     cell.style.setProperty("--flash", ((row?.flashes || 0) / maxFlash * 100) + "%");
     cell.lastElementChild.hidden = !row?.oom_warning;
     cell.dataset.tooltip = label + ":00" + (row?.oom_warning ? " · 过载提醒" : "") + "\n深水区 " + number(row?.deep_minutes || 0)
-      + " 分钟 · 闪切 " + number(row?.flashes || 0) + " 次\n切换 " + number(row?.switches || 0)
-      + " 次 · 干扰打开 " + number(row?.distraction_opens || 0) + " 次";
+      + " 分钟 · 任务闪切 " + number(row?.flashes || 0) + " 次\n任务切换 " + number(row?.switches || 0)
+      + " 次 · 疑似干扰 " + number(row?.distraction_opens || 0) + " 次";
     cell.setAttribute("aria-label", cell.dataset.tooltip.replace(/\n/g, "，"));
   }
   if (!chart.isConnected) root.replaceChildren(chart);
@@ -1491,7 +1523,9 @@ function render() {
   renderTrend(days, day?.date);
   renderTimeline(day?.timeline || { segments: [], agent_pins: [], annotations: [] }, day?.hourly || []);
   renderSessions(day?.ai_sessions || [], day?.unclassified_items || []);
-  renderHourly(day?.hourly || []);
+  const hours = day?.hourly || [];
+  renderHourly(day?.timeline?.task_segments ? hours.map(h => ({ ...h,
+    flashes: h.task_flashes, switches: h.task_switches, deep_minutes: h.task_deep_minutes, distraction_opens: h.task_interruptions })) : hours);
   renderShield(day?.kpis || {});
   renderLag(day?.lag_episodes || []);
 }
@@ -1546,7 +1580,7 @@ if (!instantMotion) {
     if (state.focusLockUntil > 0) renderFocusLockButton();
   }, 1000);
 }
-$("spectrum-legend").append(...Object.entries(kinds).map(([kind, label]) => {
+$("spectrum-legend").append(...Object.entries(kinds).filter(([k]) => k !== "unclassified").map(([kind, label]) => {
   const entry = element("span");
   const dot = element("i", "dot " + kind);
   dot.setAttribute("aria-hidden", "true");

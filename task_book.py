@@ -10,6 +10,7 @@ from threading import RLock
 
 from analyzer import (
     PHASES,
+    SWITCH_GAP,
     covers,
     day_bounds,
     fingerprint,
@@ -20,10 +21,12 @@ from analyzer import (
     union,
 )
 
+from goal_windows import goals_for_steps
 from work_evidence import normalize, related, resolve
 
 CHAT = re.compile(
-    r"wechat|weixin|微信|钉钉|飞书|dingtalk|lark|telegram|discord|slack|(^|\b)qq\b|whatsapp", re.I
+    r"wechat|weixin|微信|钉钉|飞书|dingtalk|lark|telegram|discord|slack|(^|\b)qq\b|whatsapp",
+    re.I,
 )
 SECRET = re.compile(
     r"https?://|[\\/]|@|\b(?:sk-|bearer|token|password|secret|api[_ -]?key)|密码|密钥|验证码|[a-z0-9_-]{26,}|\d{7,}",
@@ -120,7 +123,8 @@ class Book:
         if directory:
             directory.mkdir(exist_ok=True, parents=True)
         self.db = sqlite3.connect(
-            directory / "tasks.sqlite3" if directory else ":memory:", check_same_thread=False
+            directory / "tasks.sqlite3" if directory else ":memory:",
+            check_same_thread=False,
         )
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -139,7 +143,10 @@ class Book:
     def prune(self):
         with self.lock, self.db:
             cutoff = self.cutoff()
-            self.db.execute("UPDATE days SET detail=NULL WHERE day<? AND detail IS NOT NULL", (cutoff,))
+            self.db.execute(
+                "UPDATE days SET detail=NULL WHERE day<? AND detail IS NOT NULL",
+                (cutoff,),
+            )
             for table in ("requests", "changes", "checks"):
                 self.db.execute(f"DELETE FROM {table} WHERE day<?", (cutoff,))
 
@@ -239,7 +246,10 @@ class Book:
                             (day, oid),
                         )
                     else:
-                        self.db.execute("INSERT INTO changes(day,op,task) VALUES(?,?,?)", (day, oid, tid))
+                        self.db.execute(
+                            "INSERT INTO changes(day,op,task) VALUES(?,?,?)",
+                            (day, oid, tid),
+                        )
             self.db.execute("INSERT INTO requests VALUES(?,?)", (req, day))
             self.db.execute("UPDATE days SET version=lower(hex(randomblob(12))) WHERE day=?", (day,))
             return {"ok": True}
@@ -264,6 +274,7 @@ class Attribution:
         previous = book.read(day)
         if previous:
             self.previous = {r["id"]: r for r in previous["ops"] if r.get("topics")}
+        self.groups = getattr(self.mc, "groups", {}).get(day, [])
         self.times = [r["at"] for r in self.evidence]
         self.start, self.end = day_bounds(parse_date(day))
         self.prior = {}
@@ -272,11 +283,13 @@ class Attribution:
             if "待识别" not in meta["name"] and meta["name"] != "沟通片段":
                 self.lookup[meta["name"].casefold()].add(key)
         for row in book.db.execute(
-            "SELECT detail FROM days WHERE day<? AND detail IS NOT NULL ORDER BY day DESC LIMIT 14", (day,)
+            "SELECT detail FROM days WHERE day<? AND detail IS NOT NULL ORDER BY day DESC LIMIT 14",
+            (day,),
         ):
             for item in reversed(json.loads(row[0])["ops"]):
                 if item.get("evidence") and item.get("topics") and item["task"] not in self.prior:
                     self.prior[item["task"]] = item
+        self.historical = dict(self.prior)
 
     def register(self, key, name, project, related=()):
         tid = fingerprint(key)
@@ -322,7 +335,11 @@ class Attribution:
             code = next(iter(facts["ids"]))
             name = code if safe(code) else "业务单据 " + fingerprint(code)[:6]
             point.clear()
-            return self.register("issue:" + code, name, project or "未识别项目"), via, True
+            return (
+                self.register("issue:" + code, name, project or "未识别项目"),
+                via,
+                True,
+            )
         # Caption evidence can support a hypothesis, never a requirement for a
         # generic window. Do not assign a screen-wide subject to a messenger.
         use_signal = (
@@ -412,6 +429,18 @@ class Attribution:
             for p in route["pages"]
             if p["manual"] or route["status"] in ("same", "different")
         }
+        suggestions = goals_for_steps(
+            steps,
+            self.groups,
+            barriers,
+            self.mc,
+            self.evidence,
+            lambda w: (
+                CHAT.search(w.app)
+                or CHAT.search(w.title)
+                or (not (w.rule_target and w.rule_target[0] == "domain") and SECRET.search(w.title))
+            ),
+        )
         reviewed_starts = set()
         for i, w in enumerate(steps):
             title = "" if CHAT.search(w.app) or CHAT.search(w.title) or w.generic_title else w.title
@@ -422,8 +451,42 @@ class Attribution:
                 continue
             left = pieces[0][0]
             oid = fingerprint(f"{feed}:{self.day}:{w.app}:{left:.6f}:{w.context}")
+            suggestion = suggestions.get(i)
             if oid in self.fix:
                 tid, via, known = self.fix[oid], "人工纠正", True
+            elif suggestion and safe(suggestion["goal"]):
+                point = dict(
+                    goal=suggestion["goal"],
+                    project=suggestion["project"],
+                    topics=suggestion["topics"],
+                    context=suggestion["context"],
+                    via=suggestion["via"],
+                    roles=suggestion["roles"],
+                    merged=True,
+                    anchor=True,
+                    hits=suggestion["hits"],
+                )
+                # A reference is not the task's owning project.
+                project = point["project"] if safe(point["project"]) else "未识别项目"
+                goal = point["goal"]
+                key = "goal:" + goal.casefold() + ":" + project.casefold()
+                tid = self.register(key, goal, project)
+                # Reuse unambiguous project-specific goals across days.
+                candidates = [
+                    r
+                    for k, r in self.historical.items()
+                    if k != tid
+                    and r.get("known")
+                    and not r.get("evidence", {}).get("contested")
+                    and self.meta[k]["project"] == project
+                    and related(self.meta[k]["name"], goal)
+                    and self.meta[k]["name"] in r.get("topics", [])
+                ]
+                if tid not in self.historical and candidates and self.mc:
+                    answer = self.mc.choose(point, candidates[:4])
+                    if answer and 0 <= answer["choice"] < min(len(candidates), 4):
+                        tid = candidates[answer["choice"]]["task"]
+                via, known = point["via"], True
             else:
                 cached = self.previous.get(oid)
                 if (
@@ -441,6 +504,7 @@ class Attribution:
                         context=cached.get("context"),
                         merged=not cached["evidence"].get("direct"),
                         cached=cached["evidence"],
+                        cached_work=cached["work"],
                     )
                     tid, via, known = cached["task"], cached["via"], cached["known"]
                 else:
@@ -450,10 +514,17 @@ class Attribution:
                 reviewed_starts.add(left)
             contiguous = (
                 previous
-                and 0 <= w.start - previous["end"] <= 5
+                and 0 <= w.start - previous["end"] <= (SWITCH_GAP if known and tid == previous["task"] else 5)
                 and not covers(barriers, previous["start"], w.end)
             )
-            work = bool(w.work or i in chat or i in links or i + 1 in links or oid in self.fix)
+            work = bool(
+                w.work
+                or (point.get("cached_work") and not w.distraction and not w.aux)
+                or i in chat
+                or i in links
+                or i + 1 in links
+                or oid in self.fix
+            )
             if (
                 not work
                 and not w.distraction
@@ -478,7 +549,9 @@ class Attribution:
                     links.discard(i)
                     if tid == previous["task"] and oid not in self.fix:
                         tid = self.register(
-                            "split:" + oid, self.meta[tid]["name"] + " · 独立", self.meta[tid]["project"]
+                            "split:" + oid,
+                            self.meta[tid]["name"] + " · 独立",
+                            self.meta[tid]["project"],
                         )
                 elif (
                     i in links
@@ -499,7 +572,11 @@ class Attribution:
                     if known and not previous["known"] and previous["id"] not in self.fix:
                         previous.update(task=tid, known=True, via="相邻操作")
                     else:
-                        tid, known, via = previous["task"], previous["known"], "连续操作"
+                        tid, known, via = (
+                            previous["task"],
+                            previous["known"],
+                            "连续操作",
+                        )
                 if (
                     tid == previous["task"]
                     and force != "different"
@@ -561,6 +638,7 @@ class Attribution:
                 and prev["task"] == nxt["task"]
                 and not row["topics"]
                 and row["seconds"] <= 15
+                and not (prev["via"] == "关联资料" and row["app"] == prev["app"])
                 and not covers(barriers, prev["end"], nxt["start"])
                 and row["start"] not in reviewed_starts
                 and nxt["start"] not in reviewed_starts
@@ -572,6 +650,20 @@ class Attribution:
                         links.add(n)
                         changes.discard(n)
                 nxt["linked"] = True
+        # Route heuristics predate goal assignment. Discard obsolete
+        # boundaries and keep explicit historical decisions.
+        by_start = {row["start"]: row for row in local}
+        for i in tuple(changes):
+            current = by_start.get(steps[i].start)
+            prev = by_start.get(steps[i - 1].start) if i else None
+            if steps[i].start not in reviewed_starts and (
+                not prev
+                or not current
+                or not all(x["known"] and x["work"] for x in (prev, current))
+                or prev["task"] == current["task"]
+                or covers(barriers, prev["start"], current["end"])
+            ):
+                changes.discard(i)
         return local
 
     def collect(self, local, interruptions, events, pauses, offline):
@@ -635,7 +727,7 @@ class Attribution:
                         and prev["work"]
                         and prev["task"] == op["task"]
                         and op["linked"]
-                        and op["start"] - prev["end"] <= 5
+                        and op["start"] - prev["end"] <= SWITCH_GAP
                     )
                     else op["seconds"]
                 )
@@ -651,6 +743,12 @@ class Attribution:
             else:
                 unattributed += 1
         spans = []
+        carry = {}
+        if any(t["continued"] for t in self.rounds):
+            yesterday = str(date.fromisoformat(day) - timedelta(days=1))
+            history = db.execute("SELECT detail FROM days WHERE day=?", (yesterday,)).fetchone()
+            if history and history[0]:
+                carry = {t["id"]: t.get("task") for t in json.loads(history[0])["rounds"]}
         for turn in self.rounds:
             a, b = turn["start"], turn["end"]
             if b is None:
@@ -659,13 +757,24 @@ class Attribution:
             idx = bisect_left(ends, a + 0.00001)
             origin = ops[idx] if idx < len(ops) and ops[idx]["start"] <= a and ops[idx]["work"] else None
             target = origin["task"] if origin and origin["known"] and not turn["continued"] else None
+            if turn["continued"]:
+                target = carry.get(turn["id"])
+            elif target is None and idx and (not origin or not origin["known"]):
+                prior_op = ops[idx - 1]
+                if (
+                    prior_op["known"]
+                    and prior_op["work"]
+                    and 0 <= a - prior_op["end"] <= 3
+                    and not covers(self.used, prior_op["end"], a)
+                ):
+                    target = prior_op["task"]
             turn["task"] = target
             stats = defaultdict(float)
             for op in ops[idx:]:
                 if op["start"] >= b:
                     break
                 seconds = min(b, op["end"]) - max(a, op["start"])
-                category = op["kind"]
+                category = "unknown" if not op["known"] and op["kind"] != "distraction" else op["kind"]
                 if target and op["known"] and op["work"]:
                     category = "same" if target == op["task"] else "parallel"
                 stats[category] += seconds
@@ -689,7 +798,11 @@ class Attribution:
             score=score(dict(k, oom_hours=sum(h["oom_warning"] for h in report["hourly"]))),
             metrics={
                 name: k[name]
-                for name in ("task_interruptions", "task_deep_minutes", "task_distraction_rate_60s")
+                for name in (
+                    "task_interruptions",
+                    "task_deep_minutes",
+                    "task_distraction_rate_60s",
+                )
             },
             task_count=len(tasks),
         )
@@ -705,5 +818,8 @@ class Attribution:
             body = pack(detail)
             version = fingerprint(raw + body + pack(self.fix) + pack([self.meta[t["id"]] for t in tasks]))
             if not old or old["revision"] != version:
-                db.execute("INSERT OR REPLACE INTO days VALUES(?,?,?,?)", (day, raw, body, version))
+                db.execute(
+                    "INSERT OR REPLACE INTO days VALUES(?,?,?,?)",
+                    (day, raw, body, version),
+                )
         return self.book.present(day)

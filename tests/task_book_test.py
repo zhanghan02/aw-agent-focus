@@ -192,6 +192,130 @@ class TestBook(unittest.TestCase):
         self.assertEqual(r["kpis"]["task_distraction_rate_60s"], 0)
         self.assertGreater(b["score"], a["score"])
 
+    def test_goal_replay_and_offline_cache(self):
+        from types import SimpleNamespace
+        from analyzer import fingerprint
+
+        groups = [
+            dict(
+                kind=k,
+                goals=["交互方案对照调研"],
+                projects=["Workshop"],
+                context=k,
+                times=[START + 1, START + 1190],
+                keys=[fingerprint("riverport"), fingerprint("bluegarden")],
+            )
+            for k in ("activity_context", "state_context")
+        ]
+        companion = SimpleNamespace(
+            days={str(DAY): []}, groups={str(DAY): groups}, status="test", read=lambda d: []
+        )
+        self.book.mc = companion
+        windows, web = [], []
+        for offset, seconds, name in [
+            (0, 500, "River Port"),
+            (500, 70, "StudyClient"),
+            (570, 650, "BlueGarden"),
+        ]:
+            app = "StudyClient" if offset == 500 else "Chrome"
+            w = dict(timestamp=START + offset, duration=seconds, data=dict(app=app, title=name))
+            windows.append(w)
+            if app == "Chrome":
+                host = name.lower().replace(" ", "")
+                web.append(dict(w, data=dict(url="https://" + host + ".example", title=name)))
+        dataset = dict(
+            buckets={
+                "aw-watcher-window_box": dict(events=windows),
+                "aw-watcher-web-chrome_box": dict(events=web),
+            }
+        )
+        for _ in range(2):
+            session = self.book.session(str(DAY))
+            report = Analyzer(dataset).day(str(DAY), session)
+            day = session.finish(report)
+            self.assertEqual(len(day["tasks"]), 1)
+            self.assertEqual(day["tasks"][0]["seconds"], 1220)
+            self.assertEqual(report["kpis"]["task_deep_blocks"], 1)
+            self.assertEqual(len(report["timeline"]["task_segments"]), 1)
+            self.assertEqual(report["kpis"]["task_switches"], 0)
+            self.assertEqual(report["kpis"]["raw_switches"], 2)
+            companion.groups.clear()
+            companion.days.clear()
+
+    def test_zero_time_and_conflicting_evidence(self):
+        from analyzer import Window, clean_windows, fingerprint
+        from goal_windows import goals_for_steps
+
+        w = Window(
+            300,
+            320,
+            "Browser",
+            "BlueGarden",
+            "BlueGarden",
+            False,
+            False,
+            None,
+            rule_target=("domain", "bluegarden.example"),
+        )
+        zero = Window(320, 320, "App", "Popup", "Popup", False, False, None)
+        self.assertEqual(clean_windows([w, zero]), [w])
+        groups = [
+            dict(
+                kind=k,
+                goals=["多站点交互调研"],
+                projects=[],
+                context=k,
+                times=[5, 605],
+                keys=[fingerprint("bluegarden")],
+            )
+            for k in ("activity_context", "intent_context")
+        ]
+
+        def match(g, breaks=()):
+            return goals_for_steps([w], g, breaks, None, [], lambda w: False)
+
+        self.assertTrue(match(groups))
+        self.assertFalse(match(groups[:1]))
+        self.assertFalse(match(groups, [(30, 50)]))
+        self.assertFalse(
+            match(groups + [dict(g, goals=["后台故障排查"], context="alt" + g["context"]) for g in groups])
+        )
+        w.rule_target = ("domain", "127.0.0.1")
+        self.assertFalse(match(groups))
+
+    def test_short_goal_needs_evidence_for_product_qualifier(self):
+        from goal_windows import goal_groups
+
+        def context(kind, at, name):
+            return dict(kind=kind, times=[at], context=kind + str(at), projects=[], keys=[], goals=[name])
+
+        short = "前端界面交互评估"
+        records = [
+            context("activity_context", 1, "StudioOne" + short),
+            context("state_context", 1, short),
+            context("activity_context", 2, short),
+            context("state_context", 2, short),
+            context("activity_context", 3, short),
+            context("state_context", 3, short),
+            context("semantic_context", 3, "StudioOne前端交互评估"),
+        ]
+        self.assertEqual(
+            [g["goal"] for g in goal_groups(records)], ["StudioOne" + short, short, "StudioOne" + short]
+        )
+
+    def test_agent_turn_crosses_midnight(self):
+        boundary = day_bounds(DAY)[1]
+        events = [
+            dict(timestamp=boundary + sec, duration=0, data=dict(agent="T", session_id="turn", event=e))
+            for sec, e in [(-30, "UserPromptSubmit"), (30, "Stop")]
+        ]
+        items = [(boundary - START - 60, 120, "Code", "PRJ-123")]
+        first, _ = self.run_day(items, events=events)
+        after, _ = self.run_day(items, day=DAY + timedelta(days=1), events=events)
+        self.assertEqual(first["rounds"][0]["activity"]["same"], 30)
+        self.assertEqual(after["rounds"][0]["activity"]["same"], 30)
+        self.assertEqual(after["rounds"][0]["task"], first["rounds"][0]["task"])
+
     def test_concurrency(self):
         events = [
             dict(timestamp=START + offset, duration=0, data=dict(agent="T3", session_id=k, event=e))

@@ -1471,6 +1471,52 @@ def review_baseline(day, reports):
                 if len(samples) >= 3 else None)
 
 
+def goal_timeline(operations, meta, transitions):
+    """Keep elapsed bounds separate from observed seconds used for scoring."""
+    segments = []
+    for op in operations:
+        prior = segments[-1] if segments else None
+        known = op['known'] and op['work']
+        if (prior and op['linked'] and prior['task'] == op['task']
+                and op['start'] not in transitions and prior['known'] == known):
+            prior['end'] = op['end']
+            prior['duration_seconds'] += op['seconds']
+            prior['operations'] += 1
+            if op['app'] not in prior['apps']:
+                prior['apps'].append(op['app'])
+            continue
+        kind = ('distraction_glance' if op['kind'] == 'distraction' else
+                'normal_work' if known else 'unclassified')
+        title = meta[op['task']]['name'] if known else op['app']
+        row = segment(op['start'], op['end'], kind, op['app'], title,
+                      int(op['start'] in transitions))
+        row.update(task=op['task'], known=known, duration_seconds=op['seconds'],
+                   operations=1, apps=[op['app']])
+        segments.append(row)
+    for row in segments:
+        sec = row['duration_seconds']
+        if row['known'] and sec >= 120:
+            row['kind'] = 'deep_focus' if sec >= 1200 else 'focused_work'
+        row.update(start_label=label(row['start']),end_label=label(row['end']),
+                   app=' · '.join(row.pop('apps')), duration_seconds=round(sec,3))
+    return segments
+
+
+def clean_windows(windows):
+    # Ignore transient browser UI only if the same page resumes immediately.
+    positive = [w for w in windows if w.duration > 0]
+    result = []
+    for i,w in enumerate(positive):
+        if (result and i+1<len(positive) and w.duration<3
+                and w.raw_title.strip().lower() in {"已翻译","正在加载…","正在加载...","loading...", "translated","无法翻译此网页"}
+                and result[-1].app == w.app == positive[i+1].app
+                and result[-1].context == positive[i+1].context
+                and positive[i+1].start - result[-1].end < 4):
+            w = replace(result[-1],start=w.start,end=w.end,opening=False)
+        result.append(w)
+    return result
+
+
 def traffic(windows, pauses):
     switches, flashes, opens, escapes, bursts, co_work = set(), set(), [], [], set(), set()
     rapid = deque()
@@ -1797,6 +1843,9 @@ class Analyzer:
                     continue
         chat_starts.sort()
         linked_switches = linked_flashes = task_changes = task_interruptions = 0
+        task_segments, linked_seconds, cross_project = [], 0, 0
+        for hour in hourly:
+            hour.update(task_switches=0, task_flashes=0, task_deep_minutes=0.0, task_interruptions=0)
         for feed_name, feed in self.feeds.items():
             pauses = union((max(left, start), min(right, end)) for left, right, data in feed["afk"]
                            if data.get("status") == "afk" and max(left, start) < min(right, end))
@@ -1806,6 +1855,8 @@ class Analyzer:
                 self.web_aux_domains, self.app_rules,
             )
             windows = list(active_windows(*window_args))
+            if attribution is not None:
+                windows = clean_windows(windows)
             if annotations:
                 annotation_windows.extend(windows)
             local_pins = list(lifecycle(feed["agent"], start, end))
@@ -1814,6 +1865,8 @@ class Analyzer:
             barriers = union([*pauses, *annotated])
             detailed = active_windows(*window_args, split_tabs=True) if feed['web'] else windows
             steps = [step for step in detailed if step.duration > 0]
+            if attribution is not None and feed["web"]:
+                steps = clean_windows(steps)
             chat = work_chat_windows(steps, chat_starts)
             local_routes, links, changes = task_routes(steps, feed_name, barriers, feed['agent'], self.thread_index, reviews, chat)
             routes.extend(local_routes)
@@ -1821,7 +1874,18 @@ class Analyzer:
                 blocks.extend(task_blocks(steps, links, barriers))
             else:
                 operations = attribution.assign(feed_name, steps, links, changes, chat, barriers, local_routes)
-                for op in operations:
+                transitions = {steps[i].start for i in changes}
+                task_segments.extend(goal_timeline(operations, attribution.meta, transitions))
+                linked_seconds += sum(op['seconds'] for op in operations if op['linked'] and op['work'])
+                for pos, op in enumerate(operations):
+                    if op['start'] in transitions:
+                        hour = hourly[datetime.fromtimestamp(op['start']).hour]
+                        hour['task_switches'] += 1
+                        if pos:
+                            before = operations[pos - 1]
+                            hour['task_flashes'] += int(before['seconds'] < 15)
+                            pair = {attribution.meta[k['task']]['project'] for k in (op,before)}
+                            cross_project += int(len(pair)==2 and "未识别项目" not in pair)
                     if not op['work']:
                         continue
                     name = attribution.meta[op['task']]['name']
@@ -1849,6 +1913,21 @@ class Analyzer:
                              and not covers(annotated, windows[index].start, windows[index].end)]
             if attribution is not None:
                 attribution.collect(operations, interruptions, feed['agent'], pauses, annotated)
+                for at in interruptions:
+                    hourly[datetime.fromtimestamp(at).hour]['task_interruptions'] += 1
+                # Include tab-level goal changes even when the browser stays in front.
+                recent_changes, recent_interruptions = deque(), deque()
+                interruption_points = set(interruptions)
+                for at in sorted(transitions | interruption_points):
+                    if at in transitions:
+                        recent_changes.append(at)
+                    if at in interruption_points:
+                        recent_interruptions.append(at)
+                    for queue in (recent_changes, recent_interruptions):
+                        while queue and queue[0] < at - 1800:
+                            queue.popleft()
+                    if len(recent_changes) >= 35 and len(recent_interruptions) >= 4:
+                        hourly[datetime.fromtimestamp(at).hour]['oom_warning'] = True
             task_interruptions += len(interruptions)
             waits.extend(measured_waits(feed['agent'], set(prompts), interruptions, barriers, end, windows))
             interruption_times = set(interruptions)
@@ -1922,6 +2001,8 @@ class Analyzer:
                 hour["switches"] += int(changed)
                 hour["flashes"] += int(index in flashed)
                 hour["distraction_opens"] += int(opening)
+                if attribution is not None:
+                    continue
                 cowork_hop = index in joined or (index in co_work and not opening)
                 if index in joined or window.start in chat_times:
                     opening = False
@@ -1951,6 +2032,18 @@ class Analyzer:
         for row in segments:
             row.update(duration_seconds=round(row["end"] - row["start"], 1),
                        start_label=label(row["start"]), end_label=label(row["end"]))
+        if attribution is not None:
+            task_segments.extend(row for row in segments if row.get('annotation_id') is not None)
+            task_segments.sort(key=lambda row: row['start'])
+            deep_bounds = [(row['start'], row['end']) for row in task_segments if row['kind']=='deep_focus']
+            if deep_bounds:
+                for op in attribution.rows:
+                    if op['work'] and op['known'] and covers(deep_bounds,op['start'],op['end']):
+                        at = op['start']
+                        while at < op['end']:
+                            stop = min(op['end'], at + 3600 - (at-start)%3600)
+                            hourly[datetime.fromtimestamp(at).hour]['task_deep_minutes'] += (stop-at)/60
+                            at = stop
         deep = [row for row in segments if row["kind"] == "deep_focus"]
         focused = [row for row in segments if row["kind"] == "focused_work"]
         cowork_segs = [row for row in segments if row["kind"] == "co_work"]
@@ -1969,7 +2062,7 @@ class Analyzer:
         prompt_count = sum(pin["phase"] == "thinking_start" for pin in pins)
         switches = sum(hour["switches"] for hour in hourly)
         remaining = switches - linked_switches
-        task_deep = [block for block in blocks if block['seconds'] >= 1200]
+        task_deep = [block for block in blocks if block['seconds'] >= 1200 and (attribution is None or block.get('topic'))]
         review = daily_review(blocks, review_openings, ai_visits, waits)
         longest = max(blocks, key=lambda block: block['seconds'], default=None)
         if longest:
@@ -1999,10 +2092,10 @@ class Analyzer:
                     hourly[datetime.fromtimestamp(at).hour]["oom_warning"] = True
         kpis = dict(
             raw_switches=switches, linked_switches=linked_switches,
-            task_switches=task_changes, task_interruptions=task_interruptions,
+            task_switches=task_changes, cross_project_switches=cross_project, task_interruptions=task_interruptions,
             interruptions_per_hour=round(task_interruptions * 3600 / active_seconds, 1) if active_seconds else None,
             task_deep_minutes=minutes(sum(block['seconds'] for block in task_deep)), task_deep_blocks=len(task_deep),
-            task_linked_minutes=minutes(sum(row['linked_seconds'] for row in routes)),
+            task_linked_minutes=minutes(linked_seconds if attribution is not None else sum(row['linked_seconds'] for row in routes)),
             task_return_seconds=midpoint(return_times) if return_times else None,
             task_distraction_rate_60s=percent(len(waiting_escapes), prompt_count),
             task_distraction_rate_15s=percent(sum(delay <= 15 for delay in waiting_escapes), prompt_count),
@@ -2028,7 +2121,10 @@ class Analyzer:
             diagnosis = (f"最长连续记录 {minutes(longest['seconds']) if longest else 0:g} 分钟，"
                          f"达到 20 分钟的有 {len(task_deep)} 段。"
                          f"{switches} 次窗口切换中，有 {linked_switches} 次归入同一任务。")
-            if kpis["co_work_minutes"] > 0:
+            if attribution is not None:
+                diagnosis = (f"任务切换 {task_changes} 次，其中确认跨项目 {cross_project} 次。"
+                             f"连续专注达到 20 分钟的有 {len(task_deep)} 段。")
+            if attribution is None and kpis["co_work_minutes"] > 0:
                 diagnosis += f"识别出 {kpis['co_work_minutes']:g} 分钟跨窗口事务联调。"
             if prompt_count:
                 diagnosis += f"提交后 60 秒内打开干扰应用的比例为 {kpis['task_distraction_rate_60s']:g}%。"
@@ -2074,7 +2170,7 @@ class Analyzer:
             timeline=dict(day_start_epoch=start, day_end_epoch=end,
                           active_span_start=min((left for left, _ in visible), default=start),
                           active_span_end=max((right for _, right in visible), default=start),
-                          segments=segments, agent_pins=sorted(pins, key=lambda pin: pin["timestamp"]),
+                          segments=segments, task_segments=task_segments if attribution is not None else None, agent_pins=sorted(pins, key=lambda pin: pin["timestamp"]),
                           annotations=annotations),
             ai_sessions=ai_sessions(resolved_tasks),
             unclassified_items=unclassified_items,

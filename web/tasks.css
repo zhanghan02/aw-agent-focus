@@ -237,3 +237,9 @@
     padding-inline: 7px;
   }
 }
+#goal-key { margin: 10px 0; gap: 6px 16px; }
+#goal-key span { white-space: normal; overflow-wrap: anywhere; }
+#goal-key[hidden], #spectrum-legend[hidden] { display: none; }
+.segment.unclassified { --activity: var(--quiet); opacity: .42; }
+.segment[data-task] { opacity: .9; }
+#timeline-mode { white-space: nowrap; }

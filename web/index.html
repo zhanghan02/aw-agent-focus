@@ -94,7 +94,7 @@
         </div>
         <div class="key chart-key">
           <span><i class="dot focus"></i>深水区 (分钟)</span>
-          <span><i class="dot rose"></i>干扰打开 (次)</span>
+          <span><i class="dot rose"></i>疑似干扰 (次)</span>
           <span><i class="dot shield"></i>Esc 挽回 (次)</span>
         </div>
         <div id="trend" class="chart"></div>
@@ -104,9 +104,11 @@
 
     <section class="card spectrum-card">
       <div class="card-head">
-        <h2>全天认知光谱 <span class="heading-sub">· 切换密度波形 · Agent 执行泳道</span></h2>
-        <span class="card-meta" id="timeline-range"></span>
+        <h2>全天工作轨迹 <span class="heading-sub">· 切换密度波形 · Agent 执行泳道</span></h2>
+        <div class="key"><span class="card-meta" id="timeline-range"></span>
+          <button type="button" class="rule-btn" id="timeline-mode" hidden>查看窗口</button></div>
       </div>
+      <div class="key" id="goal-key"></div>
       <div class="spectrum-key">
         <div id="spectrum-legend" class="key"></div>
         <div class="key"><span class="prompt">▲ 提交思考</span><span class="turn">● 回合完成</span><span class="permission">◆ 权限阻塞</span></div>
@@ -136,7 +138,7 @@
       <section class="card rhythm">
         <div class="card-head">
           <h2>24 小时节律热力矩阵</h2>
-          <div class="key"><span><i class="dot focus"></i>专注</span><span><i class="dot amber"></i>闪切</span><span class="oom-key">⚠ 过载</span></div>
+          <div class="key"><span><i class="dot focus"></i>专注</span><span><i class="dot amber"></i>任务闪切</span><span class="oom-key">⚠ 过载</span></div>
         </div>
         <div id="hourly"></div>
         <div class="shield-panel" id="shield"></div>

@@ -53,7 +53,7 @@ const TaskBook = (() => {
       r.append(
         dim(clock(o.start)),
         txt(appName(o.app)),
-        txt([task, ...o.topics.filter((word) => word !== task).slice(0, 2)].filter(Boolean).join(" · ")),
+        txt([task, ...o.topics.filter((word) => !task.includes(word)).slice(0, 2)].filter(Boolean).join(" · ")),
         dim((hints[o.via] || o.via) + (o.evidence?.hits ? " · " + o.evidence.hits + " 个采集点" : "")
           + (o.evidence?.contested ? " · 存在分歧" : "") + (o.interrupted ? " · 中断" : "")),
         txt(fmt(o.seconds)),
@@ -137,7 +137,8 @@ const TaskBook = (() => {
       const labels = {
         same: "同任务",
         parallel: "其他任务",
-        work: "工作",
+        work: "工作目标未确定",
+        unknown: "待识别",
         distraction: "疑似干扰",
         away: "离席或线下",
         gap: "缺记录",

@@ -15,6 +15,7 @@ class Companion:
     def __init__(self):
         self.path = Path(os.getenv("APPDATA", Path.home())) / "MineContextDev" / "aw-bridge.json"
         self.days = {}
+        self.groups = {}
         self.words = set()
         self.answers = {}
         self.pending = set()
@@ -82,24 +83,29 @@ class Companion:
                         self.answers.pop(next(iter(self.answers)))
                 else:
                     start, end = day_bounds(parse_date(key))
-                    rows, offset = [], 0
+                    rows, groups, offset = [], [], 0
                     while offset is not None:
                         res = self.request(f"evidence?start={int(start)}&end={int(end)}&offset={offset}")
                         self.words.update(res["vocabulary"])
+                        groups.extend(res.get("groups", []))
+                        for group in res.get("groups", []):
+                            self.words.update(group["goals"] + group["projects"])
                         for row in res["items"]:
                             self.words.update(row.get("projects", []))
                             self.words.update(row.get("goals", []))
                         rows.extend(res["items"])
                         offset = res["next"]
+                    self.groups[key] = groups
                     self.days[key] = sorted(rows, key=lambda r: r["at"])
                     self.status = "MineContext 已连接"
                     for day in list(self.days):
                         if time.time() - day_bounds(parse_date(day))[1] > 89 * 86400:
                             self.days.pop(day, None)
+                            self.groups.pop(day, None)
                             self.answers.clear()
             except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
                 if payload:
-                    self.answers[key] = dict(choice=-1, via="local")
+                    pass  # Retry transient failures on the next refresh.
                 else:
                     self.status = "本机规则 · MineContext 离线"
             finally:

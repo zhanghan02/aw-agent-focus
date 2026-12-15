@@ -64,10 +64,14 @@ class Dashboard:
         while True:
             try:
                 today = date.today()
-                if last != today:
-                    self.day(str(today - timedelta(days=1)))
-                    last = today
                 self.day(str(today))
+                if last != today:
+                    yesterday = str(today - timedelta(days=1))
+                    # Wait for the asynchronous bridge before sealing yesterday.
+                    self.day(yesterday)
+                    companion = self.book.mc
+                    if not companion or (yesterday in companion.days and not companion.pending):
+                        last = today
             except Exception as exc:
                 logging.warning('Task refresh unavailable (%s)', type(exc).__name__)
             time.sleep(120)
