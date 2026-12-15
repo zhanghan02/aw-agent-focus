@@ -9,7 +9,8 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from analyzer import Analyzer, day_bounds
-from task_book import Book
+from task_book import Book, score
+from server import Dashboard
 
 DAY = date(2026, 12, 15)
 START = day_bounds(DAY)[0] + 9 * 3600
@@ -48,6 +49,33 @@ class TestBook(unittest.TestCase):
         )
         self.book.change(payload)
         self.book.change(payload)
+
+    def test_no_review_required_for_daily_or_weekly_scores(self):
+        dashboard = Dashboard(demo=True)
+        self.addCleanup(dashboard.book.db.close)
+        # Existing installations may have no active flag and zero human checks.
+        dashboard.book.db.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT)")
+        for _ in range(2):
+            dates, _ = dashboard.week()
+            summary = dates["days"][-1]
+            report = dashboard.day(summary["date"])
+            book = report["task_book"]
+            self.assertTrue(book["active"])
+            self.assertNotIn("checked", book)
+            self.assertEqual(book["score"], score(summary))
+            for key, value in book["metrics"].items():
+                self.assertEqual(report["kpis"][key], value)
+                self.assertEqual(summary[key], value)
+            self.assertEqual(dashboard.book.db.execute("SELECT count(*) FROM checks").fetchone()[0], 0)
+            with self.assertRaises(ValueError):
+                dashboard.book.change(
+                    dict(
+                        date=summary["date"],
+                        action="preview",
+                        request=str(uuid4()),
+                        revision=book["revision"],
+                    )
+                )
 
     def test_split_undo_reload_and_retention(self):
         steps = [(0, 40, "Code", "DEV-101"), (42, 5, "Obsidian", "DEV-101")]

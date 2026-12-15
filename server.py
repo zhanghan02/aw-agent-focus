@@ -82,12 +82,8 @@ class Dashboard:
                 result['task_book'] = self.book.present(day)
                 return result
             session = self.book.session(day)
-            revised = analyzer.day(day, session)
-            data = session.finish(revised)
-            if self.book.active():
-                result = revised
-            else:
-                result = analyzer.day(day)
+            result = analyzer.day(day, session)
+            data = session.finish(result)
             if detail:
                 result['task_book'] = data
             return result
@@ -224,18 +220,9 @@ class Dashboard:
                 [(date.today() - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)])
         prior = [(parse_date(days[0]) - timedelta(days=offset)).isoformat() for offset in range(1, 8)]
         analyzer = self.analyze([str(parse_date(prior[0])-timedelta(days=1))] + prior + days)
-        if self.book and not self.demo and not self.book.active():
-            # Preview keeps the original scores. Index the historical days once,
-            # not every time the dashboard asks for the seven-day header.
-            with self.book.lock:
-                indexed = {r[0] for r in self.book.db.execute('SELECT day FROM days')}
-            for key in days[:-1]:
-                if key not in indexed:
-                    self.report(analyzer,key,False)
-        reports = {day: self.report(analyzer, day, False) if self.book and (self.demo or self.book.active())
-                   else analyzer.day(day) for day in days}
-        history = {day: {'kpis': self.report(analyzer,day,False)['kpis'] if self.book and self.book.active()
-                         else analyzer.day(day)['kpis']} for day in prior} if self.demo is None else {}
+        history = {day: {"kpis": self.report(analyzer, day, False)["kpis"]}
+                   for day in prior} if self.demo is None else {}
+        reports = {day: self.report(analyzer, day, False) for day in days}
         summary = analyzer.dates({**history, **reports}, days)
         summary["focus_lock"] = self.focus_lock_state()
         return summary, reports
@@ -335,7 +322,10 @@ class Handler(BaseHTTPRequestHandler):
                 with book.lock:
                     book.prune()
                     key = route.path.rsplit('/', 1)[-1]
-                    self.json_response(book.audit() if key=='audit' else book.task(key))
+                    if len(key) != 24 or not all(c in '0123456789abcdef' for c in key):
+                        self.json_response({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                    else:
+                        self.json_response(book.task(key))
             elif route.path == "/api/rules":
                 with self.server.dashboard.lock:
                     rules = (self.server.dashboard.demo.get("domain_rules") or {"domains": {}, "apps": {}}

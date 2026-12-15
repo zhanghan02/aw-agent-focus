@@ -138,7 +138,6 @@ class Book:
           CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,day TEXT,op TEXT,task TEXT);
           CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,day TEXT);
           CREATE TABLE IF NOT EXISTS checks(day TEXT,id TEXT,body TEXT,PRIMARY KEY(day,id));
-          CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);
         """)
         self.prune()
 
@@ -151,9 +150,6 @@ class Book:
             self.db.execute("UPDATE days SET detail=NULL WHERE day<? AND detail IS NOT NULL", (cutoff,))
             for table in ("requests", "changes", "checks"):
                 self.db.execute(f"DELETE FROM {table} WHERE day<?", (cutoff,))
-
-    def active(self):
-        return self.db.execute("SELECT 1 FROM settings WHERE key='active'").fetchone() is not None
 
     def history(self):
         return {
@@ -188,10 +184,9 @@ class Book:
             data["rounds"] = []
         data["note"] = " · ".join(t["name"] for t in data["tasks"][:3])
         data.update(
-            active=self.active(),
+            active=True,
             connection=self.mc.status if self.mc else "本机规则",
             catalog=meta,
-            checked=self.db.execute("SELECT count(*) FROM checks").fetchone()[0],
         )
         return data
 
@@ -217,113 +212,45 @@ class Book:
             if self.db.execute("SELECT 1 FROM requests WHERE id=?", (req,)).fetchone():
                 return {"ok": True}
             report = self.read(day)
-            if (
-                not report
-                or day < self.cutoff()
-                or (p["action"] != "audit" and p.get("revision") != report["revision"])
-            ):
+            if not report or day < self.cutoff() or p.get("revision") != report["revision"]:
                 raise ValueError("数据已更新或过期，请刷新")
             action = p["action"]
-            if action in ("activate", "preview"):
-                if action == "activate":
-                    if (
-                        sum(
-                            any(x["answer"] != "unsure" for x in items)
-                            for items in self.audit()["days"].values()
-                        )
-                        < 2
-                    ):
-                        raise ValueError("请先完成两个工作日的抽查")
-                    self.db.execute("INSERT OR REPLACE INTO settings VALUES('active','1')")
-                else:
-                    self.db.execute("DELETE FROM settings WHERE key='active'")
-            elif action == "audit":
-                if not 1 <= len(p["results"]) <= 10 or not any(
-                    r.get("answer") != "unsure" for r in p["results"]
-                ):
-                    raise ValueError("需要至少一段可核对的记录，若全部记不清，请换一天抽查")
-                for row in p["results"]:
-                    if row["answer"] not in ("correct", "task", "project", "break", "unsure"):
-                        raise ValueError("无效抽查")
-                    op = next((x for x in report["ops"] if x["id"] == row["id"]), None)
-                    if (
-                        not op
-                        or row["predicted"] != op["task"]
-                        or row["interrupted"] != op.get("interrupted", False)
-                        or row["name"] != self.history()[op["task"]]["name"]
-                        or row["project"] != self.history()[op["task"]]["project"]
-                    ):
-                        raise ValueError("样本预测已变化，请刷新后重新抽查")
-                    answer = row["answer"]
-                    if answer == "correct" and op["work"] and not op["known"]:
-                        answer = "task"
-                    if (
-                        not isinstance(row["seconds"], (float, int))
-                        or not 0 <= row["seconds"] <= op["seconds"] + 0.01
-                    ):
-                        raise ValueError("时长已变化，请刷新后重新抽查")
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO checks VALUES(?,?,?)",
-                        (
-                            day,
-                            op["id"],
-                            pack(
-                                dict(
-                                    answer=answer,
-                                    predicted=op["task"],
-                                    seconds=row["seconds"],
-                                    original=op.get("baseline", False),
-                                    known=op["known"],
-                                    project_known=row["project"] != "未识别项目",
-                                    work=op["work"],
-                                    interrupt_error=bool(row.get("interrupt_error")),
-                                )
-                            ),
-                        ),
-                    )
+            if action not in ("move", "new", "rename", "undo"):
+                raise ValueError("不支持的操作")
+            tid = p.get("target")
+            if action == "new":
+                tid = fingerprint("user:" + req)
+                self.db.execute(
+                    "INSERT INTO catalog VALUES(?,?,?,?)",
+                    (tid, caption(p["name"]), caption(p["project"]), "[]"),
+                )
+            if action != "undo" and tid not in self.history():
+                raise ValueError("目标任务不存在")
+            if action == "rename":
+                project = caption(p["project"])
+                related = list(
+                    dict.fromkeys(caption(n) for n in p["related"] if n.strip() and n.strip() != project)
+                )
+                self.db.execute(
+                    "UPDATE catalog SET name=?,project=?,related=? WHERE id=?",
+                    (caption(p["name"]), project, pack(related), tid),
+                )
+                self.db.execute("UPDATE days SET version=lower(hex(randomblob(12)))")
             else:
-                tid = p.get("target")
-                if action == "new":
-                    tid = fingerprint("user:" + req)
-                    self.db.execute(
-                        "INSERT INTO catalog VALUES(?,?,?,?)",
-                        (tid, caption(p["name"]), caption(p["project"]), "[]"),
-                    )
-                if action != "undo" and tid not in self.history():
-                    raise ValueError("目标任务不存在")
-                if action == "rename":
-                    project = caption(p["project"])
-                    related = list(
-                        dict.fromkeys(caption(n) for n in p["related"] if n.strip() and n.strip() != project)
-                    )
-                    self.db.execute(
-                        "UPDATE catalog SET name=?,project=?,related=? WHERE id=?",
-                        (caption(p["name"]), project, pack(related), tid),
-                    )
-                    self.db.execute("UPDATE days SET version=lower(hex(randomblob(12)))")
-                elif action in ("new", "move", "undo"):
-                    valid = {op["id"] for op in report["ops"]}
-                    if not p["ids"] or not set(p["ids"]) <= valid:
-                        raise ValueError("操作记录已改变")
-                    for oid in set(p["ids"]):
-                        if action == "undo":
-                            self.db.execute(
-                                "DELETE FROM changes WHERE seq=(SELECT max(seq) FROM changes WHERE day=? AND op=?)",
-                                (day, oid),
-                            )
-                        else:
-                            self.db.execute("INSERT INTO changes(day,op,task) VALUES(?,?,?)", (day, oid, tid))
-                else:
-                    raise ValueError("不支持的操作")
+                valid = {op["id"] for op in report["ops"]}
+                if not p["ids"] or not set(p["ids"]) <= valid:
+                    raise ValueError("操作记录已改变")
+                for oid in set(p["ids"]):
+                    if action == "undo":
+                        self.db.execute(
+                            "DELETE FROM changes WHERE seq=(SELECT max(seq) FROM changes WHERE day=? AND op=?)",
+                            (day, oid),
+                        )
+                    else:
+                        self.db.execute("INSERT INTO changes(day,op,task) VALUES(?,?,?)", (day, oid, tid))
             self.db.execute("INSERT INTO requests VALUES(?,?)", (req, day))
             self.db.execute("UPDATE days SET version=lower(hex(randomblob(12))) WHERE day=?", (day,))
             return {"ok": True}
-
-    def audit(self):
-        results = defaultdict(list)
-        for r in self.db.execute("SELECT * FROM checks ORDER BY day"):
-            results[r["day"]].append(json.loads(r["body"]))
-        return dict(days=results)
 
     def session(self, day):
         return Attribution(self, day)
@@ -483,6 +410,15 @@ class Attribution:
         bounds = [b for _, b in barriers]
         local = []
         previous = None
+        # Preserve an existing round trip when the only difference is the
+        # generated name of the intermediate operation (e.g. IDE → terminal).
+        returns = {
+            step["id"]
+            for route in routes
+            if route["kind"] == "return"
+            for step in route["pages"]
+            if step["status"] == "same"
+        }
         manual = {
             p["id"]: p["status"]
             for route in routes
@@ -490,6 +426,7 @@ class Attribution:
             for p in route["pages"]
             if p["manual"] or route["status"] in ("same", "different")
         }
+        reviewed_starts = set()
         for i, w in enumerate(steps):
             point = self.point(w.start, w.end)
             # Repeated aligned observations of a single subject can support a
@@ -534,6 +471,8 @@ class Attribution:
                 else:
                     tid, via, known = self.identify(w, point, oid)
             edge = fingerprint(f"{feed}:step:{steps[i - 1].start:.6f}:{w.start:.6f}") if i else ""
+            if edge in manual:
+                reviewed_starts.add(left)
             contiguous = (
                 previous
                 and 0 <= w.start - previous["end"] <= 5
@@ -563,7 +502,18 @@ class Attribution:
                 elif (
                     i in links
                     and oid not in self.fix
-                    and (force == "same" or not known or not previous["known"] or tid == previous["task"])
+                    and (
+                        force == "same"
+                        or not known
+                        or not previous["known"]
+                        or tid == previous["task"]
+                        or (
+                            edge in returns
+                            and not point
+                            and not previous["topics"]
+                            and previous["id"] not in self.fix
+                        )
+                    )
                 ):
                     if known and not previous["known"] and previous["id"] not in self.fix:
                         previous.update(task=tid, known=True, via="相邻操作")
@@ -597,7 +547,6 @@ class Attribution:
                     work=work or op in self.fix,
                     known=known or op in self.fix,
                     via="人工纠正" if op in self.fix else via,
-                    baseline=bool(review_topic(w)) if not CHAT.search(w.app) else False,
                     kind="work" if work or op in self.fix else "distraction" if w.distraction else "other",
                     linked=bool(i in links and not index),
                     topics=point.get("topics", []),
@@ -620,7 +569,8 @@ class Attribution:
                 and prev["task"] == nxt["task"]
                 and row["seconds"] <= 300
                 and not covers(barriers, prev["end"], nxt["start"])
-                and not manual
+                and row["start"] not in reviewed_starts
+                and nxt["start"] not in reviewed_starts
                 and max(row["start"] - prev["end"], nxt["start"] - row["end"]) <= 5
             ):
                 row.update(task=prev["task"], via="前后同一任务", known=True, linked=True)

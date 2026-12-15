@@ -62,15 +62,6 @@
   padding: 6px 12px;
   min-height: 32px;
 }
-.wb-primary {
-  background: var(--focus);
-  color: var(--bg);
-  font-weight: 650;
-}
-.wb-primary:hover {
-  background: var(--focus-ink);
-  color: var(--bg);
-}
 .wb-stats {
   margin: 16px 0;
   gap: 8px 24px;
@@ -184,24 +175,13 @@
 }
 .wb-op {
   display: grid;
-  grid-template-columns: auto 74px 1fr 2fr 1fr auto;
+  grid-template-columns: 74px 1fr 2fr 1fr auto;
   align-items: center;
   gap: 9px;
   border-top: 1px solid var(--line);
   padding: 10px 0;
   overflow-wrap: anywhere;
 }
-.wb-ops > .wb-line {
-  position: sticky;
-  top: 0;
-  background: var(--panel);
-  padding: 9px 4px;
-}
-.wb-op:has(:checked) {
-  background: var(--cyan-glass);
-}
-#work-dialog select,
-#work-dialog input:not([type="checkbox"]),
 .wb-nav input {
   max-width: 100%;
   background: var(--shade);
@@ -209,9 +189,6 @@
   color: var(--text);
   padding: 8px 10px;
   border-radius: 7px;
-}
-#work-dialog .wb-line input {
-  flex: 1;
 }
 .wb-error {
   color: var(--rose-ink);
