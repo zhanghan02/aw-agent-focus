@@ -102,6 +102,62 @@ class TestBook(unittest.TestCase):
         self.assertEqual(old["tasks"], changed["tasks"])
         self.assertEqual(self.book.db.execute("SELECT count(*) FROM changes").fetchone()[0], 0)
 
+    def test_unseen_window_with_no_informative_caption(self):
+        from types import SimpleNamespace
+
+        evidence = [
+            dict(
+                at=START + 4,
+                kind="intent_context",
+                context="intent:1",
+                direct=True,
+                merged=False,
+                projects=["OrbitSuite"],
+                goals=["发货批次核验"],
+                topics=[],
+            )
+        ]
+        self.book.mc = SimpleNamespace(days={str(DAY): evidence}, status="test", read=lambda day: evidence)
+        result, _ = self.run_day([(0, 45, "UnseenWindow.exe", "UnseenWindow")])
+        self.assertEqual(result["tasks"][0]["project"], "OrbitSuite")
+        self.assertEqual(result["tasks"][0]["name"], "发货批次核验")
+        self.assertTrue(result["ops"][0]["evidence"]["direct"])
+        # Later, a broad mixed summary must not wipe the original point.
+        evidence.clear()
+        repeated, _ = self.run_day([(0, 45, "UnseenWindow.exe", "UnseenWindow")])
+        self.assertTrue(repeated["ops"][0]["known"])
+
+    def test_multiple_roles_survive_a_generic_window(self):
+        from work_evidence import resolve
+
+        point = dict(at=START + 2, merged=True, frames=10, projects=["NovaTools"])
+        a = dict(**point, kind="intent_context", context="one", goals=["验证账单导出"])
+        b = dict(**point, kind="semantic_context", context="two", goals=["检查字段映射"])
+        self.assertFalse(resolve([a] * 5, START, START + 40, "App"))
+        result = resolve([a, b], START, START + 40, "App")
+        self.assertEqual(result["project"], "NovaTools")
+        self.assertEqual(result["goal"], "验证账单导出")
+        self.assertEqual(result["hits"], 1)
+        self.assertFalse(resolve([a, b], START + 3, START + 80, "App"))
+
+    def test_conflicting_new_goals_can_use_local_server_without_history(self):
+        from work_evidence import resolve
+
+        class Chooser:
+            def choose(self, current, options):
+                assert current["resolve"]
+                return {"choice": 1, "via": "qwen"}
+
+        base = dict(merged=True, frames=3, projects=["OrchidPortal"], kind="activity_context")
+        rows = [
+            dict(**base, at=START + n, context=str(i), goals=[g])
+            for n in [1, 2]
+            for i, g in enumerate(["出库对账", "备件追踪"])
+        ]
+        result = resolve(rows, START, START + 30, "", Chooser())
+        self.assertEqual(result["via"], "qwen")
+        self.assertTrue(result["contested"])
+
     def test_cross_midnight(self):
         inputs = [(15 * 3600 - 300, 600, "Code", "DEV-102")]
         first, _ = self.run_day(inputs)

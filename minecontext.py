@@ -57,9 +57,11 @@ class Companion:
     def choose(self, current, options):
         # The bridge validates every token again. No arbitrary text in requests.
         def item(row):
-            return dict(topics=[w for w in row["topics"] if w in self.words][:6], context=row.get("context"))
+            return dict(topics=[w for w in row["topics"] if w in self.words][:8], context=row.get("context"))
 
-        payload = dict(**item(current), choices=[item(opt) for opt in options])
+        payload = dict(
+            **item(current), resolve=bool(current.get("resolve")), choices=[item(opt) for opt in options]
+        )
         if not payload["topics"] or not all(c["topics"] for c in payload["choices"]):
             return None
         key = fingerprint(json.dumps(payload, sort_keys=True))
@@ -83,7 +85,10 @@ class Companion:
                     rows, offset = [], 0
                     while offset is not None:
                         res = self.request(f"evidence?start={int(start)}&end={int(end)}&offset={offset}")
-                        self.words = set(res["vocabulary"])
+                        self.words.update(res["vocabulary"])
+                        for row in res["items"]:
+                            self.words.update(row.get("projects", []))
+                            self.words.update(row.get("goals", []))
                         rows.extend(res["items"])
                         offset = res["next"]
                     self.days[key] = sorted(rows, key=lambda r: r["at"])

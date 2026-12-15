@@ -20,7 +20,8 @@ from analyzer import (
     union,
 )
 
-PROJECTS = ("AW Agent Focus", "MineContext", "MES", "ERP", "CAD", "知识系统")
+from work_evidence import normalize, related, resolve
+
 CHAT = re.compile(
     r"wechat|weixin|微信|钉钉|飞书|dingtalk|lark|telegram|discord|slack|(^|\b)qq\b|whatsapp", re.I
 )
@@ -28,15 +29,6 @@ SECRET = re.compile(
     r"https?://|[\\/]|@|\b(?:sk-|bearer|token|password|secret|api[_ -]?key)|密码|密钥|验证码|[a-z0-9_-]{26,}|\d{7,}",
     re.I,
 )
-GOALS = [
-    (
-        "整合任务复盘",
-        "AW Agent Focus",
-        r"任务复盘|任务归类|专注评分|跨午夜|注意力遥测|aw.agent.focus.*minecontext|minecontext.*aw.agent.focus",
-    ),
-    ("接入内网模型", "MineContext", r"qwen|bge-m3|千问|嵌入模型|向量模型|模型接入|内网模型"),
-    ("搭建源码环境", "MineContext", r"源码运行|源码版|启动环境|源码环境"),
-]
 
 
 def safe(text):
@@ -283,7 +275,7 @@ class Attribution:
             "SELECT detail FROM days WHERE day<? AND detail IS NOT NULL ORDER BY day DESC LIMIT 14", (day,)
         ):
             for item in reversed(json.loads(row[0])["ops"]):
-                if item.get("context") and item["task"] not in self.prior:
+                if item.get("evidence") and item.get("topics") and item["task"] not in self.prior:
                     self.prior[item["task"]] = item
 
     def register(self, key, name, project, related=()):
@@ -292,119 +284,113 @@ class Attribution:
             self.meta[tid] = dict(name=name, project=project, related=list(related))
         return tid
 
-    def point(self, left, right):
-        # A screen may contain multiple different tasks. Require a unique
-        # observation, fully inside this foreground step, not a summary span.
+    def point(self, left, right, title=""):
         points = self.evidence[bisect_left(self.times, left) : bisect_left(self.times, right)]
-        valid = [p for p in points if p["at"] + 1 <= right]
-        if not valid:
-            return {}
-        exact = [p for p in valid if not p["merged"]]
-        if len({p["context"] for p in exact}) == 1:
-            return dict(exact[0])
-        if len({p["context"] for p in valid}) == 1:
-            return dict(valid[0])
-        # A merged summary is never sufficient on its own. Keep only its
-        # intersection with other candidates and require independent support.
-        common = set.intersection(*(set(p["topics"]) for p in valid))
-        return dict(topics=sorted(common), merged=True) if len(common) >= 2 else {}
+        return resolve(points, left, right, title, self.mc)
 
     def identify(self, w, point, oid):
-        hint = point.get("topics", [])
         facts = task_evidence(w)
         comm = bool(CHAT.search(w.app) or CHAT.search(w.title))
         normalized = w.title.replace(" / ", " · ")
         title = "" if comm or w.generic_title or SECRET.search(normalized) else normalized
-        if point.get("merged") and not any(tag.casefold() in title.casefold() for tag in hint):
-            hint = []
-            point.clear()
-        text = (title + " " + " ".join(hint)).casefold()
-        projects = [
-            p for p in PROJECTS if (re.search(r"(?<![a-z])" + re.escape(p.casefold()) + r"(?![a-z])", text))
-        ]
-        if re.search(r"aw-agent-focus|activitywatch", text) and "AW Agent Focus" not in projects:
-            projects.insert(0, "AW Agent Focus")
-        project = projects[0] if projects else "未识别项目"
-        if (
-            project == "未识别项目"
-            and not comm
-            and safe(facts["project"])
-            and re.fullmatch(r"[\w.-]{3,36}", facts["project"])
+        action = review_topic(w) if title else None
+        scope = facts["project"]
+        project = scope if title and safe(scope) and re.fullmatch(r"[\w.-]{3,36}", scope) else ""
+        # A dashboard's own product suffix can be more specific than the browser host.
+        suffix = re.search(r"\s[-|·—]\s([A-Za-z][A-Za-z0-9_-]{2,24})\s*$", title)
+        # An arbitrary last word is often just the browser or hosting console.
+        # Require a distinctive product identifier or independent corroboration.
+        if suffix and (
+            re.search(r"[a-z][A-Z]|[a-z]\d|\d[A-Z]", suffix[1]) or suffix[1] in point.get("projects", ())
         ):
-            project = facts["project"]
-        action = review_topic(w) if not comm else None
+            project = suffix[1]
+        obj = re.search(r"(?:^| / )([A-Za-z][A-Za-z0-9_-]{2,24})\s*[·|]", w.title) if title else None
+        if obj and re.search(r"[a-z][A-Z]|[a-z]\d|\d[A-Z]", obj[1]):
+            project = obj[1]
+        hint = point.get("topics", [])
+        signal = point.get("goal")
+        subject = point.get("project")
+        # Prefer the product actually named in the focused window when a
+        # composite screen suggests two projects.
+        mentioned = [p for p in point.get("projects", []) if normalize(p) in normalize(title)]
+        if title and subject and normalize(subject) in normalize(title):
+            project = subject
+        if len(mentioned) == 1:
+            subject = mentioned[0]
         via = "本机规则"
-        known = True
-        if facts["ids"] and not comm and len(facts["ids"]) == 1:
+        if not comm and len(facts["ids"]) == 1:
             code = next(iter(facts["ids"]))
-            goal = code if safe(code) else "业务单据 " + fingerprint(code)[:6]
-            key = "issue:" + code
-        elif hint or title:
-            goal = None
-            for label_, scope, pattern in GOALS:
-                if re.search(pattern, text) and (
-                    scope in projects or (scope == "AW Agent Focus" and not projects)
-                ):
-                    project, goal = scope, label_
-                    break
-            if not goal and hint and any(tag not in PROJECTS for tag in hint):
-                goal = " · ".join(hint[:3])
-            if not goal and action and title:
-                # Keep identifiers, not the original window caption.
-                terms = sorted(facts["files"] or facts["terms"])
-                goal = " · ".join(terms[:3])
-                if not goal:
-                    fragments = re.findall(r"[\u4e00-\u9fff]{2,12}", action[1])
-                    goal = (
-                        " · ".join(fragments[:2])
-                        if fragments and "".join(fragments) != title.strip()
-                        else None
-                    )
-                if goal and (goal.casefold() == w.app.casefold() or goal.casefold() == project.casefold()):
-                    goal = None
-            if not goal or not safe(goal):
-                goal = None
-            key = "goal:" + str(goal).casefold() + ":" + project.casefold()
-            if hint:
-                via = "重复采集推断" if point.get("inferred") else "本机主题"
+            name = code if safe(code) else "业务单据 " + fingerprint(code)[:6]
+            point.clear()
+            return self.register("issue:" + code, name, project or "未识别项目"), via, True
+        # Caption evidence can support a hypothesis, never a requirement for a
+        # generic window. Do not assign a screen-wide subject to a messenger.
+        use_signal = (
+            signal
+            and safe(signal)
+            and (not action or point.get("anchor") or (subject and normalize(subject) in normalize(title)))
+        )
+        if comm and (point.get("merged") or not any(re.search("沟通|联调|对接|会议", word) for word in hint)):
+            use_signal = False
+            point.clear()
+        if use_signal:
+            project = subject if safe(subject) else project
+            goal = signal
+            via = point["via"]
         else:
+            if point:
+                point.clear()
             goal = None
+            if action and title:
+                terms = sorted(facts["files"] or facts["terms"])
+                fragments = re.findall(r"[\u4e00-\u9fff]{2,12}", action[1])
+                if fragments and "".join(fragments) != title.strip():
+                    goal = " · ".join(fragments[:2])
+                elif terms:
+                    goal = " · ".join(terms[:3])
+                if goal and (not safe(goal) or goal.casefold() in (w.app.casefold(), project.casefold())):
+                    goal = None
+        project = project or "未识别项目"
         if not goal:
-            goal = "沟通片段" if comm else w.app[:32] + " · 待识别"
-            key = "temporary:" + self.day + ":" + w.app
-            known = False
-            via = "临时归类"
+            name = "沟通片段" if comm else w.app[:32] + " · 待识别"
+            return (
+                self.register("temporary:" + self.day + ":" + w.app + ":" + project, name, project),
+                "临时归类",
+                False,
+            )
+        key = "goal:" + goal.casefold() + ":" + project.casefold()
         tid = fingerprint(key)
         matches = self.lookup[goal.casefold()]
-        if (
-            known
-            and project == "未识别项目"
-            and len(matches) == 1
-            and len(goal) >= 6
-            and tid not in self.meta
-        ):
+        if project == "未识别项目" and len(matches) == 1 and len(goal) >= 6 and tid not in self.meta:
             return next(iter(matches)), "历史目标", True
-        if (
-            hint
-            and self.mc
-            and tid not in self.prior
-            and not facts["ids"]
-            and not any(goal == g[0] for g in GOALS)
-        ):
-            choices = [
-                r
-                for t, r in self.prior.items()
-                if t != tid
-                and r.get("topics")
-                and set(hint) & set(r["topics"])
-                and t in self.meta
-                and (project == "未识别项目" or self.meta[t]["project"] == project)
-            ]
+        if use_signal and self.mc and tid not in self.prior:
+            choices = []
+            for t, r in self.prior.items():
+                if t == tid or t not in self.meta or not r.get("topics") or not r.get("known"):
+                    continue
+                prior = self.meta[t]
+                if project != "未识别项目" and prior["project"] != project:
+                    continue
+                # Never reuse a background label that disagreed with the
+                # foreground title at the time the candidate was recorded.
+                if prior["name"] not in r["topics"] or r.get("evidence", {}).get("contested"):
+                    continue
+                if (
+                    related(prior["name"], goal)
+                    or (len(set(hint) & set(r["topics"])) >= 2 and project != "未识别项目")
+                    or (
+                        not point.get("merged")
+                        and point.get("context")
+                        and r.get("context") == point["context"]
+                    )
+                ):
+                    choices.append(r)
             if choices:
                 answer = self.mc.choose(point, choices[:4])
                 if answer and 0 <= answer["choice"] < min(len(choices), 4):
                     return choices[answer["choice"]]["task"], answer["via"], True
-        return self.register(key, goal, project, [p for p in projects if p != project]), via, known
+        related_projects = [p for p in point.get("projects", []) if use_signal and safe(p) and p != project]
+        return self.register(key, goal, project, related_projects), via, True
 
     def assign(self, feed, steps, links, changes, chat, barriers, routes):
         bounds = [b for _, b in barriers]
@@ -428,26 +414,8 @@ class Attribution:
         }
         reviewed_starts = set()
         for i, w in enumerate(steps):
-            point = self.point(w.start, w.end)
-            # Repeated aligned observations of a single subject can support a
-            # generic AI window. Never transfer this inference to a messenger.
-            if (
-                point.get("merged")
-                and point.get("context")
-                and w.ai_task
-                and w.ai_task[0] == "ai"
-                and not CHAT.search(w.app)
-                and not review_topic(w)
-                and any(t in PROJECTS for t in point["topics"])
-            ):
-                matches = {
-                    r["at"]
-                    for r in self.evidence[bisect_left(self.times, w.start) : bisect_left(self.times, w.end)]
-                    if r["context"] == point["context"] and r["at"] + 1 <= w.end
-                }
-                if len(matches) >= 2:
-                    point["merged"] = False
-                    point["inferred"] = True
+            title = "" if CHAT.search(w.app) or CHAT.search(w.title) or w.generic_title else w.title
+            point = self.point(w.start, w.end, title) if not w.distraction or CHAT.search(w.app) else {}
             pieces = list(subtract(w.start, w.end, barriers, bounds))
             if not pieces:
                 previous = None
@@ -459,14 +427,21 @@ class Attribution:
             else:
                 cached = self.previous.get(oid)
                 if (
-                    not point
+                    (
+                        not point
+                        or (point.get("merged") and cached and cached.get("evidence", {}).get("direct"))
+                    )
                     and cached
                     and cached["via"] != "人工纠正"
-                    and (
-                        not self.mc or self.mc.status != "MineContext 已连接" or self.day not in self.mc.days
-                    )
+                    and cached.get("evidence")
+                    and (cached["evidence"].get("direct") or (self.mc and self.day not in self.mc.days))
                 ):
-                    point = dict(topics=cached["topics"], context=cached.get("context"))
+                    point = dict(
+                        topics=cached["topics"],
+                        context=cached.get("context"),
+                        merged=not cached["evidence"].get("direct"),
+                        cached=cached["evidence"],
+                    )
                     tid, via, known = cached["task"], cached["via"], cached["known"]
                 else:
                     tid, via, known = self.identify(w, point, oid)
@@ -480,15 +455,21 @@ class Attribution:
             )
             work = bool(w.work or i in chat or i in links or i + 1 in links or oid in self.fix)
             if (
-                CHAT.search(w.app)
-                and point
-                and not point.get("merged")
+                not work
+                and not w.distraction
+                and not w.aux
+                and known
+                and point.get("goal")
+                and not point.get("contested")
+                and not CHAT.search(w.app)
                 and (
-                    "工作沟通" in point["topics"]
-                    or any(p in point["topics"] for p in PROJECTS)
-                    and len(point["topics"]) > 1
+                    point.get("anchor")
+                    or (not point.get("merged") and point.get("project"))
+                    or (point.get("hits", 0) >= 2 and len(point.get("roles", [])) >= 2)
                 )
             ):
+                work = True
+            if CHAT.search(w.app) and point and not point.get("merged") and known:
                 work = True
                 chat.add(i)
             if contiguous and work and previous["work"]:
@@ -549,12 +530,23 @@ class Attribution:
                     via="人工纠正" if op in self.fix else via,
                     kind="work" if work or op in self.fix else "distraction" if w.distraction else "other",
                     linked=bool(i in links and not index),
+                    evidence=point.get("cached")
+                    or (
+                        dict(
+                            roles=point.get("roles", []),
+                            hits=point.get("hits", 0),
+                            direct=not point.get("merged", True),
+                            contested=point.get("contested", False),
+                        )
+                        if point
+                        else {}
+                    ),
                     topics=point.get("topics", []),
                     context=point.get("context"),
                 )
                 local.append(row)
                 previous = row
-                if point and known and work and via != "人工纠正" and not point.get("merged"):
+                if point and known and work and via != "人工纠正" and not point.get("contested"):
                     self.prior[current] = row
         # A generic AI/terminal step bracketed by the same identified task is a
         # useful local fallback. Do not bridge breaks or manual boundaries.
@@ -567,7 +559,8 @@ class Attribution:
                 and prev["work"]
                 and nxt["work"]
                 and prev["task"] == nxt["task"]
-                and row["seconds"] <= 300
+                and not row["topics"]
+                and row["seconds"] <= 15
                 and not covers(barriers, prev["end"], nxt["start"])
                 and row["start"] not in reviewed_starts
                 and nxt["start"] not in reviewed_starts
