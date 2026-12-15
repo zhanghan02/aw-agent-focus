@@ -7,6 +7,8 @@
   <link rel="icon" href="data:,">
   <title>AW Agent Focus · 注意力遥测</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/tasks.css">
+  <script src="/tasks.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -54,6 +56,8 @@
       <nav id="dates" aria-label="选择统计日期"></nav>
     </section>
 
+    <section id="task-book" aria-label="任务复盘" class="card" hidden></section>
+    <dialog id="work-dialog" aria-label="任务详情"></dialog>
     <details class="metrics-drawer">
       <summary>查看评分和详细指标</summary>
       <div class="hero-grid">

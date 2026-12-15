@@ -1769,7 +1769,7 @@ class Analyzer:
         self.web_distraction_domains = {**rule_dist, **env_dist}
         self.app_rules = self.domain_rules["apps"]
 
-    def day(self, day):
+    def day(self, day, attribution=None):
         start, end = day_bounds(parse_date(day))
         hourly = [dict(hour=f"{hour:02d}", switches=0, flashes=0, distraction_opens=0,
                        deep_minutes=0.0, oom_warning=False) for hour in range(24)]
@@ -1817,7 +1817,25 @@ class Analyzer:
             chat = work_chat_windows(steps, chat_starts)
             local_routes, links, changes = task_routes(steps, feed_name, barriers, feed['agent'], self.thread_index, reviews, chat)
             routes.extend(local_routes)
-            blocks.extend(task_blocks(steps, links, barriers))
+            if attribution is None:
+                blocks.extend(task_blocks(steps, links, barriers))
+            else:
+                operations = attribution.assign(feed_name, steps, links, changes, chat, barriers, local_routes)
+                for op in operations:
+                    if not op['work']:
+                        continue
+                    name = attribution.meta[op['task']]['name']
+                    if op['linked'] and blocks and blocks[-1].get('task') == op['task']:
+                        block = blocks[-1]
+                        block['seconds'] += op['seconds']
+                        block['end'] = op['end']
+                        block['switches'] += 1
+                        if op['app'] not in block['apps']:
+                            block['apps'].append(op['app'])
+                    else:
+                        blocks.append(dict(start=op['start'], end=op['end'], seconds=op['seconds'],
+                            task=op['task'], app=op['app'], title=name, apps=[op['app']], switches=0,
+                            topic=(op['task'],name) if op['known'] else None))
             linked_times = {steps[pos].start for pos in links}
             chat_times = {steps[pos].start for pos in chat}
             joined = {index for index, window in enumerate(windows) if window.start in linked_times}
@@ -1829,6 +1847,8 @@ class Analyzer:
             interruptions = [windows[index].start for index, _ in opened if index not in joined
                              and windows[index].start not in chat_times
                              and not covers(annotated, windows[index].start, windows[index].end)]
+            if attribution is not None:
+                attribution.collect(operations, interruptions, feed['agent'], pauses, annotated)
             task_interruptions += len(interruptions)
             waits.extend(measured_waits(feed['agent'], set(prompts), interruptions, barriers, end, windows))
             interruption_times = set(interruptions)

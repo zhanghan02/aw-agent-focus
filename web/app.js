@@ -203,7 +203,7 @@ async function load(date, refreshDates = false, restoreDayFocus = false) {
   feedback();
   try {
     const dates = refreshDates ? await api("/api/dates") : state.dates;
-    const selected = dates.days.some(day => day.date === date) ? date : dates.selected_date;
+    const selected = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : dates.selected_date;
     const reports = refreshDates ? new Map() : state.reports;
     const day = selected ? await getReport(selected, reports) : null;
     if (request !== state.request) return false;
@@ -833,7 +833,7 @@ function renderReview(day, baseline) {
   }
   if (!review.topics.length) topics.append(element("li", "no-topic", "暂时没有可辨认且累计满一分钟的主题。"));
   const missed = review.unnamed_apps.map(appName).join("、");
-  $("review-unknown").textContent = "按标题、文件和业务编号归纳，能辨认主题的工作共 " + duration(review.named_seconds) + "。"
+  $("review-unknown").textContent = (day.task_book?.active?"按任务归类后，能辨认主题的工作共 ":"按标题、文件和业务编号归纳，能辨认主题的工作共 ") + duration(review.named_seconds) + "。"
     + (review.unnamed_seconds ? "另有 " + duration(review.unnamed_seconds) + " 看不出具体主题，主要来自 " + missed + "。" : "");
   if (frequent) {
     const from = frequent.source ? "其中 " + frequent.source[1] + " 次从 " + appName(frequent.source[0]) + " 切来。" : "";
@@ -1474,8 +1474,9 @@ function render() {
   renderDates();
   const day = state.day;
   const days = state.dates.days;
+  if (typeof TaskBook !== "undefined") TaskBook.render(day);
   renderReview(day, days.find(item => item.date === day?.date)?.baseline);
-  renderHero(day, days.find(item => item.date === day?.date), days.find(item => item.active_minutes > 0));
+  renderHero(day, days.find(item => item.date === day?.date) || (day && {...day.kpis, oom_hours:day.hourly.filter(h=>h.oom_warning).length}), days.find(item => item.active_minutes > 0));
   renderKpis(day?.kpis || {});
   if ($("task-details").dataset.date !== day?.date) {
     $("task-details").dataset.date = day?.date || "";
@@ -1557,7 +1558,7 @@ document.addEventListener("keydown", event => {
     if (!$("segment-popover").hidden) closePopover(true);
     hideTooltip();
   }
-  if (!["ArrowLeft", "ArrowRight"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey
+  if ($("work-dialog").open || !["ArrowLeft", "ArrowRight"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey
       || event.shiftKey || event.target.closest("input, textarea, select, [contenteditable]")) return;
   const days = state.dates?.days || [];
   const index = days.findIndex(day => day.date === state.day?.date);
@@ -1568,7 +1569,7 @@ document.addEventListener("keydown", event => {
   }
 });
 function maybeAutoRefresh() {
-  if (instantMotion || document.hidden || state.loading || state.saving || state.refreshing) return;
+  if ($("work-dialog").open || $("task-book").contains(document.activeElement) || instantMotion || document.hidden || state.loading || state.saving || state.refreshing) return;
   if (state.dates?.mode !== "live" || !$("segment-popover").hidden || $("task-details").open) return;
   if (Date.now() - state.loadedAt > 5000) load(state.day?.date, true);
 }

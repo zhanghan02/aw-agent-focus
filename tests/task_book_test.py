@@ -1,0 +1,187 @@
+"""Isolated tests for the integration. No ActivityWatch or model calls."""
+
+import sys
+import unittest
+from datetime import date, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from analyzer import Analyzer, day_bounds
+from task_book import Book
+
+DAY = date(2026, 12, 15)
+START = day_bounds(DAY)[0] + 9 * 3600
+
+
+class TestBook(unittest.TestCase):
+    def setUp(self):
+        self.directory = TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.today = DAY
+        self.open_book()
+
+    def open_book(self):
+        self.book = Book(Path(self.directory.name), today=lambda: self.today)
+        self.addCleanup(self.book.db.close)
+
+    def run_day(self, items, day=DAY, events=(), reviews=()):
+        windows = [
+            dict(timestamp=START + offset, duration=secs, data=dict(app=app, title=title))
+            for offset, secs, app, title in items
+        ]
+        dataset = dict(
+            buckets={
+                "aw-watcher-window_box": dict(events=windows),
+                "aw-watcher-agent_box": dict(events=events),
+            },
+            task_reviews=reviews,
+        )
+        session = self.book.session(str(day))
+        report = Analyzer(dataset).day(str(day), session)
+        return session.finish(report), report
+
+    def change(self, data, action, **kwargs):
+        payload = dict(
+            date=str(DAY), revision=data["revision"], request=str(uuid4()), action=action, **kwargs
+        )
+        self.book.change(payload)
+        self.book.change(payload)
+
+    def test_split_undo_reload_and_retention(self):
+        steps = [(0, 40, "Code", "DEV-101"), (42, 5, "Obsidian", "DEV-101")]
+        original, r = self.run_day(steps)
+        self.assertEqual(original["tasks"][0]["seconds"], 45)
+        oid = original["ops"][1]["id"]
+        self.change(original, "new", name="验证操作", project="测试", ids=[oid])
+        self.book.db.close()
+        self.open_book()
+        changed, r = self.run_day(steps)
+        self.assertEqual([t["seconds"] for t in changed["tasks"]], [40, 5])
+        self.assertEqual(changed["revision"], self.run_day(steps)[0]["revision"])
+        self.change(changed, "undo", ids=[oid])
+        self.assertEqual(len(self.run_day(steps)[0]["tasks"]), 1)
+        self.change(self.run_day(steps)[0], "new", name="验证操作", project="测试", ids=[oid])
+        changed, r = self.run_day(steps)
+        self.today = DAY + timedelta(days=89)
+        self.book.prune()
+        self.assertEqual(len(self.book.read(str(DAY))["ops"]), 2)
+        self.today += timedelta(days=1)
+        self.book.prune()
+        old = self.book.present(str(DAY))
+        self.assertEqual(old["ops"], [])
+        self.assertEqual(old["tasks"], changed["tasks"])
+        self.assertEqual(self.book.db.execute("SELECT count(*) FROM changes").fetchone()[0], 0)
+
+    def test_cross_midnight(self):
+        inputs = [(15 * 3600 - 300, 600, "Code", "DEV-102")]
+        first, _ = self.run_day(inputs)
+        self.today += timedelta(days=1)
+        second, _ = self.run_day(inputs, self.today)
+        self.assertEqual(first["tasks"][0]["id"], second["tasks"][0]["id"])
+        self.assertEqual(second["tasks"][0]["total"], 600)
+        self.assertEqual(second["tasks"][0]["seconds"], 300)
+
+    def test_chat_privacy_and_score(self):
+        events = [
+            dict(
+                timestamp=START + 495,
+                duration=0,
+                data=dict(agent="A", session_id="a", event="UserPromptSubmit"),
+            )
+        ]
+        steps = [
+            (0, 500, "Code", "DEV-201"),
+            (500, 250, "WeChat.exe", "Li / test-secret-private"),
+            (750, 500, "Code", "DEV-201"),
+        ]
+        a, r = self.run_day(steps, events=events)
+        self.assertEqual(r["kpis"]["task_interruptions"], 1)
+        self.assertNotIn("test-secret-private", str(a))
+        self.change(a, "move", ids=[a["ops"][1]["id"]], target=a["tasks"][0]["id"])
+        b, r = self.run_day(steps, events=events)
+        self.assertEqual(b["tasks"][0]["seconds"], 1250)
+        self.assertEqual(r["kpis"]["raw_switches"], 2)
+        self.assertEqual(r["kpis"]["task_deep_blocks"], 1)
+        self.assertEqual(r["kpis"]["task_interruptions"], 0)
+        self.assertEqual(r["kpis"]["task_distraction_rate_60s"], 0)
+        self.assertGreater(b["score"], a["score"])
+
+    def test_concurrency(self):
+        events = [
+            dict(timestamp=START + offset, duration=0, data=dict(agent="T3", session_id=k, event=e))
+            for offset, k, e in [
+                (0, "one", "UserPromptSubmit"),
+                (240, "two", "UserPromptSubmit"),
+                (480, "one", "Stop"),
+                (600, "two", "Stop"),
+            ]
+        ]
+        steps = [(0, 240, "Code", "TASK-101"), (240, 300, "Code", "TASK-102"), (540, 60, "WeChat", "x")]
+        data, r = self.run_day(steps, events=events)
+        self.assertEqual((data["runtime"], data["coverage"]), (840, 600))
+        self.assertEqual(sum(t["seconds"] for t in data["tasks"]), 540)
+        self.assertEqual(data["metrics"]["task_distraction_rate_60s"], 0)
+        self.assertEqual(sum(t["interruptions"] for t in data["rounds"]), 1)
+        self.assertEqual(data["rounds"][0]["activity"]["parallel"], 240)
+
+    def test_manual_different(self):
+        steps = [(0, 120, "Code", "DEV-201"), (120, 120, "Obsidian", "DEV-201")]
+        data, r = self.run_day(steps)
+        route = r["task_flow"]["routes"][0]
+        fixed, _ = self.run_day(steps, reviews=[dict(date=str(DAY), id=route["id"], decision="different")])
+        self.assertEqual(len(fixed["tasks"]), 2)
+
+    def test_expired_cannot_be_restored_by_late_data(self):
+        steps = [(0, 45, "Code", "DEV-100")]
+        self.run_day(steps)
+        self.today += timedelta(days=90)
+        self.book.prune()
+        data, _ = self.run_day([(0, 84, "Code", "DEV-100")])
+        self.assertTrue(data["expired"])
+        self.assertEqual(data["tasks"][0]["seconds"], 45)
+        self.assertFalse(data["ops"])
+
+    def test_stale_correction_rejected_and_distinct_goal_kept(self):
+        steps = [(0, 100, "Code", "DEV-100"), (100, 101, "Code", "DEV-101")]
+        data, _ = self.run_day(steps)
+        self.assertEqual(len(data["tasks"]), 2)
+        op = data["ops"][0]["id"]
+        self.change(data, "new", ids=[op], name="单独核查", project="示例")
+        with self.assertRaises(ValueError):
+            self.change(data, "undo", ids=[op])
+        current, _ = self.run_day(steps)
+        self.assertEqual(current["ops"][0]["via"], "人工纠正")
+
+    def test_one_interruption_during_parallel_runs(self):
+        events = [
+            dict(timestamp=START + t, duration=0, data=dict(agent="A", session_id=s, event=e))
+            for t, s, e in [
+                (0, "a", "UserPromptSubmit"),
+                (12, "b", "UserPromptSubmit"),
+                (96, "b", "Stop"),
+                (150, "a", "PermissionRequest"),
+            ]
+        ]
+        data, _ = self.run_day(
+            [(0, 80, "Code", "DEV-100"), (80, 100, "WeChat.exe", "private")], events=events
+        )
+        self.assertEqual(data["runtime"], 234)
+        self.assertEqual(data["coverage"], 150)
+        self.assertEqual(sum(r["interruptions"] for r in data["rounds"]), 2)
+        self.assertEqual(data["metrics"]["task_interruptions"], 1)
+        self.assertEqual(data["metrics"]["task_distraction_rate_60s"], 0)
+
+    def test_rename_does_not_duplicate_time(self):
+        steps = [(0, 50, "Code", "TASK-302")]
+        a, _ = self.run_day(steps)
+        self.change(
+            a, "rename", target=a["tasks"][0]["id"], name="归类", project="甲", related=["甲", "乙", "乙"]
+        )
+        t = self.run_day(steps)[0]["tasks"][0]
+        self.assertEqual((t["project"], t["related"], t["total"]), ("甲", ["乙"], 50))
+
+
+if __name__ == "__main__":
+    unittest.main()
