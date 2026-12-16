@@ -909,7 +909,7 @@ function renderTaskFlow(day) {
     + (metrics.task_return_seconds == null ? "" : ` · 干扰后返回中位 ${duration(metrics.task_return_seconds)}`);
   $("task-summary").title = "任务切换只计明确不同的步骤；返回用时从离开到切回，不代表思路已恢复。";
   $("task-longest").textContent = longest
-    ? `最长 ${duration(longest.seconds)}　${longest.start_label} – ${longest.end_label}　${longest.app} · ${longest.title}（合并 ${longest.switches} 次切换）`
+    ? `最长 ${duration(longest.seconds)}　${longest.start_label} – ${longest.end_label}　${activityLabel(longest)}（合并 ${longest.switches} 次切换）`
     : "暂无可识别的连续工作片段";
   const root = $("task-routes");
   const filter = $("task-filter").value;
@@ -930,11 +930,11 @@ function renderTaskFlow(day) {
     const apps = [row.app, ...row.pages.map(page => page.app)];
     const trail = apps.length > 5 ? `${apps.slice(0, 3).join(" → ")} → … → ${apps.at(-1)}` : apps.join(" → ");
     path.append(element("summary", "", `${routeTypes[row.kind]} · ${trail} · ${row.kind === "return" ? "离开 " : ""}${duration(row.seconds)}`),
-      element("p", "", `起点：${row.app} · ${row.title || "无标题"} · ${duration(row.origin_seconds)}`));
+      element("p", "", `起点：${activityLabel(row) || "无标题"} · ${duration(row.origin_seconds)}`));
     for (const page of row.pages) {
       const line = element("div", "route-step");
       line.dataset.step = page.id;
-      line.append(element("span", "", `${page.time}　${page.app} · ${page.title || "无标题"} · ${duration(page.seconds)}`));
+      line.append(element("span", "", `${page.time}　${activityLabel(page) || "无标题"} · ${duration(page.seconds)}`));
       const controls = element("div", "rule-actions");
       for (const [value, caption] of [["same", "与上一步合并"], ["different", "从这里拆开"], ["reset", "撤销这步"]]) {
         if (value === "reset" && !page.manual) continue;
@@ -982,7 +982,55 @@ $("task-more").addEventListener("click", () => {
   renderTaskFlow(state.day);
 });
 
-function openSegment(segment, selected) {
+function activityLabel(segment, topics = []) {
+  const key = text => text.trim().replace(/\.exe$/i, "").replace(/\s+/g, " ").toLowerCase();
+  const seen = new Set();
+  const apps = [];
+  for (const app of (segment.app || "").split(" · ")) {
+    const name = displayApp(appName(app.trim()));
+    if (!name || seen.has(key(name))) continue;
+    apps.push(name);
+    seen.add(key(name));
+    seen.add(key(app));
+  }
+  const withoutApp = text => (text || "").split(" · ").filter(part => !seen.has(key(part))).join(" · ");
+  const work = [];
+  for (const topic of topics) {
+    const name = withoutApp(topic);
+    if (name && !seen.has(key(name))) {
+      work.push(name);
+      seen.add(key(name));
+    }
+  }
+  const title = withoutApp(segment.title);
+  if (work.length) {
+    const summary = work.slice(0, 3).join(" → ") + (work.length > 3 ? " …" : "");
+    return [...apps, summary].join(" · ") + (title && !seen.has(key(title)) ? "\n窗口 · " + title : "");
+  }
+  const fallback = segment.known === false ? (segment.kind === "distraction_glance" ? "疑似干扰" : "待识别") : "";
+  return [...apps, title || fallback].filter(Boolean).join(" · ");
+}
+
+// Match actual foreground operations, not a merged event's surrounding time span.
+function windowTopics(book) {
+  const ops = book?.ops || [];
+  let first = 0;
+  return segment => {
+    if (segment.annotation_id != null) return [];
+    while (first < ops.length && ops[first].end <= segment.start) first++;
+    const names = new Set();
+    for (let i = first; i < ops.length && ops[i].start < segment.end; i++) {
+      const op = ops[i];
+      if (op.end <= segment.start || !op.known || !op.work) continue;
+      if (op.app !== segment.app && !["co_work", "thrashing_burst"].includes(segment.kind)) continue;
+      const name = book.catalog[op.task]?.name;
+      if (name) names.add(name);
+    }
+    return [...names];
+  };
+}
+
+function openSegment(segment, selected, description) {
   const wasOpen = selected.getAttribute("aria-expanded") === "true";
   closePopover();
   hideTooltip();
@@ -990,7 +1038,7 @@ function openSegment(segment, selected) {
   selected.setAttribute("aria-expanded", "true");
   const info = element("div", "popover-info");
   info.append(element("strong", "", segment.start_label + " – " + segment.end_label),
-    element("p", "", [kinds[segment.kind], displayApp(segment.app), segment.title, duration(segment.duration_seconds)].filter(Boolean).join(" · ")));
+    element("p", "", [kinds[segment.kind], description, duration(segment.duration_seconds)].filter(Boolean).join(" · ")));
   const popover = $("segment-popover");
   popover.append(info);
   const remove = segment.annotation_id != null;
@@ -1211,6 +1259,7 @@ function renderTimeline(data, hourly) {
   segments.setAttribute("role", "group");
   segments.setAttribute("aria-label", goals ? "选择工作阶段查看明细" : "注意力片段，选择片段可编辑线下标记");
   segments.append(element("span", "track-label", goals ? "工作阶段" : "窗口光谱"));
+  const topicsFor = windowTopics(state.day?.task_book);
   for (const segment of track) {
     const left = position(segment.start), right = position(segment.end);
     if (right <= left) continue;
@@ -1237,8 +1286,9 @@ function renderTimeline(data, hourly) {
     const fold = folds.get(segment.start);
     choice.setAttribute("aria-controls", fold ? "event-list" : "segment-popover");
     choice.setAttribute("aria-expanded", "false");
+    const description = activityLabel(segment, goals ? [] : topicsFor(segment));
     tooltipFor(choice, segment.start_label + " – " + segment.end_label + " · " + (segment.other_seconds ? "工作阶段 · 另计 " + elapsed(segment.other_seconds) : kinds[segment.kind] || "活动")
-      + "\n" + [displayApp(segment.app), segment.title].filter(Boolean).join(" · ")
+      + "\n" + description
       + "\n" + duration(segment.duration_seconds) + " · " + (goals && segment.operations ? segment.operations + " 个操作" : number(segment.switches) + " 次切换"));
     if (fold) {
       fold.addEventListener("toggle", () => choice.setAttribute("aria-expanded", String(fold.open)));
@@ -1249,7 +1299,7 @@ function renderTimeline(data, hourly) {
         fold.scrollIntoView({block:"nearest"});
         fold.querySelector("summary").focus({preventScroll:true});
       });
-    } else choice.addEventListener("click", () => openSegment(segment, choice));
+    } else choice.addEventListener("click", () => openSegment(segment, choice, description));
     segments.append(choice);
   }
 
