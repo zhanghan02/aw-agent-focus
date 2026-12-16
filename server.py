@@ -29,7 +29,6 @@ STATIC_FILES = {
     "/": ("index.html", "text/html"),
     "/index.html": ("index.html", "text/html"),
     "/style.css": ("style.css", "text/css"),
-    "/tasks.js": ("tasks.js", "text/javascript"),
     "/tasks.css": ("tasks.css", "text/css"),
     "/app.js": ("app.js", "text/javascript"),
 }

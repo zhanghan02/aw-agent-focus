@@ -1592,7 +1592,6 @@ function render() {
   renderDates();
   const day = state.day;
   const days = state.dates.days;
-  if (typeof TaskBook !== "undefined") TaskBook.render(day);
   renderReview(day, days.find(item => item.date === day?.date)?.baseline);
   renderHero(day, days.find(item => item.date === day?.date) || (day && {...day.kpis, oom_hours:day.hourly.filter(h=>h.oom_warning).length}), days.find(item => item.active_minutes > 0));
   renderKpis(day?.kpis || {});
@@ -1678,7 +1677,7 @@ document.addEventListener("keydown", event => {
     if (!$("segment-popover").hidden) closePopover(true);
     hideTooltip();
   }
-  if ($("work-dialog").open || !["ArrowLeft", "ArrowRight"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey
+  if (!["ArrowLeft", "ArrowRight"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey
       || event.shiftKey || event.target.closest("input, textarea, select, [contenteditable]")) return;
   const days = state.dates?.days || [];
   const index = days.findIndex(day => day.date === state.day?.date);
@@ -1689,7 +1688,7 @@ document.addEventListener("keydown", event => {
   }
 });
 function maybeAutoRefresh() {
-  if ($("work-dialog").open || $("event-panel").contains(document.activeElement) || $("task-book").contains(document.activeElement) || instantMotion || document.hidden || state.loading || state.saving || state.refreshing) return;
+  if ($("event-panel").contains(document.activeElement) || instantMotion || document.hidden || state.loading || state.saving || state.refreshing) return;
   if (state.dates?.mode !== "live" || !$("segment-popover").hidden || $("task-details").open) return;
   if (Date.now() - state.loadedAt > 5000) load(state.day?.date, true);
 }
