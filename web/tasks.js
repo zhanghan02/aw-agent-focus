@@ -53,7 +53,7 @@ const TaskBook = (() => {
       r.append(
         dim(clock(o.start)),
         txt(appName(o.app)),
-        txt([task, ...o.topics.filter((word) => !task.includes(word)).slice(0, 2)].filter(Boolean).join(" · ")),
+        txt([task, o.step, ...o.topics.filter((word) => !task.includes(word)).slice(0, 2)].filter(Boolean).join(" · ")),
         dim((hints[o.via] || o.via) + (o.evidence?.hits ? " · " + o.evidence.hits + " 个采集点" : "")
           + (o.evidence?.contested ? " · 存在分歧" : "") + (o.interrupted ? " · 中断" : "")),
         txt(fmt(o.seconds)),

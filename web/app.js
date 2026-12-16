@@ -1086,9 +1086,70 @@ function taskColor(id) {
   return "hsl(" + hue + " 67% 60%)";
 }
 
+function elapsed(seconds) {
+  const n = Math.round(seconds);
+  if (seconds < 1) return (seconds < .1 ? "<0.1" : seconds.toFixed(1)) + " 秒";
+  return n < 60 ? n + " 秒" : Math.floor(n / 60) + " 分 " + String(n % 60).padStart(2, "0") + " 秒";
+}
+
+function renderEvents(events) {
+  const root = $("event-list");
+  const folds = new Map();
+  $("event-panel").hidden = !events?.length;
+  if (!events?.length) return folds;
+  const opened = new Set([...root.querySelectorAll("details[open]")].map(d => d.dataset.start));
+  const oldScroll = root.dataset.day === state.day?.date ? root.scrollTop : 0;
+  root.dataset.day = state.day?.date || "";
+  const rows = new Map((state.day?.task_book?.ops || []).map(o => [o.id, o]));
+  const catalog = state.day?.task_book?.catalog || {};
+  const compact = !$("brief-events").checked;
+  const list = document.createDocumentFragment();
+  for (const e of [...events].reverse()) {
+    if (!e.ids) continue;
+    const ops = e.ids.map(id => rows.get(id)).filter(Boolean);
+    const panel = element("details", "event-row");
+    const heading = element("summary");
+    panel.dataset.start = String(e.start);
+    panel.hidden = compact && e.duration_seconds < 10 && !opened.has(panel.dataset.start);
+    const hue = e.known ? taskColor(e.task) : e.kind === "distraction_glance" ? "var(--rose)" : "var(--quiet)";
+    panel.style.setProperty("--event", hue);
+    const title = e.known ? e.title : appName(e.app) + " · " + (e.kind === "distraction_glance" ? "疑似干扰" : "待识别");
+    const path = [...new Set(ops.filter(o => o.task === e.task).map(o => o.step || appName(o.app)))];
+    const steps = element("span", "event-path", path.slice(0,4).join(" → ") + (path.length > 4 ? " …" : ""));
+    heading.append(element("time", "", e.start_label + " – " + e.end_label), element("strong", "", title),
+      steps, element("span", "event-elapsed", elapsed(e.duration_seconds)));
+    if (e.other_seconds) steps.append(element("small", "", " 另计 " + elapsed(e.other_seconds)));
+    panel.append(heading);
+    const body = element("div", "event-body");
+    if (e.other_seconds) {
+      const side = e.side.map(s => (s.known ? s.title : appName(s.app || s.title) + " 待识别") + " " + elapsed(s.seconds));
+      body.append(element("p", "", "期间另计 " + side.join("、") + "，未计入本事件。"));
+    }
+    for (const op of ops) {
+      const other = op.task !== e.task;
+      const item = element("div", other ? "event-action side" : "event-action");
+      const label = op.step || (other && op.known ? catalog[op.task]?.name : "") || (op.known ? catalog[op.task]?.name : "待识别");
+      item.append(element("span", "", time(op.start) + ":" + String(new Date(op.start * 1000).getSeconds()).padStart(2,"0")),
+        element("span", "", appName(op.app)), element("span", "", label),
+        element("span", "", other ? "另计" : op.via), element("span", "", elapsed(op.seconds)));
+      body.append(item);
+    }
+    panel.append(body);
+    panel.open = opened.has(panel.dataset.start);
+    list.append(panel);
+    folds.set(e.start, panel);
+  }
+  root.replaceChildren(list);
+  root.scrollTop = oldScroll;
+  return folds;
+}
+
+$("brief-events").addEventListener("change", () => renderTimeline(state.day.timeline, state.day.hourly));
+
 function renderTimeline(data, hourly) {
   const goals = !windowMode && Array.isArray(data.task_segments);
-  const track = goals ? data.task_segments : data.segments;
+  const track = goals ? (data.events || data.task_segments) : data.segments;
+  const folds = renderEvents(goals ? data.events : null);
   const toggle = $("timeline-mode");
   toggle.hidden = !Array.isArray(data.task_segments);
   toggle.textContent = goals ? "查看窗口" : "查看任务";
@@ -1135,15 +1196,15 @@ function renderTimeline(data, hourly) {
   const position = epoch => cap((epoch - start) / span * 100, 0, 100);
   const tracks = element("div", "tracks");
   const wave = element("div", "timeline-track wave-track");
-  const samples = waveSamples(track, hourly, start, end);
+  const samples = waveSamples(goals ? data.task_segments : track, hourly, start, end);
   const waveLabel = element("span", "track-label", goals ? "任务切换" : "窗口切换");
   waveLabel.append(element("small", "", "次 / 4 分钟"));
   wave.append(waveLabel, timelineWave(samples));
 
   const segments = element("div", "timeline-track segment-track");
   segments.setAttribute("role", "group");
-  segments.setAttribute("aria-label", "注意力片段，选择片段可编辑线下标记");
-  segments.append(element("span", "track-label", goals ? "任务轨迹" : "窗口光谱"));
+  segments.setAttribute("aria-label", goals ? "选择工作阶段查看明细" : "注意力片段，选择片段可编辑线下标记");
+  segments.append(element("span", "track-label", goals ? "工作阶段" : "窗口光谱"));
   for (const segment of track) {
     const left = position(segment.start), right = position(segment.end);
     if (right <= left) continue;
@@ -1155,15 +1216,34 @@ function renderTimeline(data, hourly) {
     }
     choice.style.left = left + "%";
     choice.style.width = (right - left) + "%";
-    if (right - left > 4.5 && (segment.kind === "deep_focus" || segment.kind === "focused_work")) {
+    for (const side of segment.side || []) {
+      const shade = element("i", "event-break");
+      shade.style.left = (side.start - segment.start) / (segment.end - segment.start) * 100 + "%";
+      shade.style.width = (side.end - side.start) / (segment.end - segment.start) * 100 + "%";
+      choice.append(shade);
+    }
+    if (goals && segment.known && right - left > 5.5) {
+      const label = segment.title === "浏览前端设计案例" && right-left < 10 ? "前端案例" : segment.title;
+      choice.append(element("span","event-label",label));
+    } else if (right - left > 4.5 && (segment.kind === "deep_focus" || segment.kind === "focused_work")) {
       choice.append(element("span", "segment-duration", number(segment.duration_seconds / 60, segment.duration_seconds >= 600 ? 0 : 1) + "m"));
     }
-    choice.setAttribute("aria-controls", "segment-popover");
+    const fold = folds.get(segment.start);
+    choice.setAttribute("aria-controls", fold ? "event-list" : "segment-popover");
     choice.setAttribute("aria-expanded", "false");
-    tooltipFor(choice, segment.start_label + " – " + segment.end_label + " · " + (kinds[segment.kind] || "活动")
+    tooltipFor(choice, segment.start_label + " – " + segment.end_label + " · " + (segment.other_seconds ? "工作阶段 · 另计 " + elapsed(segment.other_seconds) : kinds[segment.kind] || "活动")
       + "\n" + [displayApp(segment.app), segment.title].filter(Boolean).join(" · ")
       + "\n" + duration(segment.duration_seconds) + " · " + (goals && segment.operations ? segment.operations + " 个操作" : number(segment.switches) + " 次切换"));
-    choice.addEventListener("click", () => openSegment(segment, choice));
+    if (fold) {
+      fold.addEventListener("toggle", () => choice.setAttribute("aria-expanded", String(fold.open)));
+      choice.setAttribute("aria-expanded", String(fold.open));
+      choice.addEventListener("click", () => {
+        fold.hidden = false;
+        fold.open = true;
+        fold.scrollIntoView({block:"nearest"});
+        fold.querySelector("summary").focus({preventScroll:true});
+      });
+    } else choice.addEventListener("click", () => openSegment(segment, choice));
     segments.append(choice);
   }
 
@@ -1603,7 +1683,7 @@ document.addEventListener("keydown", event => {
   }
 });
 function maybeAutoRefresh() {
-  if ($("work-dialog").open || $("task-book").contains(document.activeElement) || instantMotion || document.hidden || state.loading || state.saving || state.refreshing) return;
+  if ($("work-dialog").open || $("event-panel").contains(document.activeElement) || $("task-book").contains(document.activeElement) || instantMotion || document.hidden || state.loading || state.saving || state.refreshing) return;
   if (state.dates?.mode !== "live" || !$("segment-popover").hidden || $("task-details").open) return;
   if (Date.now() - state.loadedAt > 5000) load(state.day?.date, true);
 }

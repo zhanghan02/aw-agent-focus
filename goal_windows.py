@@ -17,6 +17,12 @@ def page_keys(window):
     if host in {"localhost", "::1", "[::1]"} or host.startswith("127."):
         return set()
     keys = {p.lower() for p in window.rule_target[1].split(".") if len(p) >= 6}
+    # Match an acronym in a technical title with a dimensional prefix
+    # (2D/3D) only as a whole token, never an arbitrary substring.
+    for match in re.finditer(
+        r"(?<![a-z0-9])(?:2d|3d)[ -]?([a-z]{5,20})(?![a-z0-9])", window.title[:180], re.I
+    ):
+        keys.add(match[1].lower())
     for phrase in re.findall(r"[一-龥]{4,}", window.title[:180]):
         for i in range(len(phrase) - 3):
             keys.update(phrase[i : i + n] for n in range(4, min(16, len(phrase) - i) + 1))
@@ -79,9 +85,24 @@ def goal_groups(groups):
             ):
                 goal = full
         keys = set(g["keys"]).intersection(k for p in peers.values() for k in p["keys"])
+        # A reference list may live in the accompanying intent and semantic
+        # records, while the activity describes only the current example.
+        if keys and g["kind"] == "activity_context":
+            for at in g["times"]:
+                related_lists = [
+                    set(p["keys"])
+                    for p in support[at]
+                    if p["context"] in peers and keys.intersection(p["keys"])
+                ]
+                for p in support[at]:
+                    if p["kind"] == "semantic_context" and keys.intersection(p["keys"]):
+                        for refs in related_lists:
+                            if refs != set(p["keys"]):
+                                keys.update(refs.intersection(p["keys"]))
         common = [p for p in g["projects"] if any(p in r["projects"] for r in peers.values())]
         yield dict(
             goal=goal,
+            observed=g["kind"] == "activity_context",
             project=common[0] if len(common) == 1 else None,
             keys=keys,
             context=g["context"],
@@ -89,6 +110,30 @@ def goal_groups(groups):
             topics=list(dict.fromkeys([goal, *common, *g["goals"]]))[:8],
             roles=sorted({g["kind"], *(p["kind"] for p in peers.values())}),
         )
+
+
+def align_reference_names(candidates):
+    """Expand an abbreviated goal only when two distinct references agree."""
+    for item in candidates:
+        label = re.sub(r"\s+", "", item["goal"])
+        m = re.fullmatch(r"(诊断|评估|分析|调研|核对|排查)([A-Za-z][A-Za-z0-9_-]{2,}[一-龥]{4,})", label)
+        if m:
+            item["goal"] = m[2] + m[1]
+    for item in candidates:
+        name = item["goal"]
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{2,}[一-龥]{4,}", name):
+            continue
+        expansions = {
+            other["goal"]
+            for other in candidates
+            if other["observed"]
+            and other["project"] == item["project"]
+            and other["goal"].startswith(name)
+            and re.fullmatch(r"(?:能力)?(?:诊断|评估|分析|调研|核对|排查)", other["goal"][len(name) :])
+            and len(item["keys"] & other["keys"]) >= 2
+        }
+        if len(expansions) == 1:
+            item["goal"] = expansions.pop()
 
 
 def goals_for_steps(steps, groups, barriers, companion, evidence, excluded):
@@ -108,7 +153,9 @@ def goals_for_steps(steps, groups, barriers, companion, evidence, excluded):
     }
     pages = {i: page_keys(steps[i]) for i in eligible}
     proposals = defaultdict(dict)
-    for goal in goal_groups(groups):
+    candidates = list(goal_groups(groups))
+    align_reference_names(candidates)
+    for goal in candidates:
         # A cluster can span a long session, but only actual observations
         # renew it. Never paint the interval between the first and last frame.
         times = goal["times"]
@@ -167,6 +214,7 @@ def goals_for_steps(steps, groups, barriers, companion, evidence, excluded):
             distance = min(max(0, w.start - t, t - w.end) for t in observations)
             score = (
                 int(direct),
+                int(goal["observed"]),
                 min(3, len(observations)),
                 len(goal["roles"]),
                 -int(distance // 30),

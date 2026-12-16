@@ -116,6 +116,12 @@
       <div class="timeline-scroll">
         <div id="timeline" tabindex="-1"></div>
       </div>
+      <section id="event-panel" hidden aria-label="阶段明细">
+        <div class="event-head"><strong>工作阶段</strong><span>按实际前台时间累计，斜纹部分另计</span>
+          <label><input id="brief-events" type="checkbox"> 包含不足 10 秒的片段</label>
+        </div>
+        <div id="event-list"></div>
+      </section>
       <div id="segment-popover" class="popover" hidden></div>
       <div id="annotations" class="annotations" aria-label="线下标记" hidden></div>
     </section>

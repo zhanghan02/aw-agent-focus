@@ -316,6 +316,147 @@ class TestBook(unittest.TestCase):
         self.assertEqual(after["rounds"][0]["activity"]["same"], 30)
         self.assertEqual(after["rounds"][0]["task"], first["rounds"][0]["task"])
 
+    def test_portal_event_with_a_separately_timed_reference(self):
+        windows, web = [], []
+        pos = START
+        for page, sec in [
+            ("登录", 3),
+            ("首页", 40),
+            ("合同管理", 30),
+            ("流程表单", 20),
+            ("合同管理", 38),
+            ("对照文档", 70),
+            ("合同管理", 2),
+            ("采购管理", 42),
+            ("采购详情", 18),
+        ]:
+            title = page + "-ERP"
+            domain = "reference" if page == "对照文档" else "workshop"
+            w = dict(timestamp=pos, duration=sec, data=dict(app="Chrome", title=title))
+            windows.append(w)
+            web.append(dict(w, data=dict(url=f"https://{domain}.example/{page}", title=title)))
+            pos += sec + 1
+        dataset = dict(
+            buckets={
+                "aw-watcher-window_box": dict(events=windows),
+                "aw-watcher-web-chrome_box": dict(events=web),
+            },
+            domain_rules={"domains": {"workshop.example": "work", "reference.example": "work"}},
+        )
+        session = self.book.session(str(DAY))
+        report = Analyzer(dataset).day(str(DAY), session)
+        events = report["timeline"]["events"]
+        self.assertEqual(events[0]["title"], "查看 ERP 合同")
+        self.assertEqual(events[0]["duration_seconds"], 133)
+        self.assertEqual(events[0]["other_seconds"], 70)
+        self.assertNotEqual(events[1]["task"], events[0]["task"])
+        self.assertEqual(len(events[0]["ids"]), 7)
+        self.assertEqual(
+            sum(e["duration_seconds"] + e.get("other_seconds", 0) for e in events),
+            sum(o["seconds"] for o in session.rows),
+        )
+
+    def test_event_resume_preserves_score_and_blocks_absence(self):
+        from analyzer import goal_timeline, work_events
+
+        rows = []
+        for index, (start, end, task) in enumerate([(0, 610, "x"), (611, 631, "y"), (633, 1243, "x")]):
+            rows.append(
+                dict(
+                    start=start,
+                    end=end,
+                    seconds=end - start,
+                    task=task,
+                    id=index,
+                    linked=False,
+                    work=True,
+                    known=True,
+                    kind="work",
+                    app="Browser",
+                    via="关联资料",
+                )
+            )
+        track = goal_timeline(rows, {"x": dict(name="前端设计分析"), "y": dict(name="对账")}, {611, 633})
+        events = work_events(track, rows, [])
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["duration_seconds"], 1220)
+        self.assertEqual(events[0]["other_seconds"], 20)
+        self.assertFalse(any(s["kind"] == "deep_focus" for s in track))
+        self.assertEqual(len(work_events(track, rows, [(631, 633)])), 3)
+        rows[1]["boundary"] = True
+        self.assertEqual(len(work_events(track, rows, [])), 3)
+
+    def test_technical_reference_and_alias_evidence(self):
+        from analyzer import Window, fingerprint
+        from goal_windows import page_keys, align_reference_names
+
+        page = Window(
+            0,
+            10,
+            "Browser",
+            "3dplant.test / 3DPLANT",
+            "",
+            False,
+            False,
+            None,
+            rule_target=("domain", "3dplant.test"),
+        )
+        self.assertIn(fingerprint("plant"), page_keys(page))
+        items = [
+            dict(goal="StudioOne界面设计", keys={"a", "b"}, observed=True, project=None),
+            dict(goal="诊断 StudioOne 界面设计能力", keys={"a", "b"}, observed=True, project=None),
+        ]
+        align_reference_names(items)
+        self.assertEqual(items[0]["goal"], "StudioOne界面设计能力诊断")
+        items[0].update(goal="StudioOne界面设计", keys={"a"})
+        align_reference_names(items)
+        self.assertEqual(items[0]["goal"], "StudioOne界面设计")
+
+    def test_reference_returns_and_conflicting_activity(self):
+        from analyzer import Window
+        from work_events import refine_operations
+
+        for blocked in (False, True):
+            windows, rows = [], []
+            for i, (name, task, via) in enumerate(
+                [
+                    ("Browser", "design", "关联资料"),
+                    ("Studio", "unknown", "临时归类"),
+                    ("Admin", "invoice", "本机规则"),
+                    ("Browser", "design", "关联资料"),
+                    ("Studio", "design", "目标延续"),
+                ]
+            ):
+                w = Window(i * 10, i * 10 + 9, name, name, name, True, False, None)
+                windows.append(w)
+                rows.append(
+                    dict(
+                        start=w.start,
+                        end=w.end,
+                        seconds=9,
+                        app=name,
+                        work=True,
+                        known=task != "unknown",
+                        topics=[],
+                        task=task,
+                        via=via,
+                    )
+                )
+            refine_operations(
+                rows,
+                windows,
+                [(19, 20)] if blocked else [],
+                set(),
+                [],
+                {},
+                None,
+                set(),
+                set(),
+                lambda w: False,
+            )
+            self.assertEqual(rows[1]["task"], "unknown" if blocked else "design")
+            self.assertEqual(rows[2]["task"], "invoice")
+
     def test_concurrency(self):
         events = [
             dict(timestamp=START + offset, duration=0, data=dict(agent="T3", session_id=k, event=e))

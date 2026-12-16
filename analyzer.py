@@ -1502,6 +1502,93 @@ def goal_timeline(operations, meta, transitions):
     return segments
 
 
+def work_events(segments, operations, barriers):
+    """Join resumptions for display. Never credit wall-clock gaps or a side task."""
+    events = []
+    index = 0
+    details = {op["start"]: op for op in operations}
+    while index < len(segments):
+        first = segments[index]
+        start = index
+        if first["known"]:
+            # Stop on conflicting activity, absence, or an explicitly split task.
+            for j in range(start + 1, len(segments)):
+                part = segments[j]
+                prev = segments[j - 1]
+                if (
+                    part["start"] - segments[index]["end"] > 120
+                    or part["start"] - prev["end"] > SWITCH_GAP
+                    or part["kind"] == "distraction_glance"
+                    or covers(barriers, prev["end"], part["start"])
+                    or details[part["start"]].get("boundary")
+                ):
+                    break
+                if part["task"] != first["task"]:
+                    continue
+                away = part["start"] - segments[index]["end"]
+                resumed = first["duration_seconds"] >= 15 and part["duration_seconds"] >= 12 and away <= 60
+                glance = away <= 3 and all(p["duration_seconds"] < 1.5 for p in segments[index + 1 : j])
+                portal = (
+                    details[first["start"]]["via"] == "页面联动"
+                    and details[part["start"]]["via"] == "页面联动"
+                    and first["duration_seconds"] >= 120
+                )
+                if (
+                    j == index + 1
+                    or not (resumed or portal or glance)
+                    or away >= segments[index]["duration_seconds"] + part["duration_seconds"]
+                ):
+                    break
+                index = j
+        parts = segments[start : index + 1]
+        event = dict(first)
+        primary = [s for s in parts if s["task"] == first["task"]]
+        others = [s for s in parts if s["task"] != first["task"]]
+        if others:
+            event.update(
+                end=parts[-1]["end"],
+                end_label=parts[-1]["end_label"],
+                duration_seconds=round(sum(s["duration_seconds"] for s in primary), 3),
+                operations=sum(s["operations"] for s in primary),
+                other_seconds=round(sum(s["duration_seconds"] for s in others), 3),
+                side=[
+                    dict(
+                        start=s["start"],
+                        end=s["end"],
+                        task=s["task"],
+                        known=s["known"],
+                        title=s["title"],
+                        seconds=s["duration_seconds"],
+                        app=s["app"],
+                    )
+                    for s in others
+                ],
+            )
+        events.append(event)
+        index += 1
+    # Keep the mapping to operations for details, without copying any window text.
+    pos = 0
+    for event in events:
+        ids, steps = [], []
+        while pos < len(operations) and operations[pos]["start"] < event["end"]:
+            op = operations[pos]
+            ids.append(op["id"])
+            if op["task"] == event["task"]:
+                steps.append(op)
+            pos += 1
+        event["ids"] = ids
+        if event["known"] and any(o.get("step") == "AW Agent Focus" for o in steps):
+            event["title"] = "查看工作看板"
+        elif event["known"] and any(o["via"] == "关联资料" for o in steps):
+            if "前端" in event["title"] and "设计" in event["title"]:
+                event["title"] = "浏览前端设计案例"
+            else:
+                event["title"] = "查阅资料 · " + event["title"]
+        if event["known"]:
+            event["app"] = " · ".join(dict.fromkeys(o["app"] for o in steps))
+    return events
+
+
 def clean_windows(windows):
     # Ignore transient browser UI only if the same page resumes immediately.
     positive = [w for w in windows if w.duration > 0]
@@ -1844,6 +1931,7 @@ class Analyzer:
         chat_starts.sort()
         linked_switches = linked_flashes = task_changes = task_interruptions = 0
         task_segments, linked_seconds, cross_project = [], 0, 0
+        events = []
         for hour in hourly:
             hour.update(task_switches=0, task_flashes=0, task_deep_minutes=0.0, task_interruptions=0)
         for feed_name, feed in self.feeds.items():
@@ -1875,7 +1963,9 @@ class Analyzer:
             else:
                 operations = attribution.assign(feed_name, steps, links, changes, chat, barriers, local_routes)
                 transitions = {steps[i].start for i in changes}
-                task_segments.extend(goal_timeline(operations, attribution.meta, transitions))
+                task_track = goal_timeline(operations, attribution.meta, transitions)
+                task_segments.extend(task_track)
+                events.extend(work_events(task_track, operations, barriers))
                 linked_seconds += sum(op['seconds'] for op in operations if op['linked'] and op['work'])
                 for pos, op in enumerate(operations):
                     if op['start'] in transitions:
@@ -2033,6 +2123,8 @@ class Analyzer:
             row.update(duration_seconds=round(row["end"] - row["start"], 1),
                        start_label=label(row["start"]), end_label=label(row["end"]))
         if attribution is not None:
+            events.extend(row for row in segments if row.get("annotation_id") is not None)
+            events.sort(key=lambda row: row["start"])
             task_segments.extend(row for row in segments if row.get('annotation_id') is not None)
             task_segments.sort(key=lambda row: row['start'])
             deep_bounds = [(row['start'], row['end']) for row in task_segments if row['kind']=='deep_focus']
@@ -2170,6 +2262,7 @@ class Analyzer:
             timeline=dict(day_start_epoch=start, day_end_epoch=end,
                           active_span_start=min((left for left, _ in visible), default=start),
                           active_span_end=max((right for _, right in visible), default=start),
+                          events=events if attribution is not None else None,
                           segments=segments, task_segments=task_segments if attribution is not None else None, agent_pins=sorted(pins, key=lambda pin: pin["timestamp"]),
                           annotations=annotations),
             ai_sessions=ai_sessions(resolved_tasks),

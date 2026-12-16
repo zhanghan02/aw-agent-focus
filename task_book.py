@@ -22,6 +22,7 @@ from analyzer import (
 )
 
 from goal_windows import goals_for_steps
+from work_events import refine_operations
 from work_evidence import normalize, related, resolve
 
 CHAT = re.compile(
@@ -347,6 +348,19 @@ class Attribution:
             and safe(signal)
             and (not action or point.get("anchor") or (subject and normalize(subject) in normalize(title)))
         )
+        # Keep the more specific named thread when a frame only repeats
+        # the tail of that same objective under an abbreviated label.
+        if (
+            use_signal
+            and w.ai_task
+            and w.ai_task[0] == "ai"
+            and " / " in w.title
+            and len(signal) >= 4
+            and w.title.endswith(signal)
+            and action
+            and w.title.rsplit(" / ", 1)[-1] != signal
+        ):
+            use_signal = False
         if comm and (point.get("merged") or not any(re.search("沟通|联调|对接|会议", word) for word in hint)):
             use_signal = False
             point.clear()
@@ -621,10 +635,24 @@ class Attribution:
                     topics=point.get("topics", []),
                     context=point.get("context"),
                 )
+                if a in reviewed_starts or op in self.fix:
+                    row["boundary"] = True
                 local.append(row)
                 previous = row
                 if point and known and work and via != "人工纠正" and not point.get("contested"):
                     self.prior[current] = row
+        refine_operations(
+            local,
+            steps,
+            barriers,
+            reviewed_starts,
+            self.groups,
+            self.meta,
+            self.register,
+            links,
+            changes,
+            lambda w: CHAT.search(w.app) or CHAT.search(w.title),
+        )
         # A generic AI/terminal step bracketed by the same identified task is a
         # useful local fallback. Do not bridge breaks or manual boundaries.
         for j in range(1, len(local) - 1):
@@ -664,6 +692,32 @@ class Attribution:
                 or covers(barriers, prev["start"], current["end"])
             ):
                 changes.discard(i)
+        # Collapse a brief run of transient foreground changes into the
+        # transition between the two stable tasks. Keep every recorded second.
+        indices = {w.start: i for i, w in enumerate(steps)}
+        stable = None
+        for i, row in enumerate(local):
+            if row.get("boundary") or not row["work"] or not row["known"]:
+                stable = None
+                continue
+            if row["seconds"] < 1.5:
+                continue
+            if stable is not None and stable < i - 1:
+                prior = local[stable]
+                if row["start"] - prior["end"] <= SWITCH_GAP and not covers(
+                    barriers, prior["end"], row["start"]
+                ):
+                    chain = local[stable + 1 : i + 1]
+                    edges = {indices[r["start"]] for r in chain if r["start"] in indices}
+                    if changes.intersection(edges):
+                        changes.difference_update(edges)
+                        if prior["task"] != row["task"]:
+                            entry = i
+                            while entry > stable + 1 and local[entry - 1]["task"] == row["task"]:
+                                entry -= 1
+                            if local[entry]["start"] in indices:
+                                changes.add(indices[local[entry]["start"]])
+            stable = i
         return local
 
     def collect(self, local, interruptions, events, pauses, offline):
