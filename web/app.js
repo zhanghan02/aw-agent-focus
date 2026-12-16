@@ -1121,6 +1121,12 @@ function renderEvents(events) {
     if (e.other_seconds) steps.append(element("small", "", " 另计 " + elapsed(e.other_seconds)));
     panel.append(heading);
     const body = element("div", "event-body");
+    const alternative = state.day?.task_book?.comparison?.labels;
+    if (alternative) {
+      const matched = ops.filter(o => o.task === e.task).flatMap(o => alternative[o.id] || []);
+      const names = [...new Set(matched)];
+      if (names.length) body.append(element("div", "event-compare", "MineContext 对照　" + names.join(" · ")));
+    }
     if (e.other_seconds) {
       const side = e.side.map(s => (s.known ? s.title : appName(s.app || s.title) + " 待识别") + " " + elapsed(s.seconds));
       body.append(element("p", "", "期间另计 " + side.join("、") + "，未计入本事件。"));

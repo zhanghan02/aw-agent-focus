@@ -263,6 +263,7 @@
 .event-path { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .event-path small { color:var(--amber-ink); font-size:11px; margin-left:10px; }
 .event-body { padding:6px 18px 12px; font-size:11px; }
+.event-compare { padding:4px 0 8px; line-height:1.6; overflow-wrap:anywhere; color:var(--muted); border-bottom:1px solid var(--line); }
 .event-body p { color:var(--amber-ink); line-height:1.6; }
 .event-action { display:grid; grid-template-columns:85px 120px minmax(0,1fr) 100px 85px; gap:10px; padding:5px 0; color:var(--muted); overflow-wrap:anywhere; }
 .event-action span:last-child { text-align:right; }

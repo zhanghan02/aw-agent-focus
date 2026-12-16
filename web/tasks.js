@@ -244,7 +244,17 @@ const TaskBook = (() => {
       nav.append(control);
     }
     if (mode !== "Agent 回合") nav.append(search);
-    panel.replaceChildren(bar, stats, nav, list);
+    const compare = data.comparison;
+    const summary = [];
+    if (compare?.total) {
+      const pct = (n) => (100 * n / compare.total).toFixed(1) + "%";
+      summary.push(row(dim(
+        "共同前台时间 " + fmt(compare.total) +
+        " · 有工作主题的时间占比　文本 " + pct(compare.text) +
+        "　MineContext " + pct(compare.mine) + "　仅作对照，不代表准确率"
+      )));
+    }
+    panel.replaceChildren(bar, stats, ...summary, nav, list);
     if (data.unattributed)
       panel.append(element("p", "wb-foot", data.unattributed + " 次中断缺少直接前序任务，单独保留。"));
     draw();

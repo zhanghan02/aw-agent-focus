@@ -20,6 +20,7 @@ from analyzer import (
 from demo import build_demo_dataset
 from minecontext import Companion
 from task_book import Book
+from text_work import TextAnalysis
 from wechat_guard import read_focus_lock, write_focus_lock
 
 
@@ -39,6 +40,32 @@ def json_bytes(value, *, indent=None):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, indent=indent).encode("utf-8")
 
 
+def compare_seconds(primary, alternate, catalog=None):
+    # Work on the interval intersection, not IDs. A document change can
+    # divide one otherwise continuous foreground interval into two.
+    a = b = 0
+    total = first = second = 0
+    labels = {}
+    x = sorted(primary, key=lambda r: r["start"])
+    y = sorted(alternate, key=lambda r: r["start"])
+    while a < len(x) and b < len(y):
+        p, q = x[a], y[b]
+        if p["app"] == q["app"]:
+            elapsed = max(0, min(p["end"],q["end"]) - max(p["start"],q["start"]))
+            if elapsed and catalog is not None:
+                name = catalog.get(q["task"], {}).get("name") if q["known"] and q["work"] else None
+                group = labels.setdefault(p["id"], {})
+                title = name or ("疑似干扰" if q["kind"] == "distraction" else "待识别")
+                group[title] = group.get(title, 0) + elapsed
+            total += elapsed
+            first += elapsed if p["known"] and p["work"] else 0
+            second += elapsed if q["known"] and q["work"] else 0
+        a += int(p["end"] <= q["end"])
+        b += int(q["end"] <= p["end"])
+    return dict(total=round(total, 2), text=round(first, 2), mine=round(second, 2),
+                labels={k: sorted(v, key=v.get, reverse=True) for k,v in labels.items()})
+
+
 class Dashboard:
     def __init__(self, demo=False, aw_url=None, data_dir=None, extra_state_dir=None, integrate=True):
         self.mode = "demo" if demo else "live"
@@ -53,8 +80,23 @@ class Dashboard:
         self.demo = build_demo_dataset() if demo else None
         self.lock = RLock()
         self.book = None
-        if integrate:
-            self.book = Book() if demo else Book(primary, Companion())
+        self.comparison = None
+        if integrate and demo:
+            self.book = Book()
+        elif integrate:
+            primary.mkdir(exist_ok=True, parents=True)
+            analysis = TextAnalysis(primary)
+            self.book = Book(primary, text=analysis)
+            if analysis.comparison:
+                folder = primary / "comparison"
+                initial = not (folder / "tasks.sqlite3").exists()
+                self.comparison = Book(folder, Companion())
+                if initial:
+                    # Seed only a pre-migration ledger that actually contains visual signals.
+                    previous = self.book.read(str(date.today()))
+                    if previous and any("activity_context" in op.get("evidence", {}).get("roles", [])
+                                        for op in previous.get("ops", [])):
+                        self.book.db.backup(self.comparison.db)
 
     def maintain(self):
         # Maintain summaries even when the browser is closed.
@@ -64,14 +106,24 @@ class Dashboard:
         while True:
             try:
                 today = date.today()
-                self.day(str(today))
+                yesterday = str(today - timedelta(days=1))
+                analyzer = self.analyze([yesterday, str(today)])
+                self.report(analyzer, str(today), False)
                 if last != today:
-                    yesterday = str(today - timedelta(days=1))
-                    # Wait for the asynchronous bridge before sealing yesterday.
-                    self.day(yesterday)
-                    companion = self.book.mc
-                    if not companion or (yesterday in companion.days and not companion.pending):
+                    self.report(analyzer, yesterday, False)
+                    if not self.book.text.model.pending:
                         last = today
+                if self.comparison:
+                    other = self.comparison
+                    day = str(today)
+                    if day not in other.mc.days:
+                        other.mc.read(day)
+                        other.mc.queue.join()
+                    with other.lock:
+                        other.prune()
+                        if day in other.mc.days:
+                            session = other.session(day)
+                            session.finish(analyzer.day(day, session))
             except Exception as exc:
                 logging.warning('Task refresh unavailable (%s)', type(exc).__name__)
             time.sleep(120)
@@ -89,6 +141,11 @@ class Dashboard:
             result = analyzer.day(day, session)
             data = session.finish(result)
             if detail:
+                if self.comparison:
+                    with self.comparison.lock:
+                        alt = self.comparison.read(day)
+                        if alt and alt.get("ops"):
+                            data["comparison"] = compare_seconds(data["ops"], alt["ops"], self.comparison.history())
                 result['task_book'] = data
             return result
 
@@ -412,6 +469,7 @@ def main():
         return
     with DashboardServer((args.host, args.port), dashboard) as server:
         if dashboard.book and not args.demo:
+            dashboard.book.text.start()
             Thread(target=dashboard.maintain, daemon=True).start()
         print(f"Dashboard ({dashboard.mode}) at http://{args.host}:{server.server_port}", flush=True)
         try:

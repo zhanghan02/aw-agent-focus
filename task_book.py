@@ -117,10 +117,11 @@ def intervals(events, start, end):
 
 
 class Book:
-    def __init__(self, directory=None, companion=None, today=date.today):
+    def __init__(self, directory=None, companion=None, today=date.today, text=None):
         self.lock = RLock()
         self.today = today
         self.mc = companion
+        self.text = text
         if directory:
             directory.mkdir(exist_ok=True, parents=True)
         self.db = sqlite3.connect(
@@ -185,7 +186,7 @@ class Book:
         data["note"] = " · ".join(t["name"] for t in data["tasks"][:3])
         data.update(
             active=True,
-            connection=self.mc.status if self.mc else "本机规则",
+            connection=self.text.status(day) if self.text else self.mc.status if self.mc else "本机规则",
             catalog=meta,
         )
         return data
@@ -270,10 +271,12 @@ class Attribution:
         self.interruptions = set()
         self.used = []
         self.mc = book.mc
+        self.samples = book.text.samples(day) if book.text else []
+        self.labels = {}
         self.evidence = self.mc.read(day) if self.mc else []
         self.previous = {}
         previous = book.read(day)
-        if previous:
+        if previous and not book.text:
             self.previous = {r["id"]: r for r in previous["ops"] if r.get("topics")}
         self.groups = getattr(self.mc, "groups", {}).get(day, [])
         self.times = [r["at"] for r in self.evidence]
@@ -392,7 +395,7 @@ class Attribution:
         key = "goal:" + goal.casefold() + ":" + project.casefold()
         tid = fingerprint(key)
         matches = self.lookup[goal.casefold()]
-        if project == "未识别项目" and len(matches) == 1 and len(goal) >= 6 and tid not in self.meta:
+        if not self.book.text and project == "未识别项目" and len(matches) == 1 and len(goal) >= 6 and tid not in self.meta:
             return next(iter(matches)), "历史目标", True
         if use_signal and self.mc and tid not in self.prior:
             choices = []
@@ -468,6 +471,12 @@ class Attribution:
             suggestion = suggestions.get(i)
             if oid in self.fix:
                 tid, via, known = self.fix[oid], "人工纠正", True
+            elif w.start in self.labels:
+                topic, hits = self.labels[w.start]
+                tid = self.register("document:" + w.app.casefold() + ":" + normalize(topic),
+                                    topic, "未识别项目")
+                via, known = "前台文档标题", True
+                point = dict(merged=False, roles=["document"], hits=hits, topics=[topic])
             elif suggestion and safe(suggestion["goal"]):
                 point = dict(
                     goal=suggestion["goal"],
@@ -653,6 +662,9 @@ class Attribution:
             changes,
             lambda w: CHAT.search(w.app) or CHAT.search(w.title),
         )
+        if self.book.text:
+            from text_work import correlate
+            correlate(self, local, steps, barriers, reviewed_starts, links, changes)
         # A generic AI/terminal step bracketed by the same identified task is a
         # useful local fallback. Do not bridge breaks or manual boundaries.
         for j in range(1, len(local) - 1):

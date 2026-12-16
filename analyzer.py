@@ -1955,6 +1955,9 @@ class Analyzer:
             steps = [step for step in detailed if step.duration > 0]
             if attribution is not None and feed["web"]:
                 steps = clean_windows(steps)
+            if attribution is not None and attribution.samples:
+                from text_work import prepare
+                steps = prepare(attribution, steps, barriers)
             chat = work_chat_windows(steps, chat_starts)
             local_routes, links, changes = task_routes(steps, feed_name, barriers, feed['agent'], self.thread_index, reviews, chat)
             routes.extend(local_routes)
