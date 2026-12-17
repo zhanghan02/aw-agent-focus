@@ -101,28 +101,45 @@
       </section>
     </div>
 
-    <section class="card spectrum-card">
-      <div class="card-head">
-        <h2>全天工作轨迹 <span class="heading-sub">· 切换密度波形 · Agent 执行泳道</span></h2>
-        <div class="key"><span class="card-meta" id="timeline-range"></span>
-          <button type="button" class="rule-btn" id="timeline-mode" hidden>查看窗口</button></div>
+    <section class="spectrum-card" aria-label="全天工作轨迹">
+      <div id="timeline" tabindex="-1">
+        <header>
+        <div class="track-brand group"><svg viewBox="0 0 36 36" aria-hidden="true"><g stroke-width="3" stroke-linecap="round"><path stroke="#156fa2" d="M3 19V23 M9 11V28 M15 5V24"/><path stroke="#129b92" d="M21 13V31 M27 9V25 M33 15V19"/></g></svg><h1>全天工作轨迹</h1><time id="track-date"></time></div>
+        <nav><button id="peak"><svg viewBox="0 0 20 20"><path d="M1 11h4l2-7 4 13 3-10 1.5 4H19"/></svg>切换最密</button><button id="parallel"><svg viewBox="0 0 20 20"><path d="M2 5h10m-6 5h12M3 15h12"/><circle cx="14" cy="5" r="1.5"/><circle cx="4" cy="10" r="1.5"/><circle cx="16.5" cy="15" r="1.5"/></svg>AI 并行</button><button id="latest"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="M10 5v5l3 2"/></svg>最近 30 分钟</button></nav>
+        </header>
+        <article>
+        <div class="section">
+         <div class="numbers group"><div class="num"><span id="switches">0</span><small>次窗口切换</small></div><div class="num aiNum"><span id="aiCount">0</span><small>个 AI 回合</small></div></div>
+         <div id="trail"></div><div class="controls group"><span id="range"></span><div class="scale" role="group" aria-label="时间范围"><button data-size="0">全天</button><button data-size="3600">1 小时</button><button data-size="900">15 分钟</button><button data-size="240">4 分钟</button></div></div>
+        </div>
+        <div class="track-empty" id="track-empty" hidden>当天暂无活跃时段</div>
+        <div id="stage"><canvas id="plot" tabindex="0" aria-label="工作轨迹。点波峰或光谱展开，拖选放大。方向键逐条查看，Esc 返回。"></canvas><div id="tip" role="tooltip"></div></div>
+        <div class="row"><div class="legend"><button data-cat="work"><i style="background:#158e80"></i>工作</button><button data-cat="distraction"><i style="background:#ed755b"></i>疑似干扰</button><button data-cat="other"><i style="background:#99a9b2"></i>其他</button>
+        <span class="symbols"><b>▲</b> 提交　 <b>●</b> 完成　 <b>◆</b> 阻塞</span></div>
+        <div class="group track-tools"><button id="timeline-mode" type="button">查看任务</button><button id="spread"><svg viewBox="0 0 18 18"><path d="M2 4h8m-4 5h10M2 14h5m4 0h5"/></svg><span>按应用展开</span></button></div></div>
+        <div class="read">
+        <div class="col first"><div id="clock"></div><div id="density" class="sub"></div></div>
+        <div class="col middle"><div id="task"></div><div id="record" class="sub"></div></div>
+        <div class="col last"><div id="aiTitle"></div><div id="agent" class="sub"></div></div>
+        <div class="group step"><button id="prev" aria-label="上条前台记录"><svg viewBox="0 0 18 18"><path d="m11 3-6 6 6 6"/></svg></button><button id="next" aria-label="下条前台记录"><svg viewBox="0 0 18 18"><path d="m7 3 6 6-6 6"/></svg></button></div>
+        </div></article>
+        <footer><div class="hints"><button id="track-pick" aria-expanded="false" type="button">查看阶段</button><button id="track-note" aria-expanded="false" type="button">线下标记</button><span>点波峰或光谱展开 · 拖选放大</span><span>点图例或应用名聚焦</span><span><kbd>Esc</kbd> 逐级返回</span></div><button id="info">数据说明 <svg viewBox="0 0 18 18"><circle cx="9" cy="9" r="7"/><path d="M9 8v4M9 5.3v.4"/></svg></button></footer>
+
+        <dialog id="help"><button id="close">关闭</button><h2>数据说明</h2>
+        <p>轨迹按当天的前台操作和 Agent 生命周期记录生成。窗口模式按实际窗口切换计数，任务模式按工作目标切换计数。同一窗口可包含多段工作。红色仅代表疑似干扰，不能据此认定分心。</p>
+        <p>折线统计指针之前一段时间的切换数。<span id="switch-estimate"></span>全天看近 4 分钟，30 分钟内看近 30 秒，90 秒内看近 5 秒。填色只表现折线轮廓。上方总计按选定范围统计。点图例或左侧应用名称可聚焦查看切入次数，浅灰色保留全部切换作对照，再点一次恢复。</p>
+        <p>光谱留白代表没有采样，极短片段在全天视图按像素合并。AI 回合按时间重叠分行，空心三角为结束未知。点一个回合，查看提交前后和结束后的前台活动。按应用展开时，标签旁的时间为可见范围内的前台累计。s 为秒，m 为分钟。最近 30 分钟以最后一条前台记录为终点。</p>
+        </dialog>
       </div>
-      <div class="key" id="goal-key"></div>
-      <div class="spectrum-key">
-        <div id="spectrum-legend" class="key"></div>
-        <div class="key"><span class="prompt">▲ 提交思考</span><span class="turn">● 回合完成</span><span class="permission">◆ 权限阻塞</span></div>
-      </div>
-      <div class="timeline-scroll">
-        <div id="timeline" tabindex="-1"></div>
-      </div>
+      <div class="key" id="goal-key" hidden></div>
+      <div id="segment-popover" class="popover" hidden></div>
+      <div id="annotations" class="annotations" aria-label="线下标记" hidden></div>
       <section id="event-panel" hidden aria-label="阶段明细">
         <div class="event-head"><strong>工作阶段</strong><span>按实际前台时间累计，斜纹部分另计</span>
           <label><input id="brief-events" type="checkbox"> 包含不足 10 秒的片段</label>
         </div>
         <div id="event-list"></div>
       </section>
-      <div id="segment-popover" class="popover" hidden></div>
-      <div id="annotations" class="annotations" aria-label="线下标记" hidden></div>
     </section>
 
     <div class="grid details">

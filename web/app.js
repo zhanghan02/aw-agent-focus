@@ -1061,72 +1061,1243 @@ function openSegment(segment, selected, description) {
   submit.focus({ preventScroll: true });
 }
 
-function pinType(pin) {
-  if (pin.phase === "thinking_start") return ["▲", "prompt", "提交思考"];
-  if (pin.phase === "blocked_waiting") return ["◆", "permission", "权限阻塞"];
-  return ["●", "turn", "回合完成"];
+// Keep the timeline in local-day seconds. Positions come from foreground intervals,
+// never from the elapsed span of a resumed task or a background agent.
+// Older servers expose a count per merged segment. Put those switches on
+// recorded operation boundaries, preferring actual changes of foreground app.
+function legacySwitchTimes(windows, ops) {
+  const times = [];
+  let i = 0;
+  for (const window of windows) {
+    if (!window.switches) continue;
+    while (i < ops.length && ops[i].start < window.start) i++;
+    const primary = [],
+      extra = [];
+    for (let j = i; j < ops.length && ops[j].start < window.end; j++) {
+      const op = ops[j];
+      const prior = ops[j - 1];
+      const changed = prior && op.start - prior.end <= 15 && (op.start === window.start || op.app !== prior.app);
+      (changed ? primary : extra).push(op.start);
+    }
+    const points = primary.concat(extra);
+    for (let k = 0; k < window.switches; k++) times.push(points[k] ?? window.start);
+  }
+  return times.sort((a, b) => a - b);
 }
 
-function waveSamples(segments, hourly, start, end) {
-  const count = cap(Math.ceil((end - start) / 240), 12, 120);
-  const step = (end - start) / count;
-  const byHour = new Map(hourly.map(row => [Number(row.hour), row]));
-  const samples = Array.from({ length: count }, (_, index) => {
-    const mid = start + (index + .5) * step;
-    return { x: (index + .5) / count * 1000, rate: 0,
-      warning: byHour.get(new Date(mid * 1000).getHours())?.oom_warning, burst: false };
-  });
-  for (const segment of segments) {
-    const first = Math.max(start, segment.start);
-    const last = Math.min(end, segment.end);
-    if (last <= first || !segment.switches) continue;
-    const firstBin = Math.floor((first - start) / step);
-    if (segment.switches === 1) {
-      samples[firstBin].rate += 240 / step;
-      continue;
+function trajectoryData(day, goals) {
+  const data = day.timeline,
+    book = day.task_book,
+    epoch = data.day_start_epoch;
+  const tasks = book?.catalog || {};
+  const windows = data.segments;
+  const ops = book?.ops?.length ? book.ops : windows;
+  // Canvas tuples: start, end, app, task ID, class, label, operation ID, detail.
+  const events = [];
+  let w = 0;
+  for (const o of ops) {
+    if (o.end <= o.start) continue;
+    while (w < windows.length && windows[w].end <= o.start) w++;
+    const source = windows[w];
+    const raw = source && source.start < o.end && source.app === o.app ? source : null;
+    const title = o.known ? tasks[o.task]?.name : raw?.title;
+    const app = displayApp(appName(o.app || "其他"));
+    const kind =
+      o.kind === "distraction" || o.kind === "distraction_glance"
+        ? "distraction"
+        : o.work || ["deep_focus", "focused_work", "co_work"].includes(o.kind)
+          ? "work"
+          : "other";
+    const label = activityLabel({
+      app: o.app,
+      title,
+      known: o.known,
+      kind: kind === "distraction" ? "distraction_glance" : o.kind,
+    });
+    const name = label.startsWith(app + " · ") ? label.slice(app.length + 3) : label === app ? "" : label;
+    const detail = raw || {
+      start: o.start,
+      end: o.end,
+      kind: o.kind,
+      app: o.app,
+      title: "",
+      start_label: new Date(o.start * 1000).toTimeString().slice(0, 8),
+      end_label: new Date(o.end * 1000).toTimeString().slice(0, 8),
+      duration_seconds: o.end - o.start,
+    };
+    events.push([o.start - epoch, o.end - epoch, app, o.task, kind, name, o.id, detail]);
+  }
+  if (book?.ops?.length)
+    for (const z of windows) {
+      if (z.annotation_id != null)
+        events.push([z.start - epoch, z.end - epoch, "线下标记", null, "other", z.title, null, z]);
     }
-    const lastBin = Math.min(count - 1, Math.ceil((last - start) / step) - 1);
-    for (let index = firstBin; index <= lastBin; index++) {
-      const overlap = Math.min(last, start + (index + 1) * step) - Math.max(first, start + index * step);
-      if (overlap <= 0) continue;
-      samples[index].rate += segment.switches * overlap / (segment.end - segment.start) * 240 / step;
-      if (segment.kind === "thrashing_burst") samples[index].burst = true;
+  events.sort((a, b) => a[0] - b[0]);
+  const times = goals
+    ? data.task_segments.filter((s) => s.switches).map((s) => s.start - epoch)
+    : (data.window_switch_times || legacySwitchTimes(windows, ops)).map((t) => t - epoch);
+  const ai = (book?.rounds || [])
+    .map((turn) => ({
+      s: turn.start - epoch,
+      e: turn.end == null ? null : turn.end - epoch,
+      app: turn.agent,
+      t: turn.task,
+      status: turn.phase,
+      continued: turn.continued,
+    }))
+    .sort((a, b) => a.s - b.s);
+  if (!book)
+    for (const pin of data.agent_pins) {
+      ai.push({ s: pin.timestamp - epoch, e: null, app: pin.agent, status: pin.phase, single: true });
+    }
+  return { times, events, ai, tasks, length: data.day_end_epoch - epoch };
+}
+
+function mountTrajectory(day, goals, previous, select) {
+  const D = trajectoryData(day, goals);
+  const darkMode = document.documentElement.dataset.theme === "dark";
+  const root = document.getElementById("timeline");
+  const controller = new AbortController();
+  const opts = { signal: controller.signal };
+  const startTime = Math.min(D.events[0]?.[0] ?? Infinity, D.ai[0]?.s ?? Infinity, D.times[0] ?? Infinity);
+  const lastTime = Math.max(D.events.at(-1)?.[1] || 0, ...D.ai.map((a) => a.e || a.s), D.times.at(-1) || 0);
+  const empty = !Number.isFinite(startTime);
+  const extentStart = empty ? 0 : Math.max(0, Math.floor(startTime / 900) * 900);
+  const extentEnd = empty
+    ? D.length
+    : Math.min(D.length, Math.max(extentStart + 900, Math.ceil(lastTime / 900) * 900));
+  const restoreView = previous?.date === day.date ? previous : null;
+  const titleOf = (z) => [z[2], z[5]].filter(Boolean).join(" · ");
+  function hint(title, detail) {
+    $("tip").textContent = title;
+    if (detail) {
+      const line = document.createElement("span");
+      line.textContent = detail;
+      $("tip").append(line);
     }
   }
-  return samples;
-}
-
-function timelineWave(samples) {
-  const svg = svgChart(1000, 58, "活跃跨度内每 4 分钟的切换密度");
-  svg.setAttribute("preserveAspectRatio", "none");
-  const defs = graphic("defs", {});
-  const fill = svgGradient(defs, "wave-fill", [["var(--cyan)", .5], ["var(--cyan)", .01]], true);
-  const warm = svgGradient(defs, "wave-hot", [["var(--rose)", .64], ["var(--amber)", .04]], true);
-  const clip = graphic("clipPath", { id: "wave-warm-regions" });
-  const bin = 1000 / samples.length;
-  const max = peak(samples.map(sample => sample.rate));
-  const points = samples.map(sample => ({ x: sample.x, y: 53 - sample.rate / max * 44 }));
-  points.unshift({ x: 0, y: points[0].y });
-  points.push({ x: 1000, y: points.at(-1).y });
-  samples.forEach((sample, index) => {
-    if (sample.warning || sample.burst && sample.rate >= 4) {
-      clip.append(graphic("rect", { x: index * bin, y: 0, width: bin + .1, height: 58 }));
-    }
+  let period = 240,
+    maxValue = 36,
+    ticks = 10;
+  const C = $("plot"),
+    g = C.getContext("2d"),
+    O = D.events,
+    T = D.times,
+    A = D.ai,
+    st = O.map((z) => z[0]),
+    toEvent = new Map(O.map((z) => [z[0], z])),
+    begin = extentStart,
+    end = extentEnd,
+    mi = Math.min,
+    ma = Math.max,
+    clip = (x, l = 0, r = 1) => mi(r, ma(l, x)),
+    mix = (x, y, t) => x + (y - x) * t,
+    pad = (t) => String(Math.floor(t)).padStart(2, "0"),
+    tm = (t, ss = false) => pad(t / 3600) + ":" + pad((t / 60) % 60) + (ss ? ":" + pad(t % 60) : ""),
+    range = (l, r, s = r - l < 3600) => tm(l, s) + " – " + tm(r, s),
+    dur = elapsed,
+    task = (t) => D.tasks[t]?.name || "任务未明确",
+    cat = { work: "工作", distraction: "疑似干扰", other: "其他" },
+    ink = darkMode ? "#d8e6f7" : "#17334a",
+    gray = darkMode ? "#aec3da" : "#607888",
+    blue = darkMode ? "#62bffa" : "#1267b0",
+    violet = darkMode ? "#bc9bf5" : "#7352b2",
+    stripe = { work: "#209583", distraction: "#ef7358", other: "#a4b3bb" },
+    dark = { work: "#08675e", distraction: "#ae3927", other: "#567080" },
+    reduce = matchMedia("(prefers-reduced-motion:reduce)"),
+    lb = (a, t) => {
+      let i = 0,
+        j = a.length;
+      while (i < j) {
+        let m = (i + j) >> 1;
+        if (a[m] < t) i = m + 1;
+        else j = m;
+      }
+      return i;
+    },
+    index = (t) => lb(st, t + 0.00001) - 1,
+    at = (t) => {
+      let z = O[index(t)];
+      return z && z[1] > t ? z : null;
+    },
+    density = (t, times = T) => lb(times, t + 0.00001) - lb(times, t - period + 0.00001),
+    maxT = T.reduce((a, b) => (density(a) >= density(b) ? a : b), T[0] ?? begin),
+    lanes = [],
+    active = (t) => A.filter((a) => a.s <= t && t < a.e),
+    busy = A.length ? A.reduce((a, b) => (active(a.s).length >= active(b.s).length ? a : b)) : null;
+  A.forEach((a, i) => {
+    let row = lanes.findIndex((t) => t <= a.s);
+    a.row = row < 0 ? lanes.length : row;
+    lanes[a.row] = a.e || a.s + 20;
+    a.id = i;
   });
-  defs.append(clip);
-  const path = area(points, 58), line = spline(points);
-  svg.append(defs,
-    graphic("path", { d: "M 0 15 H 1000 M 0 35 H 1000 M 0 54 H 1000", class: "wave-grid" }),
-    graphic("path", { d: path, fill }), graphic("path", { d: line, class: "wave-line" }),
-    graphic("path", { d: path, fill: warm, "clip-path": "url(#wave-warm-regions)" }),
-    graphic("path", { d: line, class: "wave-line warm-line", "clip-path": "url(#wave-warm-regions)" }));
-  return svg;
+  const init = () => ({
+    l: begin,
+    r: end,
+    open: false,
+    cat: null,
+    app: null,
+    ai: null,
+    mark: O.length ? (O.at(-1)[0] + O.at(-1)[1]) / 2 : (A.at(-1)?.s ?? begin),
+  });
+
+  function unit(d) {
+    return d <= 90 ? 5 : d <= 1800 ? 30 : 240;
+  }
+  function useUnit(d) {
+    period = unit(d);
+    let max = density(S.l);
+    for (let i = lb(T, S.l); i < lb(T, S.r); i++) max = ma(max, density(T[i]));
+    ticks = max > 21 ? 10 : max > 12 ? 5 : max > 7 ? 3 : max > 3 ? 2 : 1;
+    maxValue = ma(max * 1.09, ticks * 3.2, 4);
+  }
+  function binName() {
+    return period === 240 ? "4 分钟" : period + " 秒";
+  }
+  function shortName() {
+    return period === 240 ? "4 分" : period + " 秒";
+  }
+  let S = init(),
+    history = [],
+    l = begin,
+    r = end,
+    mark = S.mark,
+    open = 0,
+    W,
+    H,
+    x0,
+    x1,
+    y0,
+    y1,
+    bh,
+    topY,
+    bandY,
+    aiY,
+    dy,
+    tiny,
+    rows = [],
+    activeT = T,
+    emphasis = 1,
+    rowIndex = new Map(),
+    aiRows = [],
+    hitPeaks = [],
+    drag = null,
+    hot = null,
+    pending = 0,
+    moving = 0,
+    base = document.createElement("canvas"),
+    baseCtx = base.getContext("2d"),
+    rawDots = [];
+  const X = (t) => x0 + ((x1 - x0) * (t - l)) / (r - l),
+    time = (x) => l + clip((x - x0) / (x1 - x0)) * (r - l),
+    line = (a, b, c, d, col, w = 1) => {
+      g.strokeStyle = col;
+      g.lineWidth = w;
+      g.beginPath();
+      g.moveTo(a, b);
+      g.lineTo(c, d);
+      g.stroke();
+    },
+    box = (a, b, w, h, c, rd = 0) => {
+      g.fillStyle = c;
+      if (rd) {
+        g.beginPath();
+        g.roundRect(a, b, ma(0.1, w), ma(0.1, h), rd);
+        g.fill();
+      } else g.fillRect(a, b, w, h);
+    },
+    dot = (a, b, n, c) => {
+      g.fillStyle = c;
+      g.beginPath();
+      g.arc(a, b, n, 0, 7);
+      g.fill();
+    },
+    font = (size, bold = 400) => {
+      g.font = bold + " " + size + 'px "Segoe UI Variable","Segoe UI","Microsoft YaHei",sans-serif';
+    },
+    write = (s, x, y, c = gray, size = 12, align = "left", wt = 400) => {
+      font(size, wt);
+      g.textAlign = align;
+      g.textBaseline = "middle";
+      g.fillStyle = c;
+      g.fillText(s, x, y);
+    },
+    field = (x, y, x2, y2) => {
+      g.save();
+      g.beginPath();
+      g.rect(x, y, ma(0, x2 - x), ma(0, y2 - y));
+      g.clip();
+    },
+    gradient = (a, b, c, d, v) => {
+      let h = g.createLinearGradient(a, b, c, d);
+      v.forEach(([s, k]) => h.addColorStop(s, k));
+      return h;
+    };
+  function relevant(z, q = S) {
+    return z && (!q.cat || z[4] === q.cat) && (!q.app || z[2] === q.app);
+  }
+  function matching(q) {
+    return q.cat || q.app ? T.filter((t) => relevant(toEvent.get(t) || at(t + 0.001), q)) : T;
+  }
+  let rowStats = new Map(),
+    pop = 0,
+    solo = -1,
+    grain;
+  function setup() {
+    useUnit(S.r - S.l);
+    let t = new Map();
+    for (let z of O) if (z[1] > S.l && z[0] < S.r) t.set(z[2], (t.get(z[2]) || 0) + mi(S.r, z[1]) - ma(S.l, z[0]));
+    rowStats = t;
+    rows = [...t.keys()].sort((a, b) => t.get(b) - t.get(a));
+    if (rows.length > 7) {
+      rows = rows.slice(0, 6);
+      if (S.app && !rows.includes(S.app)) rows[5] = S.app;
+      rows.push("其余应用");
+    }
+    if (!rows.length) rows = ["无记录"];
+    rowIndex = new Map(rows.map((a, i) => [a, i]));
+    aiRows = A.filter((a) => a.s < S.r && (a.e ?? a.s) >= S.l);
+    activeT = matching(S);
+  }
+  function bounds() {
+    W = C.clientWidth;
+    tiny = W < 690;
+    x0 = tiny ? 64 : 116;
+    x1 = W - (tiny ? 9 : 24);
+    bh = tiny ? 23 : clip(Math.round(window.innerHeight / 32), 22, 30);
+    H = Math.round(clip(window.innerHeight - (W > 820 ? (window.innerHeight <= 900 ? 307 : 393) : 371), 385, 635));
+    if (tiny) H = clip(H, 345, 455);
+    H = ma(
+      H,
+      271 + (S.open ? bh * rows.length : 15) - (tiny ? 57 : 0) + ma(0, ...aiRows.map((a) => a.row - 1)) * 20,
+    );
+    C.style.height = H + "px";
+    let d = clip(devicePixelRatio, 1.5, 2.5);
+    C.width = base.width = Math.ceil(W * d);
+    C.height = base.height = Math.ceil(H * d);
+    g.setTransform(C.width / W, 0, 0, C.height / H, 0, 0);
+  }
+  function geometry() {
+    dy = tiny ? 18 : 20;
+    let n = ma(
+      1,
+      aiRows.reduce((p, a) => ma(p, a.row + 1), 0),
+    );
+    aiY = H - 20 - (n - 1) * dy;
+    let bandH = mix(38, bh * rows.length, open);
+    bandY = aiY - 32 - bandH;
+    y1 = bandY - 42;
+    y0 = 41;
+    topY = y1 + 19;
+  }
+  const y = (v) => y1 - ((y1 - y0) * v) / maxValue;
+  function grid() {
+    let tick =
+      [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600].find(
+        (v) => (r - l) / v < (x1 - x0) / (tiny ? 59 : 68),
+      ) || 21600;
+    let s = tick < 60;
+    for (let j = Math.ceil(l / tick); j * tick <= r; j++) {
+      let xx = X(j * tick);
+      line(xx, y0 - 13, xx, y1, darkMode ? "#b6dcff16" : "#253c6211");
+      line(xx, bandY - 5, xx, H - 7, darkMode ? "#b6dcff16" : "#314a6712");
+      line(xx, y1 + 1, xx, y1 + 6, "#9bafbc");
+      write(tm(tick * j, s), clip(xx, x0 + 6, x1 - 12), topY, gray, tiny ? 10 : 12, "center");
+    }
+    for (let n = 0; n < maxValue; n += ticks) {
+      let yy = y(n);
+      g.setLineDash(n ? [2, 4] : []);
+      line(x0, yy, x1, yy, n ? (darkMode ? "#93c4ef32" : "#56799735") : darkMode ? "#425972" : "#a8bece");
+      g.setLineDash([]);
+      if (!tiny) write(n, x1 + 7, yy, gray, 11);
+    }
+    let name = S.cat ? cat[S.cat] : S.app || (goals ? "任务切换" : "窗口切换");
+    write(
+      tiny && name.length > 8 ? name.slice(0, 7) + "…" : name,
+      tiny ? 1 : 6,
+      y0 + 22,
+      ink,
+      tiny ? 11 : 13,
+      "left",
+      600,
+    );
+    write("次 / " + shortName(), tiny ? 1 : 6, y0 + 43, gray, tiny ? 10 : 12);
+    if (tiny) write("0", x0 - 5, y1, gray, 10, "right");
+  }
+  function series(ts) {
+    let interval = ma(0.1, (r - l) / mi(1200, ma(330, (x1 - x0) / 3.5))),
+      v = [];
+    for (let i = Math.floor(l / interval) - 1; i <= Math.ceil(r / interval) + 1; i++) {
+      let t = i * interval,
+        lim = t + interval / 2;
+      let a = lb(ts, t - interval / 2),
+        b = lb(ts, lim);
+      let n = density(t, ts);
+      for (let k = a; k < b; k++) {
+        let nn = density(ts[k], ts);
+        if (nn > n) {
+          n = nn;
+          t = ts[k];
+        }
+      }
+      v.push([X(t), n, t]);
+    }
+    return v;
+  }
+  function trace(data, h = 1) {
+    let path = new Path2D();
+    path.moveTo(data[0][0], y(data[0][1] * h));
+    for (let i = 1; i < data.length; i++) {
+      let [a, b] = data[i - 1],
+        [c, d] = data[i];
+      let z = (c - a) * 0.34;
+      path.bezierCurveTo(a + z, y(b * h), c - z, y(d * h), c, y(d * h));
+    }
+    return path;
+  }
+  function fillTrace(p, col) {
+    let a = new Path2D(p);
+    a.lineTo(x1 + 10, y1);
+    a.lineTo(x0 - 10, y1);
+    a.closePath();
+    g.fillStyle = col;
+    g.fill(a);
+    return a;
+  }
+  function wave() {
+    let raw = series(T),
+      v = raw;
+    field(x0, y0 - 5, x1, y1);
+    if (S.cat || S.app || emphasis < 1) {
+      let p = trace(raw);
+      fillTrace(p, darkMode ? "#516a8785" : "#d5e2ec85");
+      g.strokeStyle = "#aec3d5";
+      g.lineWidth = 1;
+      g.stroke(p);
+      v = raw.map(([x, n, t]) => [x, mix(n, density(t, activeT), emphasis), t]);
+    }
+    let p = trace(v);
+    rawDots = v;
+    let red = S.cat === "distraction",
+      colors = red
+        ? ["#751b2b", "#be3c35", "#ef7b53", "#f7b68b", "#fff3df"]
+        : darkMode
+          ? ["#49bade", "#238cbd", "#12648d", "#146767", "#102c40"]
+          : ["#072952", "#103f82", "#1479ab", "#47b6ae", "#e1efe0"];
+    let fade = gradient(
+      0,
+      y0,
+      0,
+      y1,
+      colors.map((c, i) => [i / 4, c]),
+    );
+    let filling = fillTrace(p, fade);
+    g.save();
+    g.clip(filling);
+    let w = ma(1, (x1 - x0) / 670);
+    const lines = window.innerWidth < 700 ? 15 : 31;
+    for (let i = 1; i <= lines; i++) {
+      let m = 1 - i / (lines + 1);
+      g.save();
+      g.translate(0, y1 * (1 - m));
+      g.scale(1, m);
+      g.strokeStyle = i % 5 ? "#ffffff42" : "#ffffff9c";
+      g.lineWidth = i % 5 ? 0.62 : 0.96;
+      g.stroke(p);
+      g.restore();
+    }
+    let sheen = gradient(x0, 0, x1, 0, [
+      [0, "#27409f1c"],
+      [0.27, "#29c6b427"],
+      [0.48, "#3624943b"],
+      [0.74, "#2cc4ba17"],
+      [1, "#142e8424"],
+    ]);
+    box(x0, y0, x1 - x0, y1 - y0, sheen);
+    if (!grain) {
+      const n = document.createElement("canvas");
+      n.width = 193;
+      n.height = 139;
+      const b = n.getContext("2d"),
+        d = b.createImageData(193, 139);
+      let seed = 4207;
+      for (let i = 0; i < d.data.length; i += 4) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        let c = seed >>> 31 ? 255 : 0;
+        d.data[i] = d.data[i + 1] = d.data[i + 2] = c;
+        d.data[i + 3] = (seed >>> 21) & 31;
+      }
+      b.putImageData(d, 0, 0);
+      grain = g.createPattern(n, "repeat");
+    }
+    box(x0, y0, x1 - x0, y1 - y0, grain);
+
+    for (let x = x0; x < x1; x += w * 2.3) line(x, y0, x, y1, "#ffffff16", 0.62);
+    g.restore();
+    g.strokeStyle = red ? "#be4430" : darkMode ? "#71ddf5" : "#125a9a";
+    g.lineJoin = "round";
+    g.lineWidth = 1.55;
+    g.stroke(p);
+    g.restore();
+    let picks = v
+      .filter(
+        ([x, n], i) =>
+          x > x0 + 8 &&
+          x < x1 - 8 &&
+          i > 0 &&
+          i < v.length - 1 &&
+          n >= v[i - 1][1] &&
+          n > v[i + 1][1] &&
+          n >= maxValue * 0.21,
+      )
+      .sort((a, b) => b[1] - a[1]);
+    hitPeaks = [];
+    for (let pt of picks) {
+      if (hitPeaks.length >= (tiny ? 1 : 3)) break;
+      if (hitPeaks.some((other) => Math.abs(other[0] - pt[0]) < (x1 - x0) * 0.22 + 20)) continue;
+      let [xx, n, t] = pt,
+        yy = y(n);
+      hitPeaks.push(pt);
+      dot(xx, yy, 4.8, "white");
+      dot(xx, yy, 3, red ? "#da5238" : blue);
+    }
+  }
+  function bandPos(z) {
+    let i = rowIndex.get(z[2]) ?? rows.length - 1;
+    return bandY + mix(19, bh * (i + 0.5), open);
+  }
+  function bands() {
+    let labelX = tiny ? 0 : 6;
+    if (open < 0.82) {
+      g.globalAlpha = 1 - open;
+      write(goals ? "任务光谱" : "窗口光谱", labelX, bandY + 18, ink, tiny ? 11 : 13, "left", 600);
+      g.globalAlpha = 1;
+    }
+    if (open > 0.1) {
+      g.globalAlpha = open;
+      rows.forEach((name, i) => {
+        let cy = bandY + bh * (i + 0.5);
+        if (solo === i && pop > 0) {
+          g.globalAlpha = pop;
+          box(0, cy - bh / 2 + 1, x1, bh - 2, darkMode ? "#254762" : "#e5eff9", 6);
+          g.globalAlpha = open;
+        }
+        let nameShort = name.length > (tiny ? 8 : 12) ? name.slice(0, tiny ? 7 : 11) + "…" : name;
+        write(
+          nameShort,
+          labelX,
+          cy,
+          name === S.app ? blue : ink,
+          tiny ? 10 : 12,
+          "left",
+          S.app === name ? 650 : 500,
+        );
+        if (!tiny && nameShort.length < 9 && rowStats.has(name)) {
+          let len = rowStats.get(name),
+            str = len < 60 ? len.toFixed(0) + "s" : (len / 60).toFixed(1) + "m";
+          if (g.measureText(nameShort).width + 33 < x0 - labelX) write(str, x0 - 8, cy, gray, 10, "right");
+        }
+        line(x0, cy + bh * 0.5, x1, cy + bh * 0.5, darkMode ? "#2b3f56" : "#e7edef");
+      });
+      g.globalAlpha = 1;
+    }
+    field(x0, bandY - 2, x1, aiY - 13);
+    const flat = open < 0.02,
+      cap = flat ? 1.45 : 0.8;
+    if (flat) box(x0, bandY + 1, x1 - x0, 36, darkMode ? "#233447" : "#eff3f5", 5);
+    let items = [];
+    for (let i = ma(0, index(l)); i < O.length && O[i][0] < r; i++) {
+      let z = O[i],
+        a = ma(x0, X(z[0])),
+        b = mi(x1, X(z[1]));
+      if (b <= a) continue;
+      let cy = bandPos(z),
+        kind = z[4],
+        h =
+          mix(kind === "distraction" ? 36 : kind === "work" ? 29 : 21, bh - 8, open) *
+          (1 - (z[2] !== rows[solo] ? pop * 0.83 : 0)),
+        w = b - a;
+      items.push({ z, a, b, w, cy, h, kind });
+    }
+    for (let pass = 0; pass < 2; pass++)
+      for (let { z, a, b, w, cy, h, kind } of items) {
+        let ok = relevant(z);
+        if ((ok && kind === "distraction" ? 1 : 0) !== pass) continue;
+        let c = goals && kind === "work" && z[3] ? taskColor(z[3]) : stripe[kind],
+          wide = ma(kind === "distraction" ? cap : 0.68, w - (w > 7 ? 0.9 : 0));
+        const yy = cy - h / 2;
+        if (!ok) g.globalAlpha = 0.21;
+        if (w < 5) {
+          g.fillStyle = c;
+          g.fillRect(a, yy, wide, h);
+        } else {
+          let pastel = open > 0.6 && w > 17;
+          box(
+            a,
+            yy,
+            wide,
+            h,
+            pastel ? { work: "#bde7dc", distraction: "#ffccbc", other: "#d5e0e5" }[kind] : c,
+            mi(4, w / 5),
+          );
+          if (pastel && h > 12) box(a, yy, 2.5, h, c, 1.2);
+          let name = open > 0.6 || goals ? z[5] || z[2] : z[2];
+          font(11, 550);
+          if (h > 12 && w > g.measureText(name).width + 14)
+            write(name, (a + b) / 2, cy, pastel ? dark[kind] : "#fff", 11, "center", 550);
+        }
+        g.globalAlpha = 1;
+      }
+    g.restore();
+  }
+  function symbol(x, b, k, c) {
+    g.beginPath();
+    g.fillStyle = c;
+    if (k === "start") {
+      g.moveTo(x, b - 5);
+      g.lineTo(x - 4.7, b + 3.5);
+      g.lineTo(x + 4.7, b + 3.5);
+      g.closePath();
+    } else if (k === "blocked_waiting") {
+      g.moveTo(x - 5, b);
+      g.lineTo(x, b - 5);
+      g.lineTo(x + 5, b);
+      g.lineTo(x, b + 5);
+      g.closePath();
+    } else g.arc(x, b, 3.6, 0, 7);
+    g.fill();
+  }
+  function aY(a) {
+    return aiY + a.row * dy;
+  }
+  function agents() {
+    let first = tiny ? 0 : 6;
+    write("AI 执行", first, aiY + 1, ink, tiny ? 11 : 13, "left", 600);
+    if (!tiny && H - aiY > 35) write(S.ai === null ? "点选回合" : "已选回合", first, aiY + 21, gray, 11);
+    if (!aiRows.length) {
+      write("没有已记录的回合", x0, aiY, gray, 12);
+      return;
+    }
+    field(x0 - 5, aiY - 12, x1 + 5, H);
+    for (let i = 0; i < lanes.length; i++) {
+      let b = aiY + i * dy;
+      if (b < H) line(x0, b, x1, b, darkMode ? "#3c3750" : "#e9e6f0");
+    }
+    A.forEach((a) => {
+      let u = X(a.s),
+        v = X(a.e || a.s),
+        yy = aY(a);
+      if (v < x0 - 5 || u > x1 + 5) return;
+      let selected = S.ai === a.id,
+        activeCol = selected ? "#6438ac" : violet;
+      if (a.e) {
+        let aa = ma(x0, u),
+          bb = mi(x1, v),
+          w = bb - aa;
+        if (w > 0) {
+          box(
+            aa,
+            yy - (w > 70 ? 8 : 2),
+            w,
+            w > 70 ? 16 : 4,
+            selected ? "#cfbef6" : w > 70 ? "#e8e3f9" : "#ac98dc",
+            3,
+          );
+          let label = activityLabel({ app: a.app, title: task(a.t) });
+          font(11);
+          if (w > g.measureText(label).width + 22) write(label, (aa + bb) / 2, yy, "#523985", 11, "center", 500);
+        }
+        symbol(v, yy, a.status, a.status === "blocked_waiting" ? "#d78b25" : activeCol);
+      }
+      symbol(
+        u,
+        yy,
+        a.single && a.status !== "thinking_start" ? a.status : "start",
+        a.status === "blocked_waiting" && a.single ? "#d78b25" : activeCol,
+      );
+      if (!a.e && !a.single) dot(u, yy, 0.95, "white");
+    });
+    g.restore();
+  }
+  function baseRender() {
+    if (!W || empty) return;
+    geometry();
+    g.clearRect(0, 0, W, H);
+    grid();
+    wave();
+    bands();
+    agents();
+    baseCtx.clearRect(0, 0, C.width, C.height);
+    baseCtx.drawImage(C, 0, 0);
+    overlay();
+  }
+  function nearestDot(x) {
+    let a = 0,
+      b = rawDots.length - 1;
+    while (b - a > 1) {
+      let i = (a + b) >> 1;
+      if (rawDots[i][0] <= x) a = i;
+      else b = i;
+    }
+    let [u, v] = rawDots[a],
+      [u1, v1] = rawDots[b];
+    let z = clip((x - u) / (u1 - u || 1));
+    return y(mix(v, v1, z * z * (3 - 2 * z)));
+  }
+  function summary() {
+    $("switches").textContent = (lb(activeT, S.r) - lb(activeT, S.l)).toLocaleString("en-US");
+    $("switches").nextElementSibling.textContent =
+      S.cat || S.app
+        ? "次切入 · " + (S.app || cat[S.cat])
+        : S.ai !== null
+          ? "次切换 · 可见时段"
+          : goals
+            ? "次任务切换"
+            : "次窗口切换";
+    $("aiCount").textContent = aiRows.length;
+    $("aiCount").nextElementSibling.textContent = day.task_book ? "个 AI 回合" : "个 AI 事件";
+    $("range").textContent = range(S.l, S.r);
+    root.querySelectorAll("[data-size]").forEach((el) => {
+      let v = Number(el.dataset.size) || end - begin;
+      el.classList.toggle("active", Math.abs(S.r - S.l - v) < 0.01);
+    });
+    root.querySelectorAll("[data-cat]").forEach((el) => el.setAttribute("aria-pressed", el.dataset.cat === S.cat));
+    $("spread").setAttribute("aria-pressed", S.open);
+    $("spread").lastElementChild.textContent = S.open ? "合回光谱" : "按应用展开";
+    let tr = $("trail");
+    tr.replaceChildren();
+    if (history.length) {
+      let indexList = history.length <= 2 ? history.map((_, i) => i) : [0, history.length - 1];
+      indexList.forEach((i) => {
+        let b = document.createElement("button");
+        b.textContent = i ? history[i].app || cat[history[i].cat] || range(history[i].l, history[i].r) : "全天";
+        b.onclick = () => back(i);
+        tr.append(b);
+        let arr = document.createElement("span");
+        arr.textContent = "›";
+        arr.className = "arr";
+        tr.append(arr);
+      });
+      let desc = document.createElement("strong");
+      desc.textContent =
+        S.ai !== null
+          ? "AI 回合 · " + task(A[S.ai].t)
+          : S.app || S.cat
+            ? (S.app || cat[S.cat]) + " · 单独查看"
+            : S.open
+              ? "按应用展开"
+              : "选定区间";
+      tr.append(desc);
+    }
+  }
+  const aiFacts = A.map((a) => {
+    if (!a.e) return "";
+    let stats = new Map();
+    for (let z of O)
+      if (z[0] < a.e && z[1] > a.s) stats.set(z[2], (stats.get(z[2]) || 0) + mi(a.e, z[1]) - ma(a.s, z[0]));
+    let lead = [...stats.entries()].sort((a, b) => b[1] - a[1])[0];
+    return (
+      lb(T, a.e) - lb(T, a.s) + " 次切换" + (lead ? " · 前台最多 " + lead[0] + " " + dur(lead[1]) : " · 无前台采样")
+    );
+  });
+  function inspector(t, z) {
+    let selected = hot?.ai || A[S.ai],
+      als = active(t),
+      a = selected || als.at(-1);
+    $("clock").textContent = tm(t, true);
+    $("density").textContent = "近 " + shortName() + " " + density(t, activeT) + " 次";
+    let n = index(t);
+    const info = $("task");
+    info.textContent = z ? "" : "无前台采样";
+    if (z) {
+      const swatch = document.createElement("i");
+      swatch.className = "status";
+      swatch.style.background = goals && z[4] === "work" && z[3] ? taskColor(z[3]) : stripe[z[4]];
+      const topic = document.createElement("span");
+      topic.textContent = z[5] || "";
+      info.append(swatch, z[2], topic);
+    }
+    $("track-note").disabled = !z?.[7];
+    $("track-pick").disabled = !z?.[6];
+    $("record").textContent = z
+      ? range(z[0], z[1], true) + "　" + dur(z[1] - z[0]) + (z[4] === "distraction" ? " · 疑似干扰" : "")
+      : "用左右键查看相邻记录";
+    $("aiTitle").textContent = a ? activityLabel({ app: a.app, title: task(a.t) }) : "没有已确认的执行回合";
+    let status = !a
+      ? ""
+      : !a.e
+        ? "未记录结束"
+        : a.status === "blocked_waiting"
+          ? "阻塞"
+          : t < a.s
+            ? "提交前"
+            : t < a.e
+              ? "执行中"
+              : "已完成";
+    $("agent").textContent = a
+      ? tm(a.s, true) +
+        " → " +
+        (a.e ? tm(a.e, true) : "—") +
+        "　" +
+        status +
+        (als.length > 1 ? " · " + als.length + " 个并行" : "")
+      : "空心标记表示未记录结束时间";
+    if (selected && a.e) {
+      $("aiTitle").textContent = task(a.t) + " · " + tm(a.s, true) + " – " + tm(a.e, true);
+      $("agent").textContent = "回合内 " + aiFacts[a.id];
+    }
+    let prev = n - (z ? 1 : 0),
+      next = n + 1;
+    while (prev >= 0 && !relevant(O[prev])) prev--;
+    while (next < O.length && !relevant(O[next])) next++;
+    $("prev").disabled = prev < 0;
+    $("next").disabled = next >= O.length;
+  }
+  function overlay() {
+    if (!W || !rawDots.length) return;
+    g.save();
+    g.resetTransform();
+    g.clearRect(0, 0, C.width, C.height);
+    g.drawImage(base, 0, 0);
+    g.restore();
+    let t = clip(mark, l, r - 0.00001),
+      x = X(t),
+      z = at(t),
+      dotY = nearestDot(x);
+    let ai = hot?.ai || A[S.ai];
+    if (ai && ai.e) {
+      let a = clip(X(ai.s), x0, x1),
+        b = clip(X(ai.e), x0, x1);
+      box(a, y0 - 9, b - a, aY(ai) - y0 + 10, "#8062c90b");
+      g.setLineDash([3, 3]);
+      for (let u of [a, b]) line(u, y0 - 7, u, aY(ai), violet, 0.95);
+      g.setLineDash([]);
+      if (b - a > 98) {
+        if (X(ai.s) > x0 + 10) write("提交", a, y0 - 3, violet, 11, "center");
+        if (X(ai.e) < x1 - 10)
+          write(ai.status === "blocked_waiting" ? "阻塞" : "完成", b, y0 - 4, violet, 11, "center");
+      }
+    }
+    if (drag && Math.abs(drag.x - drag.at) > 4) {
+      let a = mi(drag.x, drag.at),
+        b = ma(drag.x, drag.at);
+      box(x0, 28, a - x0, H - 30, darkMode ? "#0d1c2fbc" : "#f7f9fbd4");
+      box(b, 28, x1 - b, H - 30, "#f7f9fbd4");
+      box(a, 28, b - a, H - 30, "#21588c12");
+      line(a, 26, a, H - 2, blue);
+      line(b, 26, b, H - 2, blue);
+      write(
+        range(time(a), time(b), true) + " · " + dur(time(b) - time(a)),
+        clip((a + b) / 2, 110, W - 110),
+        13,
+        ink,
+        12,
+        "center",
+        600,
+      );
+      return;
+    }
+    for (let [u, v, tt] of hitPeaks) {
+      if (Math.abs(x - u) < 25 || (ai && Math.abs(u - X(ai.s)) < 36) || (ai && Math.abs(u - X(ai.e)) < 36))
+        continue;
+      write(Math.round(v) + " 次", u, y(v) - 14, darkMode ? "#9dd5ff" : "#2b6090", 11, "center", 600);
+    }
+    let u = clip(x, x0, x1);
+    line(u, 27, u, H - 4, darkMode ? "#c1e0ff99" : "#1739518a", 1);
+    dot(u, dotY, 8, "#1666b729");
+    dot(u, dotY, 5, "#fff");
+    dot(u, dotY, 3.4, blue);
+    let label = tm(t, true) + "   " + density(t, activeT) + " 次",
+      width = 124,
+      pos = clip(u - width / 2, 0, W - width);
+    box(pos, 0, width, 25, "#17334a", 5);
+    write(label, pos + width / 2, 12, "#fff", 12, "center", 550);
+    if (z && relevant(z)) {
+      let a = clip(X(z[0]), x0, x1),
+        b = clip(X(z[1]), x0, x1),
+        h = mix(36, bh - 6, open),
+        c = bandPos(z);
+      g.strokeStyle = darkMode ? "#e0ebff" : "#122f49";
+      g.lineWidth = 1.6;
+      g.beginPath();
+      g.roundRect(a - 1, c - h / 2, ma(3, b - a + 2), h, 2);
+      g.stroke();
+    }
+    inspector(t, z);
+  }
+  function halt() {
+    cancelAnimationFrame(moving);
+    cancelAnimationFrame(pending);
+    moving = pending = 0;
+    hot = null;
+    $("tip").textContent = "";
+  }
+  function change(q, save = true) {
+    halt();
+    let old = S;
+    if (save) {
+      history.push({ ...S });
+      if (history.length > 60) history.shift();
+    }
+    const fromL = l,
+      fromR = r,
+      fromM = clip(mark, l, r),
+      fromOp = open;
+    S = { ...S, ...q };
+    S.mark = clip(S.mark, S.l, S.r - 0.0001);
+    setup();
+    bounds();
+    summary();
+    solo = rows.indexOf(S.app || old.app);
+    let p0 = pop;
+    let start = performance.now(),
+      duration = reduce.matches || instantMotion ? 0 : 500,
+      fromF = old.cat || old.app,
+      filter = S.cat || S.app,
+      oldTimes = matching(old);
+    function tick(n) {
+      let h = duration ? clip((n - start) / duration) : 1,
+        k = 1 - (1 - h) ** 4;
+      let width = (fromR - fromL) * Math.pow((S.r - S.l) / (fromR - fromL), k);
+      let ratio = mix((fromM - fromL) / (fromR - fromL), (S.mark - S.l) / (S.r - S.l), k);
+      mark = mix(fromM, S.mark, k);
+      l = clip(mark - ratio * width, begin, end - width);
+      r = l + width;
+      open = mix(fromOp, +S.open, h * h * (3 - 2 * h));
+      pop = mix(p0, S.app ? 1 : 0, k);
+      if (fromF && !filter) {
+        activeT = oldTimes;
+        emphasis = 1 - k;
+      } else emphasis = filter && filter !== fromF ? k : 1;
+      if (h === 1) {
+        l = S.l;
+        r = S.r;
+        mark = S.mark;
+        open = +S.open;
+        moving = 0;
+        emphasis = 1;
+        activeT = matching(S);
+      }
+      baseRender();
+      if (h < 1) moving = requestAnimationFrame(tick);
+    }
+    moving = requestAnimationFrame(tick);
+  }
+  function back(i = history.length - 1) {
+    if (i < 0) return;
+    let q = history[i];
+    history.length = i;
+    change(q, false);
+  }
+  function restore() {
+    history = [];
+    change({ ...init(), mark: S.mark }, false);
+  }
+  function zoom(a, b, t, expand = true, which = null) {
+    let w = clip(b - a, 12, end - begin),
+      l = clip((a + b - w) / 2, begin, end - w);
+    change({ l, r: l + w, mark: t, open: expand, app: null, cat: null, ai: which });
+  }
+  function around(t, d, expanded = true) {
+    zoom(t - d / 2, t + d / 2, t, expanded);
+  }
+  function isolate(update) {
+    let q = { ...S, ...update },
+      z = at(q.mark);
+    if ((q.app || q.cat) && !relevant(z, q)) {
+      let best = Infinity;
+      for (let e of O) {
+        if (!relevant(e, q) || e[1] <= q.l || e[0] >= q.r) continue;
+        let t = (mi(q.r, e[1]) + ma(q.l, e[0])) / 2;
+        if (Math.abs(t - S.mark) < best) {
+          best = Math.abs(t - S.mark);
+          q.mark = t;
+        }
+      }
+    }
+    change(q);
+  }
+  function point(e) {
+    let b = C.getBoundingClientRect();
+    return { x: clip(e.clientX - b.left, x0, x1), y: e.clientY - b.top, left: e.clientX - b.left < x0 };
+  }
+  function identify(p) {
+    let { x, y: yy } = p,
+      ai = null,
+      peak = null,
+      row = null,
+      dist = 12;
+    if (yy >= aiY - 12) {
+      for (let a of aiRows) {
+        let err = Math.abs(aY(a) - yy),
+          u = X(a.s),
+          v = X(a.e || a.s);
+        if (x < u - 6 || x > v + 6 || err > 10) continue;
+        let delta = err + mi(Math.abs(x - u), Math.abs(x - v), 3);
+        if (delta < dist) {
+          ai = a;
+          dist = delta;
+        }
+      }
+    }
+    if (yy <= y1) peak = hitPeaks.find((pt) => Math.hypot(x - pt[0], yy - y(pt[1])) < 22);
+    if (yy >= bandY && yy < aiY - 15 && S.open) row = rows[Math.floor((yy - bandY) / bh)];
+    return { t: peak ? peak[2] : time(x), peak, ai, row };
+  }
+  function hover(e) {
+    if (moving || !e.isPrimary) return;
+    let p = point(e),
+      tip = $("tip");
+    if (drag) {
+      drag.at = p.x;
+      overlay();
+      return;
+    }
+    hot = identify(p);
+    let a = hot.ai,
+      t = hot.t,
+      z = at(t);
+    C.style.cursor = a || hot.peak || (p.left && hot.row) ? "pointer" : "crosshair";
+    mark = p.left ? S.mark : t;
+    tip.textContent = "";
+    if (a)
+      hint(
+        activityLabel({ app: a.app, title: task(a.t) }),
+        tm(a.s, true) +
+          (a.continued ? " 跨日延续　" : " 提交　") +
+          (a.e ? tm(a.e, true) + (a.status === "blocked_waiting" ? " 阻塞" : " 完成") : "结束未知"),
+      );
+    else if (hot.peak)
+      tip.textContent =
+        period < r - l - 0.5 ? "点开这 " + (period < 12 ? "12 秒" : binName()) + "的记录" : tm(t, true);
+    else if (p.left && hot.row && hot.row !== "其余应用" && hot.row !== "无记录")
+      tip.textContent = "单独查看 " + hot.row;
+    else if (
+      !p.left &&
+      p.y > bandY - 6 &&
+      p.y < aiY - 14 &&
+      z &&
+      (!hot.row || hot.row === z[2] || hot.row === "其余应用")
+    ) {
+      hint(titleOf(z), range(z[0], z[1], true) + "　" + dur(z[1] - z[0]));
+    }
+    if (tip.textContent) {
+      tip.style.left = clip(p.x - tip.offsetWidth / 2, 1, W - tip.offsetWidth - 1) + "px";
+      tip.style.top = (p.y < 94 ? p.y + 25 : p.y - tip.offsetHeight - 17) + "px";
+    }
+    if (!pending)
+      pending = requestAnimationFrame(() => {
+        pending = 0;
+        overlay();
+      });
+  }
+  C.onpointermove = hover;
+  C.onpointerdown = (e) => {
+    if (e.button || !e.isPrimary) return;
+    C.focus({ preventScroll: true });
+    if (moving) {
+      halt();
+      l = S.l;
+      r = S.r;
+      open = +S.open;
+      mark = S.mark;
+      emphasis = 1;
+      activeT = matching(S);
+      baseRender();
+    }
+    let p = point(e);
+    C.setPointerCapture(e.pointerId);
+    drag = { ...p, at: p.x };
+    $("tip").textContent = "";
+  };
+  C.onpointerup = (e) => {
+    if (!drag || !e.isPrimary) return;
+    let start = drag,
+      p = point(e);
+    drag = null;
+    let { t, ai, peak, row } = identify(p);
+    if (Math.abs(start.x - p.x) > 5) {
+      let a = time(mi(start.x, p.x)),
+        b = time(ma(start.x, p.x));
+      zoom(a, b, (a + b) / 2);
+      return;
+    }
+    if (p.left) {
+      if (row && row !== "其余应用" && row !== "无记录") isolate({ app: S.app === row ? null : row, cat: null });
+      else if (p.y >= bandY && p.y < aiY - 12) $("spread").click();
+      return;
+    }
+    if (ai) {
+      let d = ai.e || ai.s + 60,
+        z = clip((d - ai.s) * 0.15, 30, 120);
+      zoom(ai.s - z, d + z, ai.s, true, ai.id);
+      return;
+    }
+    if (peak && period < r - l - 0.5) {
+      let w = ma(12, period);
+      change({
+        l: clip(t - w + 0.001, begin, end - w),
+        r: clip(t + 0.001, begin + w, end),
+        mark: t,
+        open: true,
+        ai: null,
+      });
+      return;
+    }
+    if (S.r - S.l > 3600) around(t, 900);
+    else if (!S.open) change({ open: true, mark: t });
+    else if (S.r - S.l > 300 && p.y < bandY) around(t, 240);
+    else {
+      mark = S.mark = t;
+      overlay();
+    }
+  };
+  C.onpointerleave = C.onpointercancel = (e) => {
+    if (e.type === "pointercancel") drag = null;
+    if (drag || moving) return;
+    hot = null;
+    mark = S.mark;
+    $("tip").textContent = "";
+    overlay();
+  };
+  $("latest").onclick = () => {
+    let z = O.at(-1);
+    zoom(z[1] - 1800, z[1], (z[0] + z[1]) / 2, true);
+  };
+  $("parallel").onclick = () => around(busy.s + 0.5, 900);
+  $("peak").onclick = () => zoom(maxT - 240, maxT + 0.001, maxT, true);
+  $("spread").onclick = () => change({ open: !S.open, app: null });
+  $("close").onclick = () => $("help").close();
+  $("info").onclick = () => $("help").showModal();
+  root.querySelectorAll("[data-size]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        let d = +b.dataset.size;
+        if (d) around(S.mark, d);
+        else restore();
+      }),
+  );
+  root
+    .querySelectorAll("[data-cat]")
+    .forEach(
+      (b) => (b.onclick = () => isolate({ cat: S.cat === b.dataset.cat ? null : b.dataset.cat, app: null })),
+    );
+  function step(dir) {
+    let i = index(S.mark),
+      j = dir === 1 ? i + 1 : i - (at(S.mark) ? 1 : 0);
+    while (j >= 0 && j < O.length && !relevant(O[j])) j += dir;
+    let z = O[j];
+    if (!z) return;
+    let t = (z[0] + z[1]) / 2;
+    if (t < S.l || t >= S.r) {
+      let w = S.r - S.l,
+        left = clip(t - w / 2, begin, end - w);
+      change({ l: left, r: left + w, mark: t, ai: null });
+    } else {
+      if (moving) halt();
+      l = S.l;
+      r = S.r;
+      open = +S.open;
+      pop = S.app ? 1 : 0;
+      emphasis = 1;
+      activeT = matching(S);
+      mark = S.mark = t;
+      hot = null;
+      baseRender();
+    }
+  }
+  $("prev").onclick = () => step(-1);
+  $("next").onclick = () => step(1);
+  root.addEventListener(
+    "keydown",
+    (e) => {
+      if (empty || e.altKey || e.ctrlKey || e.metaKey || $("help").open) return;
+      if (e.key === "Escape" && $("segment-popover").hidden) {
+        e.stopPropagation();
+        back();
+      }
+      if (["ArrowLeft", "ArrowRight"].includes(e.key)) {
+        e.preventDefault();
+        e.stopPropagation();
+        step(e.key === "ArrowLeft" ? -1 : 1);
+      }
+      if (e.target === C && e.key === "Enter") around(mark, 900);
+    },
+    opts,
+  );
+  function redraw() {
+    if (empty) return;
+    halt();
+    l = S.l;
+    r = S.r;
+    mark = S.mark;
+    open = +S.open;
+    emphasis = 1;
+    setup();
+    solo = rows.indexOf(S.app);
+    pop = S.app ? 1 : 0;
+    bounds();
+    summary();
+    baseRender();
+  }
+  window.addEventListener("resize", redraw, opts);
+  $("switch-estimate").textContent = !goals && !day.timeline.window_switch_times
+    ? "当前服务按连续片段内的操作边界估算切换时刻，全天总数取自窗口记录。" : "";
+  $("peak").disabled = !T.length;
+  $("parallel").disabled = !busy;
+  $("parallel").title = busy ? "最多 " + active(busy.s).length + " 个 AI 回合同时执行" : "当天没有 AI 回合";
+  $("latest").disabled = !O.length;
+  $("track-date").textContent = new Date(day.date + "T12:00:00").toLocaleDateString("zh-CN", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    weekday: "short",
+  });
+  $("track-pick").hidden = !day.task_book;
+  $("track-pick").onclick = () => select(at(S.mark), false);
+  $("track-note").onclick = () => select(at(S.mark), true);
+  $("stage").hidden = empty;
+  $("track-empty").hidden = !empty;
+  if (restoreView && !empty) {
+    const adapt = (q) => ({
+      ...q,
+      l: Math.max(begin, q.l),
+      r: q.r === restoreView.end ? end : Math.min(end, q.r),
+      mark: q.mark === restoreView.latest ? init().mark : q.mark,
+      ai: A[q.ai] ? q.ai : null,
+    });
+    const q = adapt(restoreView.view);
+    if (q.r - q.l >= 12) {
+      S = q;
+      S.mark = clip(S.mark, S.l, S.r - 0.001);
+      history = restoreView.history.map(adapt).filter((x) => x.r > x.l);
+    }
+  }
+  if (empty) {
+    $("task").textContent = "暂无前台采样";
+    for (const id of ["clock", "density", "record", "aiTitle", "agent", "trail", "range"]) $(id).textContent = "";
+    $("switches").textContent = "0";
+    $("aiCount").textContent = "0";
+  }
+  root
+    .querySelectorAll("[data-size],[data-cat],#spread,#prev,#next,#track-note,#track-pick")
+    .forEach((el) => (el.disabled = empty));
+  if (!empty) redraw();
+  return {
+    dispose() {
+      halt();
+      controller.abort();
+      drag = null;
+      return { date: day.date, view: S, history, end, latest: init().mark };
+    },
+  };
 }
 
-let windowMode = false;
+let windowMode = true;
+let trajectory;
 $("timeline-mode").addEventListener("click", () => {
   windowMode = !windowMode;
-  renderTimeline(state.day.timeline, state.day.hourly);
+  renderTimeline(state.day.timeline);
 });
 
 function taskColor(id) {
@@ -1198,16 +2369,14 @@ function renderEvents(events) {
   return folds;
 }
 
-$("brief-events").addEventListener("change", () => renderTimeline(state.day.timeline, state.day.hourly));
+$("brief-events").addEventListener("change", () => renderTimeline(state.day.timeline));
 
-function renderTimeline(data, hourly) {
+function renderTimeline(data) {
   const goals = !windowMode && Array.isArray(data.task_segments);
-  const track = goals ? (data.events || data.task_segments) : data.segments;
-  const folds = renderEvents(goals ? data.events : null);
+  const folds = renderEvents(data.events);
   const toggle = $("timeline-mode");
   toggle.hidden = !Array.isArray(data.task_segments);
   toggle.textContent = goals ? "查看窗口" : "查看任务";
-  $("spectrum-legend").hidden = goals;
   const key = $("goal-key");
   key.hidden = !goals;
   const items = (state.day?.task_book?.tasks || []).filter(t => t.seconds > t.unknown).slice(0, 5);
@@ -1219,7 +2388,6 @@ function renderTimeline(data, hourly) {
     return item;
   }), element("span", "", "灰色 · 待识别或其他"), element("span", "rose", "红色 · 疑似干扰"));
   closePopover();
-  const root = $("timeline");
   const annotations = $("annotations");
   annotations.hidden = !data.annotations.length;
   annotations.replaceChildren(...data.annotations.map(item => {
@@ -1231,158 +2399,26 @@ function renderTimeline(data, hourly) {
     return chip;
   }));
 
-  let start = data.active_span_start, end = data.active_span_end;
-  if (data.agent_pins.length) {
-    if (!(end > start)) {
-      start = Math.max(data.day_start_epoch, data.agent_pins[0].timestamp - 120);
-      end = Math.min(data.day_end_epoch, data.agent_pins.at(-1).timestamp + 120);
-    } else {
-      start = Math.min(start, data.agent_pins[0].timestamp);
-      end = Math.max(end, data.agent_pins.at(-1).timestamp);
-    }
-  }
-  $("timeline-range").textContent = end > start ? time(start) + " – " + time(end) + " · 活跃跨度" : "";
-  if (!(end > start)) {
-    empty(root, "当天暂无活跃时段");
-    return;
-  }
-  const span = end - start;
-  const position = epoch => cap((epoch - start) / span * 100, 0, 100);
-  const tracks = element("div", "tracks");
-  const wave = element("div", "timeline-track wave-track");
-  const samples = waveSamples(goals ? data.task_segments : track, hourly, start, end);
-  const waveLabel = element("span", "track-label", goals ? "任务切换" : "窗口切换");
-  waveLabel.append(element("small", "", "次 / 4 分钟"));
-  wave.append(waveLabel, timelineWave(samples));
-
-  const segments = element("div", "timeline-track segment-track");
-  segments.setAttribute("role", "group");
-  segments.setAttribute("aria-label", goals ? "选择工作阶段查看明细" : "注意力片段，选择片段可编辑线下标记");
-  segments.append(element("span", "track-label", goals ? "工作阶段" : "窗口光谱"));
-  const topicsFor = windowTopics(state.day?.task_book);
-  for (const segment of track) {
-    const left = position(segment.start), right = position(segment.end);
-    if (right <= left) continue;
-    const choice = button(null, "segment " + (kinds[segment.kind] ? segment.kind : "normal_work"));
-    choice.dataset.start = segment.start;
-    if (goals && segment.known) {
-      choice.style.setProperty("--activity", taskColor(segment.task));
-      choice.dataset.task = segment.task;
-    }
-    choice.style.left = left + "%";
-    choice.style.width = (right - left) + "%";
-    for (const side of segment.side || []) {
-      const shade = element("i", "event-break");
-      shade.style.left = (side.start - segment.start) / (segment.end - segment.start) * 100 + "%";
-      shade.style.width = (side.end - side.start) / (segment.end - segment.start) * 100 + "%";
-      choice.append(shade);
-    }
-    if (goals && segment.known && right - left > 5.5) {
-      const label = segment.title === "浏览前端设计案例" && right-left < 10 ? "前端案例" : segment.title;
-      choice.append(element("span","event-label",label));
-    } else if (right - left > 4.5 && (segment.kind === "deep_focus" || segment.kind === "focused_work")) {
-      choice.append(element("span", "segment-duration", number(segment.duration_seconds / 60, segment.duration_seconds >= 600 ? 0 : 1) + "m"));
-    }
-    const fold = folds.get(segment.start);
-    choice.setAttribute("aria-controls", fold ? "event-list" : "segment-popover");
-    choice.setAttribute("aria-expanded", "false");
-    const description = activityLabel(segment, goals ? [] : topicsFor(segment));
-    tooltipFor(choice, segment.start_label + " – " + segment.end_label + " · " + (segment.other_seconds ? "工作阶段 · 另计 " + elapsed(segment.other_seconds) : kinds[segment.kind] || "活动")
-      + "\n" + description
-      + "\n" + duration(segment.duration_seconds) + " · " + (goals && segment.operations ? segment.operations + " 个操作" : number(segment.switches) + " 次切换"));
-    if (fold) {
-      fold.addEventListener("toggle", () => choice.setAttribute("aria-expanded", String(fold.open)));
-      choice.setAttribute("aria-expanded", String(fold.open));
-      choice.addEventListener("click", () => {
-        fold.hidden = false;
-        fold.open = true;
-        fold.scrollIntoView({block:"nearest"});
-        fold.querySelector("summary").focus({preventScroll:true});
-      });
-    } else choice.addEventListener("click", () => openSegment(segment, choice, description));
-    segments.append(choice);
-  }
-
-  const pins = element("div", "timeline-track pin-track");
-  pins.setAttribute("role", "group");
-  pins.setAttribute("aria-label", "Agent 生命周期泳道");
-  const lanes = [...new Set(data.agent_pins.map(pin => pin.agent))];
-  if (!lanes.length) pins.append(element("span", "track-label", "暂无 Agent 事件"));
-  const laneHeight = 15;
-  if (lanes.length) pins.style.height = (lanes.length * laneHeight + 10) + "px";
-  lanes.forEach((name, index) => {
-    const lane = element("div", "agent-lane");
-    lane.style.top = (12 + index * laneHeight) + "px";
-    lane.style.setProperty("--agent", appColors[name] || "var(--slate)");
-    lane.append(element("span", "agent-lane-name", name));
-    pins.append(lane);
-  });
-  const starts = new Map();
-  const markers = [];
-  for (const pin of data.agent_pins) {
-    const x = position(pin.timestamp);
-    const y = 12 + lanes.indexOf(pin.agent) * laneHeight;
-    const key = pin.agent + "\n" + pin.project;
-    if (pin.phase === "thinking_start") starts.set(key, x);
-    if (pin.phase === "turn_end" && starts.has(key)) {
-      const from = starts.get(key);
-      starts.delete(key);
-      if (x > from) {
-        const span = element("span", "agent-span");
-        span.style.left = from + "%";
-        span.style.width = (x - from) + "%";
-        span.style.top = y + "px";
-        span.style.setProperty("--agent", appColors[pin.agent] || "var(--cyan)");
-        pins.append(span);
-      }
-    }
-    const [shape, color, label] = pinType(pin);
-    const marker = button(shape, "pin " + color);
-    marker.style.left = x + "%";
-    marker.style.top = y + "px";
-    tooltipFor(marker, [pin.time_label, pin.agent, label, pin.event, pin.project].filter(Boolean).join(" · "));
-    markers.push(marker);
-  }
-  pins.append(...markers);
-
-  const axis = element("div", "axis");
-  const guides = element("div", "track-guides");
-  guides.setAttribute("aria-hidden", "true");
-  for (let index = 0; index <= 8; index++) {
-    const tick = element("time", "", time(start + span * index / 8));
-    const line = element("i");
-    tick.style.left = line.style.left = (100 * index / 8) + "%";
-    axis.append(tick);
-    guides.append(line);
-  }
-  const cursor = element("div", "time-cursor");
-  const cursorTime = element("span");
-  const cursorDot = element("i", "time-dot");
-  const maxRate = peak(samples.map(sample => sample.rate));
-  cursor.setAttribute("aria-hidden", "true");
-  cursor.append(cursorTime, cursorDot);
-  tracks.append(guides, wave, segments, pins, axis, cursor);
-  tracks.addEventListener("pointermove", event => {
-    const bounds = tracks.getBoundingClientRect();
-    const fraction = cap((event.clientX - bounds.left) / bounds.width, 0, 1);
-    const clockText = time(start + fraction * span);
-    const onWave = wave.contains(event.target);
-    const sample = samples[Math.min(samples.length - 1, Math.floor(fraction * samples.length))];
-    cursor.classList.add("visible");
-    cursor.classList.toggle("on-wave", onWave);
-    cursor.style.left = (onWave ? sample.x / 10 : fraction * 100) + "%";
-    if (onWave) cursorDot.style.top = (53 - sample.rate / maxRate * 44) / 58 * wave.clientHeight + "px";
-    cursor.classList.toggle("align-left", fraction < .05);
-    cursor.classList.toggle("align-right", fraction > .95);
-    cursorTime.textContent = clockText;
-    if (onWave) {
-      showTooltip(clockText + (sample.warning ? " · ⚠ 过载小时" : "")
-        + "\n切换密度 " + number(sample.rate) + " 次 / 4 分钟", event.clientX + 14, event.clientY + 16);
+  const previous = trajectory?.dispose();
+  if (!state.day?.timeline) return;
+  const byOperation = new Map();
+  for (const e of data.events || []) for (const id of e.ids || []) byOperation.set(id, folds.get(e.start));
+  trajectory = mountTrajectory(state.day, goals, previous, (point, note) => {
+    if (!point) return;
+    const fold = byOperation.get(point[6]);
+    if (!note && fold) {
+      fold.hidden = false;
+      fold.open = true;
+      fold.scrollIntoView({ block: "nearest" });
+      fold.querySelector("summary").focus({ preventScroll: true });
+    } else if (note && point[7]) {
+      const segment = point[7];
+      const control = $("track-note");
+      control.dataset.start = segment.start;
+      openSegment(segment, control, activityLabel(segment, windowTopics(state.day.task_book)(segment)));
+      $("segment-popover").scrollIntoView({ block: "nearest" });
     }
   });
-  wave.addEventListener("pointerleave", hideTooltip);
-  tracks.addEventListener("pointerleave", () => { cursor.classList.remove("visible", "on-wave"); hideTooltip(); });
-  root.replaceChildren(tracks);
 }
 
 function setSessionFilter(filter) {
@@ -1656,7 +2692,7 @@ function render() {
   renderTaskFlow(day);
   renderSankey(day?.sankey || { nodes: [], links: [] }, day?.kpis.distraction_opens);
   renderTrend(days, day?.date);
-  renderTimeline(day?.timeline || { segments: [], agent_pins: [], annotations: [] }, day?.hourly || []);
+  renderTimeline(day?.timeline || { segments: [], agent_pins: [], annotations: [] });
   renderSessions(day?.ai_sessions || [], day?.unclassified_items || []);
   const hours = day?.hourly || [];
   renderHourly(day?.timeline?.task_segments ? hours.map(h => ({ ...h,
@@ -1701,6 +2737,7 @@ dashboard.addEventListener("pointerleave", () => {
 $("theme").addEventListener("click", () => {
   const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   applyTheme(theme);
+  if (state.day) renderTimeline(state.day.timeline);
   try { localStorage.setItem("aw-focus-theme", theme); } catch { /* Theme still applies to this tab. */ }
 });
 let storedTheme = query.get("theme");
@@ -1715,13 +2752,6 @@ if (!instantMotion) {
     if (state.focusLockUntil > 0) renderFocusLockButton();
   }, 1000);
 }
-$("spectrum-legend").append(...Object.entries(kinds).filter(([k]) => k !== "unclassified").map(([kind, label]) => {
-  const entry = element("span");
-  const dot = element("i", "dot " + kind);
-  dot.setAttribute("aria-hidden", "true");
-  entry.append(dot, label);
-  return entry;
-}));
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
     if (!$("segment-popover").hidden) closePopover(true);
@@ -1738,7 +2768,7 @@ document.addEventListener("keydown", event => {
   }
 });
 function maybeAutoRefresh() {
-  if ($("event-panel").contains(document.activeElement) || instantMotion || document.hidden || state.loading || state.saving || state.refreshing) return;
+  if ($("help").open || $("event-panel").contains(document.activeElement) || instantMotion || document.hidden || state.loading || state.saving || state.refreshing) return;
   if (state.dates?.mode !== "live" || !$("segment-popover").hidden || $("task-details").open) return;
   if (Date.now() - state.loadedAt > 5000) load(state.day?.date, true);
 }

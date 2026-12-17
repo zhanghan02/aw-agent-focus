@@ -64,7 +64,7 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                 self.assertEqual(len(dates["days"]), 7)
 
                 # Verify static assets serve cleanly without external CDN links
-                for asset in ("/", "/style.css", "/app.js"):
+                for asset in ("/", "/style.css", "/tasks.css", "/app.js"):
                     with urlopen(f"{base}{asset}", timeout=5) as resp:
                         text = resp.read().decode("utf-8")
                         self.assertEqual(resp.status, 200)
@@ -86,6 +86,9 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                 self.assertIn("timeline", day)
                 self.assertIn("ai_sessions", day)
                 self.assertTrue(day["timeline"]["segments"])
+                switches = day["timeline"]["window_switch_times"]
+                self.assertEqual(len(switches), day["kpis"]["raw_switches"])
+                self.assertEqual(switches, sorted(switches))
                 self.assertEqual(first_day['baseline'], {'days': 0, 'rate': None})
                 self.assertEqual(last_day['baseline']['days'], 6)
                 self.assertTrue(day['review']['topics'])

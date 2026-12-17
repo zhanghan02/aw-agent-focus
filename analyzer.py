@@ -1930,6 +1930,7 @@ class Analyzer:
                     continue
         chat_starts.sort()
         linked_switches = linked_flashes = task_changes = task_interruptions = 0
+        window_switch_times = []
         task_segments, linked_seconds, cross_project = [], 0, 0
         events = []
         for hour in hourly:
@@ -2091,6 +2092,8 @@ class Analyzer:
                 if not (changed or opening):
                     continue
                 hour = hourly[datetime.fromtimestamp(window.start).hour]
+                if changed:
+                    window_switch_times.append(window.start)
                 hour["switches"] += int(changed)
                 hour["flashes"] += int(index in flashed)
                 hour["distraction_opens"] += int(opening)
@@ -2266,6 +2269,7 @@ class Analyzer:
                           active_span_start=min((left for left, _ in visible), default=start),
                           active_span_end=max((right for _, right in visible), default=start),
                           events=events if attribution is not None else None,
+                          window_switch_times=sorted(window_switch_times),
                           segments=segments, task_segments=task_segments if attribution is not None else None, agent_pins=sorted(pins, key=lambda pin: pin["timestamp"]),
                           annotations=annotations),
             ai_sessions=ai_sessions(resolved_tasks),
