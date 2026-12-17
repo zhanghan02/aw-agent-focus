@@ -78,12 +78,14 @@
     </details>
 
     <div class="grid analysis">
-      <section class="card">
-        <div class="card-head">
-          <h2>从哪些应用切到了干扰应用</h2>
-          <span class="card-meta" id="flow-total"></span>
-        </div>
-        <div id="sankey" class="chart flow-chart"></div>
+      <section class="ferry-card" aria-labelledby="flow-heading">
+        <header>
+          <span class="ferry-title">夜渡</span>
+          <h2 id="flow-heading">从哪些应用切到了干扰应用</h2>
+          <span class="ferry-caption" id="ferry-caption"></span>
+          <span id="flow-total"></span>
+        </header>
+        <div id="sankey"></div>
       </section>
 
       <section class="card">

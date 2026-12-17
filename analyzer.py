@@ -1849,8 +1849,9 @@ def sankey_data(triggers, total):
         nodes[destination] += count
         links.append(dict(source=source, target=destination, count=count,
                           share_percent=percent(count, total),
-                          median_preceding_seconds=midpoint([dwell for dwell, _ in samples]),
-                          within_30s_of_prompt=sum(near for _, near in samples)))
+                          median_preceding_seconds=midpoint([row[0] for row in samples]),
+                          within_30s_of_prompt=sum(row[1] for row in samples),
+                          times=sorted(row[2] for row in samples)))
     return dict(nodes=[dict(id=identifier, label=f"其他应用 ({len(tail)})" if identifier == "src:__other__" else identifier[4:],
                             side="source" if identifier.startswith("src:") else "target", value=value)
                        for identifier, value in nodes.items()], links=links)
@@ -2083,7 +2084,7 @@ class Analyzer:
                         and not flow_previous.distraction and flow_previous.app not in FLOW_DISTRACTIONS):
                     earlier = bisect_right(prompts, window.start)
                     near = earlier > 0 and window.start - prompts[earlier - 1] <= 30
-                    triggers[(sankey_source(flow_previous.app), window.app)].append((flow_previous.duration, near))
+                    triggers[(sankey_source(flow_previous.app), window.app)].append((flow_previous.duration, near, window.start))
                 app_type = window.app.casefold().removesuffix(".exe")
                 if app_type not in FLOW_HELPERS:
                     flow_previous = window

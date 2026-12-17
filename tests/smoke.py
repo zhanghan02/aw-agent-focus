@@ -83,6 +83,9 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                 self.assertEqual(day["date"], last_day["date"])
                 self.assertIn("kpis", day)
                 self.assertIn("sankey", day)
+                for link in day["sankey"]["links"]:
+                    self.assertEqual(len(link["times"]), link["count"])
+                    self.assertEqual(link["times"], sorted(link["times"]))
                 self.assertIn("timeline", day)
                 self.assertIn("ai_sessions", day)
                 self.assertTrue(day["timeline"]["segments"])

@@ -505,111 +505,560 @@ function displayApp(app) {
   return app === "X" ? "X / Twitter" : app;
 }
 
-function renderSankey(data, distractionOpens) {
-  const root = $("sankey");
-  const nodes = new Map(data.nodes.map(node => [node.id, { ...node, flow: 0 }]));
-  const links = data.links.filter(link => link.count > 0 && nodes.get(link.source)?.side === "source"
-    && nodes.get(link.target)?.side === "target");
-  let total = 0;
-  for (const link of links) {
-    nodes.get(link.source).flow += link.count;
-    nodes.get(link.target).flow += link.count;
-    total += link.count;
+// In day reports from earlier servers, recover the clock only when every
+// source/destination count agrees with the foreground records.
+function crossingTimes(links, nodes, ops) {
+  if (links.every((l) => l.times?.length === l.count)) return links.map((l) => l.times);
+  const key = (name) =>
+    name
+      .toLowerCase()
+      .replace(/\.exe$/, "")
+      .replace(/[ _-]+/g, "");
+  const targets = new Map(),
+    sources = new Map();
+  for (const n of nodes.values()) (n.side === "target" ? targets : sources).set(key(n.label), n.id);
+  const samples = links.map(() => []);
+  const helpers = new Set(["pythonw", "screenclippinghost", "searchhost", "credentialuibroker"]);
+  let prev = null;
+  for (const op of ops) {
+    const app = key(op.app),
+      dst = targets.get(app);
+    if (dst && prev && !targets.has(prev.app) && op.start - prev.end <= 15 && op.start >= prev.end) {
+      const src = sources.get(prev.app) || "src:__other__";
+      const i = links.findIndex((l) => l.source === src && l.target === dst);
+      if (i >= 0) samples[i].push(op.start);
+    }
+    if (!helpers.has(app)) prev = { app, end: op.end };
+    else if (app === "screenclippinghost" && op.seconds >= 5) prev = null;
   }
-  $("flow-total").textContent = total ? number(total) + " 次切出" : "";
+  return links.every((l, i) => samples[i].length === l.count) ? samples : null;
+}
+
+let nightView;
+function renderSankey(data, distractionOpens) {
+  const root = $("sankey"),
+    day = state.day;
+  const nodes = new Map(data.nodes.map((n) => [n.id, { ...n, flow: 0 }]));
+  const links = data.links.filter(
+    (l) => l.count > 0 && nodes.get(l.source)?.side === "source" && nodes.get(l.target)?.side === "target",
+  );
+  const total = links.reduce((sum, l) => sum + l.count, 0);
+  const times = crossingTimes(links, nodes, day?.task_book?.ops || []);
+  const signature = JSON.stringify([day?.date, distractionOpens, data, times]);
+  if (nightView?.signature === signature) return;
+  const saved = nightView?.destroy();
+  nightView = null;
+  root.replaceChildren();
+  $("flow-total").textContent = number(total, 0) + " 次切出";
+  $("ferry-caption").textContent = !total ? "" : times ? "一束光，一次切出" : "汇总演示";
   if (!total) {
-    empty(root, "当日无干扰切出记录");
+    empty(root, "当天没有从工作应用切向干扰应用的记录");
     return;
   }
-
-  const width = 680, left = 173, right = width - left, top = 27;
-  const sides = ["source", "target"].map(side => [...nodes.values()].filter(node => node.flow && node.side === side)
-    .sort((a, b) => Number(a.id === "src:__other__") - Number(b.id === "src:__other__")
-      || b.flow - a.flow || a.label.localeCompare(b.label)));
-  const rows = Math.max(...sides.map(side => side.length));
-  const band = Math.max(216, rows * 34);
-  const scale = 21 / Math.max(...sides.flat().map(node => node.flow));
-  for (const side of sides) {
-    const rowHeight = band / side.length;
-    side.forEach((node, index) => {
-      node.center = top + (index + .5) * rowHeight;
-      node.y = node.center - node.flow * scale / 2;
-      node.offset = node.y;
-      node.color = appColors[node.label] || "var(--slate)";
-    });
-  }
-  const svg = svgChart(width, top + band + 6, "从前序应用流向干扰应用的切出次数");
-  const defs = graphic("defs", {});
-  svg.append(defs, graphic("text", { x: 4, y: 15, class: "chart-label" }, "前序工作应用"),
-    graphic("text", { x: width - 4, y: 15, class: "chart-label", "text-anchor": "end" }, "干扰去向"));
-
-  const ribbonGroups = [];
-  const nodeGroups = new Map();
-  const highlight = (indices, active) => {
-    svg.classList.toggle("flow-active", active);
-    const connected = new Set();
-    ribbonGroups.forEach((group, index) => {
-      const selected = active && indices.includes(index);
-      group.classList.toggle("linked", selected);
-      if (selected) {
-        connected.add(links[index].source);
-        connected.add(links[index].target);
-      }
-    });
-    for (const [id, group] of nodeGroups) group.classList.toggle("linked", connected.has(id));
-  };
-  const linkStats = link => "前序停留中位数 " + number(link.median_preceding_seconds)
-    + " 秒 · 占总逃避比例 " + percent(link.share_percent)
-    + "\nPrompt 提交后 ≤30s 触发 " + number(link.within_30s_of_prompt) + " 次";
-  links.forEach((link, index) => {
-    const from = nodes.get(link.source), to = nodes.get(link.target);
-    const start = from.offset, end = to.offset, thickness = link.count * scale;
-    from.offset += thickness;
-    to.offset += thickness;
-    const x0 = left, x1 = right, curve0 = (x0 + x1) / 2 - 42, curve1 = (x0 + x1) / 2 + 42;
-    const path = [
-      "M", x0, start, "C", curve0, start, curve1, end, x1, end, "L", x1, end + thickness,
-      "C", curve1, end + thickness, curve0, start + thickness, x0, start + thickness, "Z",
-    ].join(" ");
-    const fill = svgGradient(defs, "flow-" + index, [[from.color], ["var(--ribbon-mid)"], [to.color]]);
-    const group = graphic("g", { class: "flow", role: "img" });
-    const y0 = start + thickness * .26, y1 = end + thickness * .26;
-    group.append(graphic("path", { d: path, fill, stroke: fill, "stroke-width": .55 }),
-      graphic("path", { d: "M " + [x0, y0, "C", curve0, y0, curve1, y1, x1, y1].join(" "), class: "flow-glint" }));
-    tooltipFor(group, displayApp(from.label) + " → " + displayApp(to.label) + " · " + number(link.count)
-      + " 次\n" + linkStats(link), active => highlight([index], active));
-    ribbonGroups.push(group);
-    svg.append(group);
+  const routes = [];
+  links.forEach((l, i) => {
+    const a = nodes.get(l.source),
+      b = nodes.get(l.target);
+    a.flow += l.count;
+    b.flow += l.count;
+    for (let j = 0; j < l.count; j++)
+      routes.push({ a, b, link: l, t: times ? times[i][j] : (j + 0.5) / l.count });
   });
+  routes
+    .sort((a, b) => a.t - b.t)
+    .forEach((f, i) => {
+      f.id = i;
+      if (!times) f.t = i;
+    });
+  nightView = nightFerry(
+    root,
+    { routes, links, nodes, total, clock: !!times, day: day.date, opens: distractionOpens || total },
+    saved,
+  );
+  nightView.signature = signature;
+}
 
-  for (const node of sides.flat()) {
-    const onLeft = node.side === "source";
-    const x = onLeft ? 4 : right + 6;
-    const center = node.center;
-    const group = graphic("g", { class: "flow-node", role: "img", style: "--node:" + node.color });
-    const name = displayApp(node.label);
-    const label = [...name].length > 14 ? [...name].slice(0, 13).join("") + "…" : name;
-    const mark = node.label === "T3 Code" ? "T3" : [...name][0];
-    const share = node.flow / (distractionOpens || total) * 100;
-    group.append(graphic("rect", { x, y: center - 14, width: 163, height: 28, rx: 6, class: "node-card" }),
-      graphic("rect", { x: onLeft ? left - 4 : right, y: node.y, width: 4,
-        height: node.flow * scale, rx: 2, fill: node.color }),
-      graphic("rect", { x: x + 6, y: center - 9, width: 19, height: 18, rx: 4, class: "node-icon" }),
-      graphic("text", { x: x + 15.5, y: center + 3.4, "text-anchor": "middle", class: "node-mark" }, mark),
-      graphic("text", { x: x + 30, y: center + 3.7, class: "node-label" }, label),
-      graphic("rect", { x: x + 108, y: center - 8, width: 29, height: 16, rx: 4, class: "node-count" }),
-      graphic("text", { x: x + 122.5, y: center + 3.1, "text-anchor": "middle", class: "node-number" }, number(node.flow, 0)),
-      graphic("text", { x: x + 159, y: center + 3.1, "text-anchor": "end", class: "node-share" }, number(share, 0) + "%"));
-    const indices = links.map((link, index) => link.source === node.id || link.target === node.id ? index : -1)
-      .filter(index => index >= 0);
-    tooltipFor(group, name + " · " + node.flow + " 次（" + percent(share) + "）\n" + indices.map(index => {
-      const link = links[index];
-      return displayApp(nodes.get(onLeft ? link.target : link.source).label) + " · " + link.count + " 次\n" + linkStats(link);
-    }).join("\n"), active => highlight(indices, active));
-    nodeGroups.set(node.id, group);
-    svg.append(group);
+function nightFerry(root, { routes, links, nodes, total, clock, day, opens }, saved) {
+  const sides = ["source", "target"].map((side) =>
+    [...nodes.values()]
+      .filter((n) => n.side === side && n.flow)
+      .sort((a, b) => Number(a.id === "src:__other__") - Number(b.id === "src:__other__") || b.flow - a.flow),
+  );
+  const anchors = sides.flat();
+  const palette = [
+    ["b699ff", "62d9ff", "66e9ca", "ffd286", "93acff", "e699cf", "a8d6eb"],
+    ["ff936f", "ffda83", "ff94c5", "ee9665", "efc3ff"],
+  ];
+  const aliases = new Map([
+    ["WeChat", "微信"],
+    ["Explorer", "资源管理器"],
+    ["Systemsettings", "系统设置"],
+  ]);
+  for (const [side, list] of sides.entries())
+    list.forEach((n, i) => {
+      const hex = palette[side][i % palette[side].length];
+      n.c = [0, 2, 4].map((k) => parseInt(hex.slice(k, k + 2), 16));
+      n.h = "#" + hex;
+      n.name = aliases.get(n.label) || displayApp(n.label);
+    });
+  const field = element("div", "ferry-field"),
+    base = element("canvas"),
+    layer = element("canvas");
+  const ctx = base.getContext("2d"),
+    m = layer.getContext("2d");
+  field.append(base, layer);
+  const controls = element("div", "ferry-controls");
+  const progress = element("input", "ferry-progress");
+  progress.type = "range";
+  progress.min = 0;
+  progress.max = routes.length - 1;
+  progress.step = 1;
+  progress.setAttribute("aria-label", "定位到一次切出");
+  const meter = element("canvas", "ferry-strip"),
+    strip = element("div", "ferry-seek");
+  strip.append(meter, progress);
+  const panel = element("div", "ferry-details");
+  panel.tabIndex = -1;
+  panel.hidden = true;
+  const clockText = element("time"),
+    trace = element("span", "ferry-trace");
+  const info = element("div", "ferry-info");
+  info.append(clockText, trace);
+  const continued = day === saved?.day;
+  let playing = continued ? saved.playing : !instantMotion && !motion.matches;
+  let rate = continued ? saved.rate : 1,
+    elapsed = 0,
+    hoverNode = null,
+    focus = null,
+    visible = false,
+    animation = 0,
+    stamp = 0,
+    idx = -1;
+  const pi = Math.PI,
+    clamp = (x, a, b) => Math.min(b, Math.max(a, x)),
+    ink = (col, a) => "rgba(" + col + "," + a + ")";
+  let seed = 0,
+    W,
+    H,
+    mini;
+  const rnd = () => (seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) / 4294967296;
+  const nameOf = (n) => n.name + " · " + n.flow + " 次（" + percent((n.flow / opens) * 100) + "）";
+  const linkTitle = (l) => nodes.get(l.source).name + " → " + nodes.get(l.target).name;
+  const stats = (l) =>
+    "前序停留中位数 " +
+    number(l.median_preceding_seconds) +
+    " 秒 · 占比 " +
+    percent(l.share_percent) +
+    " · 提交后 30 秒内 " +
+    l.within_30s_of_prompt +
+    " 次";
+  const matches = (f) => {
+    const selected = hoverNode || focus;
+    return !selected || f.a === selected || f.b === selected;
+  };
+  const play = button("", "ferry-play", () => toggle(!playing));
+  const reset = button("↺", "ferry-replay", () => {
+    elapsed = 0;
+    idx = -1;
+    toggle(true);
+    frame(0);
+  });
+  reset.title = "从头回放";
+  reset.setAttribute("aria-label", reset.title);
+  const speed = button(rate + "×", "ferry-speed", () => {
+    rate = rate === 4 ? 0.5 : rate * 2;
+    speed.textContent = rate + "×";
+  });
+  speed.title = "调节回放速度";
+  const details = button("流向明细 ↗", "ferry-more", () => inspect(null));
+  details.setAttribute("aria-expanded", "false");
+  controls.append(play, reset, speed, info, details);
+  root.append(field, controls, strip, panel);
+  function inspect(n) {
+    hideTooltip();
+    hoverNode = null;
+    const closing = !panel.hidden && focus === n;
+    focus = closing ? null : n;
+    panel.hidden = closing;
+    details.setAttribute("aria-expanded", String(!closing));
+    panel.replaceChildren();
+    if (!closing) {
+      const head = element("div", "ferry-dhead");
+      const close = button("×", "", () => {
+        inspect(n);
+        (n?.btn || details).focus({ preventScroll: true });
+      });
+      close.setAttribute("aria-label", "关闭流向明细");
+      head.append(element("strong", "", n ? nameOf(n) : "全部切出 · " + total + " 次"), close);
+      panel.append(head);
+      for (const l of links) {
+        if (n && l.source !== n.id && l.target !== n.id) continue;
+        const row = element("div", "ferry-detail");
+        row.append(
+          element("strong", "", linkTitle(l)),
+          element("b", "", l.count + " 次"),
+          element("small", "", stats(l)),
+        );
+        panel.append(row);
+      }
+      panel.scrollTop = 0;
+    }
+    paint();
   }
-  root.replaceChildren(svg);
+  field.onclick = (e) => {
+    if (e.target.closest("button")) return;
+    const bounds = field.getBoundingClientRect();
+    const node = anchors.find(
+      (n) => Math.hypot(n.X - e.clientX + bounds.left, n.Y - e.clientY + bounds.top) <= 16,
+    );
+    if (node) inspect(node);
+    else if (!panel.hidden) inspect(focus);
+  };
+  for (const n of anchors) {
+    const label = button("", "ferry-label", () => inspect(n));
+    label.style.setProperty("--node", n.h);
+    label.append(element("span", "", n.name), element("b", "", n.flow + ""));
+    label.setAttribute("aria-label", nameOf(n));
+    n.btn = label;
+    field.append(label);
+    tooltipFor(
+      label,
+      nameOf(n) +
+        "\n" +
+        links
+          .filter((l) => [l.source, l.target].includes(n.id))
+          .map((l) => linkTitle(l) + "　" + l.count + " 次")
+          .join("\n") +
+        "\n点击查看流向明细",
+      (active) => {
+        const candidate = active ? n : null;
+        if (candidate === hoverNode || !panel.hidden) return;
+        hoverNode = candidate;
+        paint();
+        if (!playing) frame(0);
+      },
+    );
+  }
+  const layout = [
+    [0.16, 0.54],
+    [0.405, 0.305],
+    [0.445, 0.775],
+    [0.235, 0.145],
+    [0.21, 0.875],
+    [0.595, 0.105],
+    [0.63, 0.89],
+  ];
+  function position(n, x, y, right) {
+    n.X = W * x;
+    n.Y = H * y;
+    n.btn.style.maxWidth = Math.max(40, (right ? W - n.X : n.X) - 11) + "px";
+    n.btn.style.left = clamp(n.X + (right ? 9 : -9 - n.btn.offsetWidth), 2, W - n.btn.offsetWidth - 2) + "px";
+    n.btn.style.top = clamp(n.Y - n.btn.offsetHeight / 2, 0, H - n.btn.offsetHeight) + "px";
+  }
+  function resize() {
+    const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
+    W = field.clientWidth;
+    H = field.clientHeight;
+    mini = W < 570;
+    if (!W || !H) return;
+    for (const c of [ctx, m, meter.getContext("2d")]) {
+      const el = c.canvas;
+      el.width = Math.round(el.clientWidth * dpr);
+      el.height = Math.round(el.clientHeight * dpr);
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    sides[0].forEach((n, i) => {
+      let [x, y] = layout[i] || [0.25, (i + 0.5) / sides[0].length];
+      if (mini) {
+        x = 0.31 + (i % 2 ? 0.12 : 0);
+        y = (i + 0.5) / sides[0].length;
+      } else if (sides[0].length < 3) {
+        x = 0.21;
+        y = sides[0].length === 1 ? 0.58 : 0.29 + i * 0.45;
+      }
+      position(n, x, y, false);
+    });
+    sides[1].forEach((n, i) => {
+      const count = sides[1].length;
+      const x = mini ? 0.69 : count === 2 ? (i ? 0.835 : 0.775) : 0.8;
+      position(n, x, count === 1 ? 0.47 : count === 2 ? (i ? 0.73 : 0.35) : (i + 0.5) / count, true);
+    });
+    for (const f of routes) route(f);
+    paint();
+    frame(0);
+  }
+  function paint() {
+    seed = 225;
+    const c = ctx;
+    c.globalCompositeOperation = "source-over";
+    c.fillStyle = "#040913";
+    c.fillRect(0, 0, W, H);
+    c.globalCompositeOperation = "lighter";
+    glow(c, W * 0.37, H * 0.52, W * 0.72, H * 0.63, [12, 36, 65], 0.74, -0.12);
+    glow(c, W * 0.77, H * 0.46, W * 0.4, H * 0.55, [71, 31, 65], 0.54, -0.43);
+    for (let i = 0; i < (W * H) / 98; i++) {
+      let x = rnd() * W,
+        y = rnd() * H,
+        z = 0.24 + rnd() ** 7 * 1.05;
+      c.fillStyle = ink([173, 201, 246], rnd() * 0.46);
+      c.fillRect(x, y, z, z);
+    }
+    for (const a of anchors) {
+      const strength = Math.sqrt(a.flow / total);
+      const halo = (mini ? 89 : 174) * (0.46 + strength);
+      glow(c, a.X, a.Y, halo, halo * 0.56, a.c, 0.18, -0.36);
+      a.btn.setAttribute("aria-pressed", String(a === focus));
+      a.btn.classList.toggle(
+        "ferry-dim",
+        !!(hoverNode || focus) &&
+          a !== (hoverNode || focus) &&
+          !routes.some((f) => matches(f) && (f.a === a || f.b === a)),
+      );
+    }
+    for (const f of routes) {
+      const { a, b } = f,
+        amount = matches(f) ? 1 : 0.07;
+      const factor = clamp(Math.sqrt(120 / Math.max(1, f.link.count)), 0.62, 4.5);
+      const color = c.createLinearGradient(a.X, a.Y, b.X, b.Y);
+      const alpha = clamp(0.1 * factor * (f.strength + 0.58), 0.028, 0.62) * amount;
+      color.addColorStop(0, ink(a.c, alpha * 1.35));
+      color.addColorStop(0.52, ink(a.c, alpha));
+      color.addColorStop(1, ink(b.c, alpha * 1.4));
+      c.globalAlpha = 1;
+      c.strokeStyle = color;
+      c.lineWidth = mini ? 0.72 : 0.83;
+      c.stroke(f.path);
+      if (amount === 1) {
+        c.globalAlpha = 0.1;
+        c.lineWidth = 4;
+        c.stroke(f.path);
+        c.globalAlpha = 1;
+        for (let k = 0; k < 22; k++) {
+          const t = rnd(),
+            [x, y] = point(f, t),
+            q = rnd() ** 4 * 14,
+            size = 0.3 + rnd() ** 3 * 1.1;
+          c.fillStyle = ink(t < 0.56 ? a.c : b.c, 0.1 + rnd() * 0.7);
+          c.fillRect(x + q * (rnd() - 0.5), y + q * (rnd() - 0.5), size, size);
+        }
+      }
+    }
+    for (const a of anchors) {
+      const w = (6 + 11 * Math.sqrt(a.flow / total)) * (focus && focus !== a ? 0.65 : 1);
+      glow(c, a.X, a.Y, w * 3, w * 3, a.c, 0.65);
+      glow(c, a.X, a.Y, w * 5, w * 0.08, a.c, 1);
+      glow(c, a.X, a.Y, w * 0.078, w * 1.28, a.c, 0.88);
+      glow(c, a.X, a.Y, w * 0.46, w * 0.46, [255, 247, 223], 1);
+    }
+  }
+  function route(f) {
+    seed = ((f.id + 11) * 3450781) >>> 0;
+    let { a, b } = f,
+      x = a.X,
+      y = a.Y,
+      u = b.X,
+      v = b.Y,
+      dx = u - x,
+      dy = v - y;
+    const spread = mini ? 0.34 : 0.52;
+    const k = (rnd() + rnd() - 1) * spread + (a.Y < H / 2 ? -0.07 : 0.1);
+    const sw = (rnd() - 0.5) * 0.24;
+    const bend = H * (Math.abs(dx) / W + 0.24),
+      dy1 = dy * (rnd() * 0.16 + 0.06);
+    const x1 = x + dx * (0.34 + sw) - dy * k * 0.41;
+    const y1 = y + dy1 + bend * (k - 0.17);
+    const x2 = u - dx * (0.34 - sw) - dy * k * 0.47;
+    const y2 = v - dy1 + bend * (k + 0.17);
+    f.P = [x, y, x1, y1, x2, y2, u, v];
+    let p = new Path2D();
+    p.moveTo(x, y);
+    p.bezierCurveTo(x1, y1, x2, y2, u, v);
+    f.path = p;
+    f.speed = 2.1 + rnd() * 1.08;
+    f.strength = 0.2 + rnd() ** 3 * 1.5;
+  }
+  function point(f, t) {
+    const [x, y, x1, y1, x2, y2, u, v] = f.P,
+      s = 1 - t,
+      r = s * s * s,
+      z = 3 * s * s * t,
+      g = 3 * s * t * t,
+      k = t * t * t;
+    return [x * r + x1 * z + x2 * g + u * k, y * r + y1 * z + y2 * g + v * k];
+  }
+  function glow(c, x, y, w, h, col, a, rot = 0) {
+    c.save();
+    c.translate(x, y);
+    if (rot) c.rotate(rot);
+    c.scale(w, h);
+    let g = c.createRadialGradient(0, 0, 0, 0, 0, 1);
+    g.addColorStop(0, ink(col, a));
+    g.addColorStop(0.19, ink(col, a * 0.53));
+    g.addColorStop(0.52, ink(col, a * 0.15));
+    g.addColorStop(1, ink(col, 0));
+    c.fillStyle = g;
+    c.fillRect(-1, -1, 2, 2);
+    c.restore();
+  }
+  function comet(f, t) {
+    let col = f.a.c.map((v, i) => v * (1 - t) + f.b.c[i] * t),
+      opacity = matches(f) ? 1 : 0.08;
+    let [x, y] = point(f, t);
+    let fade = opacity * Math.min(1, 7 * (1 - t) + 0.18);
+    m.globalAlpha = fade;
+    let l = Math.min(t, 0.3);
+    for (let j = 0; j < 10; j++) {
+      let [u, v] = point(f, t - (l * (j + 1)) / 10);
+      m.beginPath();
+      m.moveTo(x, y);
+      m.lineTo(u, v);
+      m.strokeStyle = ink(col, (1 - j / 10) ** 1.8 * 0.87);
+      m.lineWidth = (1 - j / 10) * 1.62 + 0.48;
+      m.stroke();
+      x = u;
+      y = v;
+    }
+    [x, y] = point(f, t);
+    glow(m, x, y, 16, 16, col, 0.48);
+    glow(m, x, y, 5.5, 5.5, col, 1);
+    m.fillStyle = "#fff6e9";
+    m.beginPath();
+    m.arc(x, y, 1.46, 0, pi * 2);
+    m.fill();
+    m.globalAlpha = 1;
+  }
+  // The seek bar follows event order. Height shows local density over four minutes.
+  let left = 0,
+    right = 0;
+  for (const f of routes) {
+    while (left < total && routes[left].t < f.t - 120) left++;
+    while (right < total && routes[right].t < f.t + 120) right++;
+    f.density = clock ? right - left : 1;
+  }
+  const maxDensity = Math.max(...routes.map((f) => f.density));
+  strip.title = clock
+    ? "按时间顺序拖动定位 · 高度表示前后各两分钟内的切出次数"
+    : "按流向汇总演示，缺少逐次切出时间";
+  let cycle = 0;
+  for (const f of routes) {
+    const gap = f.id ? f.t - routes[f.id - 1].t : 0;
+    cycle += clock ? clamp(Math.sqrt(gap) * 0.029, 0.078, 0.54) : 0.28;
+    f.when = cycle;
+  }
+  cycle += 3.9;
+  elapsed = continued ? Math.min(saved.elapsed, cycle - 0.01) : routes[Math.min(6, routes.length - 1)].when + 0.6;
+  function drawStrip() {
+    const c = meter.getContext("2d"),
+      w = meter.clientWidth,
+      h = meter.clientHeight;
+
+    c.clearRect(0, 0, w, h);
+    // Bar position follows the records, just like the seek control.
+    const pos = ((idx + 0.5) / total) * w;
+    for (const f of routes) {
+      const x = ((f.id + 0.5) / total) * w;
+      const size = 3 + ((h - 5) * f.density) / maxDensity;
+      c.fillStyle = x <= pos ? "#a5e4f4" : "#476785";
+      c.fillRect(x, h - size, clamp(w / total - 1, 1, 2.8), size);
+    }
+    c.fillStyle = "#ffc58b";
+    c.fillRect(pos - 1, 0, 2, h);
+  }
+  function frame(dt) {
+    if (!W || !H) return;
+    elapsed = (elapsed + dt * rate) % cycle;
+    if (idx < 0 || routes[idx].when > elapsed) idx = 0;
+    while (idx + 1 < total && routes[idx + 1].when <= elapsed) idx++;
+    const f = routes[idx];
+    if (frame.current !== idx || !dt) {
+      frame.current = idx;
+      clockText.textContent = clock ? new Date(f.t * 1000).toTimeString().slice(0, 8) : idx + 1 + " / " + total;
+      const a = element("b", "", f.a.name),
+        b = element("b", "", f.b.name);
+      a.style.color = f.a.h;
+      b.style.color = f.b.h;
+      trace.replaceChildren(a, " → ", b);
+      progress.value = idx;
+      progress.setAttribute("aria-valuetext", clockText.textContent + " " + trace.textContent);
+      drawStrip();
+    }
+    m.clearRect(0, 0, W, H);
+    m.globalCompositeOperation = "lighter";
+    m.lineCap = "round";
+    for (let i = idx; i >= 0; i--) {
+      const item = routes[i],
+        age = elapsed - item.when;
+      if (age > 4) break;
+      if (age >= 0 && age < item.speed) comet(item, age / item.speed);
+      else if (age >= item.speed && age - item.speed < 0.65 && matches(item)) {
+        const q = (age - item.speed) / 0.65;
+        m.beginPath();
+        m.arc(item.b.X, item.b.Y, 2 + q * 18, 0, 2 * pi);
+        m.strokeStyle = ink(item.b.c, 0.45 * (1 - q) ** 2);
+        m.lineWidth = 0.8;
+        m.stroke();
+      }
+    }
+  }
+  function tick(now) {
+    if (!visible || !playing) return;
+    if (now - stamp > 32) {
+      frame(Math.min(0.08, (now - stamp) / 1000));
+      stamp = now;
+    }
+    animation = requestAnimationFrame(tick);
+  }
+  function toggle(on) {
+    playing = on;
+    cancelAnimationFrame(animation);
+    play.textContent = on ? "Ⅱ" : "▶";
+    play.title = on ? "暂停回放" : "播放切出轨迹";
+    play.setAttribute("aria-label", play.title);
+    if (on && visible) {
+      stamp = performance.now();
+      animation = requestAnimationFrame(tick);
+    }
+  }
+  progress.setAttribute("aria-label", clock ? "按发生顺序定位切出记录" : "浏览各条切出轨迹");
+  progress.oninput = () => {
+    toggle(false);
+    idx = +progress.value;
+    elapsed = routes[idx].when + 0.035;
+    frame(0);
+  };
+  root.onkeydown = (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.stopPropagation();
+      if (e.target !== progress) {
+        e.preventDefault();
+        progress.value = clamp(idx + (e.key === "ArrowLeft" ? -1 : 1), 0, total - 1);
+        progress.oninput();
+      }
+    }
+    if (e.key === "Escape" && !panel.hidden) {
+      inspect(focus);
+      details.focus({ preventScroll: true });
+    }
+  };
+  const observer = new ResizeObserver(resize);
+  observer.observe(field);
+  const view = new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    toggle(playing);
+  });
+  view.observe(root);
+  toggle(playing);
+  resize();
+  if (continued && saved.panel) inspect(nodes.get(saved.focus) || null);
+  return {
+    destroy() {
+      cancelAnimationFrame(animation);
+      observer.disconnect();
+      view.disconnect();
+      root.onkeydown = null;
+      return { playing, elapsed, rate, day, panel: !panel.hidden, focus: focus?.id };
+    },
+  };
 }
 
 function chartLimit(maximum) {
