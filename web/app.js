@@ -544,7 +544,7 @@ function renderSankey(data, distractionOpens) {
   );
   const total = links.reduce((sum, l) => sum + l.count, 0);
   const times = crossingTimes(links, nodes, day?.task_book?.ops || []);
-  const signature = JSON.stringify([day?.date, distractionOpens, data, times]);
+  const signature = JSON.stringify([document.documentElement.dataset.theme, day?.date, distractionOpens, data, times]);
   if (nightView?.signature === signature) return;
   const saved = nightView?.destroy();
   nightView = null;
@@ -585,7 +585,11 @@ function nightFerry(root, { routes, links, nodes, total, clock, day, opens }, sa
       .sort((a, b) => Number(a.id === "src:__other__") - Number(b.id === "src:__other__") || b.flow - a.flow),
   );
   const anchors = sides.flat();
-  const palette = [
+  const light = document.documentElement.dataset.theme === "light";
+  const palette = light ? [
+    ["6050bb", "087da3", "05816e", "ae651e", "416eae", "a24c8b", "517389"],
+    ["d2415d", "b5680c", "a2327a", "ba512b", "8054ad"],
+  ] : [
     ["b699ff", "62d9ff", "66e9ca", "ffd286", "93acff", "e699cf", "a8d6eb"],
     ["ff936f", "ffda83", "ff94c5", "ee9665", "efc3ff"],
   ];
@@ -791,12 +795,14 @@ function nightFerry(root, { routes, links, nodes, total, clock, day, opens }, sa
     seed = 225;
     const c = ctx;
     c.globalCompositeOperation = "source-over";
-    c.fillStyle = "#040913";
+    c.fillStyle = light ? "#fff" : "#040913";
     c.fillRect(0, 0, W, H);
-    c.globalCompositeOperation = "lighter";
-    glow(c, W * 0.37, H * 0.52, W * 0.72, H * 0.63, [12, 36, 65], 0.74, -0.12);
-    glow(c, W * 0.77, H * 0.46, W * 0.4, H * 0.55, [71, 31, 65], 0.54, -0.43);
-    for (let i = 0; i < (W * H) / 98; i++) {
+    if (!light) {
+      c.globalCompositeOperation = "lighter";
+      glow(c, W * 0.37, H * 0.52, W * 0.72, H * 0.63, [12, 36, 65], 0.74, -0.12);
+      glow(c, W * 0.77, H * 0.46, W * 0.4, H * 0.55, [71, 31, 65], 0.54, -0.43);
+    }
+    for (let i = 0; !light && i < (W * H) / 98; i++) {
       let x = rnd() * W,
         y = rnd() * H,
         z = 0.24 + rnd() ** 7 * 1.05;
@@ -806,7 +812,7 @@ function nightFerry(root, { routes, links, nodes, total, clock, day, opens }, sa
     for (const a of anchors) {
       const strength = Math.sqrt(a.flow / total);
       const halo = (mini ? 89 : 174) * (0.46 + strength);
-      glow(c, a.X, a.Y, halo, halo * 0.56, a.c, 0.18, -0.36);
+      glow(c, a.X, a.Y, halo, halo * 0.56, a.c, light ? 0.09 : 0.18, -0.36);
       a.btn.setAttribute("aria-pressed", String(a === focus));
       a.btn.classList.toggle(
         "ferry-dim",
@@ -833,7 +839,7 @@ function nightFerry(root, { routes, links, nodes, total, clock, day, opens }, sa
         c.lineWidth = 4;
         c.stroke(f.path);
         c.globalAlpha = 1;
-        for (let k = 0; k < 22; k++) {
+        for (let k = 0; !light && k < 22; k++) {
           const t = rnd(),
             [x, y] = point(f, t),
             q = rnd() ** 4 * 14,
@@ -845,6 +851,17 @@ function nightFerry(root, { routes, links, nodes, total, clock, day, opens }, sa
     }
     for (const a of anchors) {
       const w = (6 + 11 * Math.sqrt(a.flow / total)) * (focus && focus !== a ? 0.65 : 1);
+      if (light) {
+        glow(c, a.X, a.Y, w * 1.9, w * 1.9, a.c, 0.28);
+        c.beginPath();
+        c.arc(a.X, a.Y, w * 0.27 + 1.6, 0, 2 * pi);
+        c.fillStyle = a.h;
+        c.fill();
+        c.lineWidth = 1.8;
+        c.strokeStyle = "#fff";
+        c.stroke();
+        continue;
+      }
       glow(c, a.X, a.Y, w * 3, w * 3, a.c, 0.65);
       glow(c, a.X, a.Y, w * 5, w * 0.08, a.c, 1);
       glow(c, a.X, a.Y, w * 0.078, w * 1.28, a.c, 0.88);
@@ -958,10 +975,10 @@ function nightFerry(root, { routes, links, nodes, total, clock, day, opens }, sa
     for (const f of routes) {
       const x = ((f.id + 0.5) / total) * w;
       const size = 3 + ((h - 5) * f.density) / maxDensity;
-      c.fillStyle = x <= pos ? "#a5e4f4" : "#476785";
+      c.fillStyle = light ? (x <= pos ? "#168298" : "#c1d1df") : (x <= pos ? "#a5e4f4" : "#476785");
       c.fillRect(x, h - size, clamp(w / total - 1, 1, 2.8), size);
     }
-    c.fillStyle = "#ffc58b";
+    c.fillStyle = light ? "#175478" : "#ffc58b";
     c.fillRect(pos - 1, 0, 2, h);
   }
   function frame(dt) {
@@ -983,7 +1000,7 @@ function nightFerry(root, { routes, links, nodes, total, clock, day, opens }, sa
       drawStrip();
     }
     m.clearRect(0, 0, W, H);
-    m.globalCompositeOperation = "lighter";
+    m.globalCompositeOperation = light ? "source-over" : "lighter";
     m.lineCap = "round";
     for (let i = idx; i >= 0; i--) {
       const item = routes[i],
@@ -3186,7 +3203,10 @@ dashboard.addEventListener("pointerleave", () => {
 $("theme").addEventListener("click", () => {
   const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   applyTheme(theme);
-  if (state.day) renderTimeline(state.day.timeline);
+  if (state.day) {
+    renderSankey(state.day.sankey, state.day.kpis.distraction_opens);
+    renderTimeline(state.day.timeline);
+  }
   try { localStorage.setItem("aw-focus-theme", theme); } catch { /* Theme still applies to this tab. */ }
 });
 let storedTheme = query.get("theme");

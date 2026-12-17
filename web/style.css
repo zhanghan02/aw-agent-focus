@@ -371,6 +371,29 @@ main.shell { padding-block: 15px 34px; }
 .ferry-card .ferry-label{max-width:27%}
 }
 #trend-saves { padding: 2px 7px; border-radius: 5px; background: var(--shade); border: 1px solid var(--line); }
+[data-theme="light"] .ferry-card {
+  background:var(--surface);color:var(--text);border-color:var(--line);box-shadow:var(--shadow);
+}
+[data-theme="light"] .ferry-card header {padding:14px 16px 0;gap:8px}
+[data-theme="light"] .ferry-card h2 {font:inherit;font-size:16px;font-weight:680;color:var(--text);letter-spacing:.012em}
+[data-theme="light"] .ferry-card .ferry-title,
+[data-theme="light"] .ferry-card .ferry-caption {display:none}
+[data-theme="light"] .ferry-card #flow-total {
+  margin-left:auto;padding:2px 7px;border-radius:5px;border:1px solid var(--line);
+  background:var(--shade);font:11px var(--font);color:var(--muted)
+}
+[data-theme="light"] .ferry-card button {color:var(--muted)}
+[data-theme="light"] .ferry-card button:is(:hover,:focus-visible) {color:var(--cyan)}
+[data-theme="light"] .ferry-card .ferry-label {color:var(--text);text-shadow:0 0 3px white,0 0 7px white}
+[data-theme="light"] .ferry-card .ferry-play {background:var(--text);color:var(--panel)}
+[data-theme="light"] .ferry-card .ferry-play:hover {background:var(--cyan)}
+[data-theme="light"] .ferry-controls,
+[data-theme="light"] .ferry-detail {border-color:var(--line)}
+[data-theme="light"] .ferry-details,
+[data-theme="light"] .ferry-dhead {background:var(--panel);color:var(--text);border-color:var(--line);box-shadow:var(--shadow)}
+[data-theme="light"] .ferry-detail small,
+[data-theme="light"] #sankey .empty {color:var(--muted)}
+@media(max-width:480px){[data-theme="light"] .ferry-card h2{font-size:14px}}
 #flow-total:empty, #trend-saves:empty { display: none; }
 #trend-saves { color: var(--focus-ink); }
 .trend-selected { fill: color-mix(in srgb, var(--focus) 9%, transparent); }
