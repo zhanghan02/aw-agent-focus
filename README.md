@@ -55,7 +55,7 @@ A local-first attention topology and micro-friction dashboard for developers orc
 
 新增记录保存于 AW 数据目录的 `tasks.sqlite3`。项目、任务和每日统计长期保留，当天和此前 89 个自然日可以查看明细。正常运行时到期清除操作明细和逐条修正，仅保留纠正后的汇总。不会清理 ActivityWatch 或 MineContext 自己的文件。原有 AW 窗口历史仍受原有设置控制。请勿分享数据库或连接凭据。
 
-在启动参数中加 `--original` 可停用新增分析并使用原有面板。此模式不访问新库，停用期间不运行明细清理，恢复后会补做。离线验证用 `python -B tests/task_book_test.py`、`python -B tests/text_work_test.py` 和 `python -B tests/smoke.py`。
+在启动参数中加 `--original` 可停用新增分析并使用原有面板。此模式不访问新库，停用期间不运行明细清理，恢复后会补做。离线验证用 `python -B tests/activitywatch_test.py`、`python -B tests/task_book_test.py`、`python -B tests/text_work_test.py` 和 `python -B tests/smoke.py`。
 
 ## 先看效果（无需安装 ActivityWatch）
 
@@ -69,14 +69,38 @@ python3 server.py --demo
 
 浏览器打开 <http://127.0.0.1:8765/>。演示数据由 [`demo.py`](demo.py) 里的确定性公式合成，展示开启 2.5 秒微摩擦防抖前后 7 天的状态转移与心流变化。
 
+## 下载桌面安装包
+
+仓库的 GitHub Release workflow 会在发布 `v*` 标签后生成桌面安装包，并把官方 ActivityWatch 一起放入安装包。
+
+- Windows 提供 x64 `.exe` 安装器
+- macOS 提供 Apple Silicon 和 Intel `.dmg`
+- 启动器会先启动 ActivityWatch，再启动本地看板并打开浏览器
+- macOS 首次运行需要在「系统设置 → 隐私与安全性 → 辅助功能」允许 ActivityWatch 读取前台窗口
+
+安装包为未签名构建。Windows 可能显示 SmartScreen 提示，macOS 可能需要在 Finder 中右键打开。正式发布时可在 GitHub Releases 页面直接下载对应平台文件。
+
 ## 接上自己的机器
 
 1. 安装并启动 [ActivityWatch](https://activitywatch.net/)（默认监听 `http://127.0.0.1:5600`）。
 2. （推荐）在常用浏览器安装官方 [ActivityWatch Web Watcher (`aw-watcher-web`)](https://github.com/ActivityWatch/aw-watcher-web) 扩展（支持 Chrome / Edge / Firefox / Brave），开启浏览器域名级精准归类与同站点翻页合并；未安装时自动回退到窗口标题规则。
 3. 将窗口采样间隔调至 1 秒，并把生命周期打点脚本挂入本机 Claude Code（`~/.claude/settings.json`）与 Codex（`~/.codex/hooks.json`）（若本机使用 T3 Code，分析器也会自动只读读取其本地会话运行时间戳，零原文落盘）：
 
+   Windows 可以由脚本管理 ActivityWatch 和伴随服务的开机启动：
+
+   ```powershell
+   python setup_hooks.py configure-aw --poll-time 1 --autostart --autostart-services --start
+   ```
+
+   macOS 和 Linux 由系统手动启动 ActivityWatch：
+
    ```sh
-   python3 setup_hooks.py configure-aw --poll-time 1 --autostart --autostart-services --start
+   python3 setup_hooks.py configure-aw --poll-time 1 --start
+   ```
+
+   两个平台都可以继续安装生命周期 Hooks 并查看状态：
+
+   ```sh
    python3 setup_hooks.py install-hooks
    python3 setup_hooks.py status
    ```

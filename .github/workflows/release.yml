@@ -1,0 +1,122 @@
+name: Build desktop release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  PYTHON_VERSION: "3.11"
+  ACTIVITYWATCH_VERSION: "0.14.6"
+
+jobs:
+  windows:
+    name: Windows x64 installer
+    runs-on: windows-2022
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install build tools
+        shell: pwsh
+        run: python -m pip install --upgrade pyinstaller
+      - name: Run tests
+        shell: pwsh
+        run: |
+          python -B tests/activitywatch_test.py
+          python -B tests/smoke.py
+          python -B tests/task_book_test.py
+          python -B tests/text_work_test.py
+      - name: Download ActivityWatch
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          Invoke-WebRequest `
+            -Uri "https://github.com/ActivityWatch/activitywatch/releases/download/v${{ env.ACTIVITYWATCH_VERSION }}/activitywatch-v${{ env.ACTIVITYWATCH_VERSION }}-windows-x86_64.zip" `
+            -OutFile build/activitywatch.zip
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress --yes
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $version = "${env:GITHUB_REF_NAME}".TrimStart("v")
+          python packaging/build_release.py `
+            --version $version `
+            --activitywatch-archive build/activitywatch.zip `
+            --output dist
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aw-agent-focus-windows-x64
+          path: dist/*.exe
+
+  macos:
+    name: macOS ${{ matrix.arch }} disk image
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            arch: arm64
+          - runner: macos-13
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install build tools
+        run: python -m pip install --upgrade pyinstaller
+      - name: Run tests
+        run: |
+          python -B tests/activitywatch_test.py
+          python -B tests/smoke.py
+          python -B tests/task_book_test.py
+          python -B tests/text_work_test.py
+      - name: Download ActivityWatch
+        run: |
+          mkdir -p build
+          curl --fail --location --retry 3 \
+            "https://github.com/ActivityWatch/activitywatch/releases/download/v${ACTIVITYWATCH_VERSION}/activitywatch-v${ACTIVITYWATCH_VERSION}-macos-${{ matrix.arch }}.dmg" \
+            --output build/activitywatch.dmg
+      - name: Build disk image
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          python packaging/build_release.py \
+            --version "$version" \
+            --activitywatch-archive build/activitywatch.dmg \
+            --output dist
+      - name: Upload disk image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aw-agent-focus-macos-${{ matrix.arch }}
+          path: dist/*.dmg
+
+  release:
+    name: Publish GitHub Release
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "AW Agent Focus ${GITHUB_REF_NAME}" \
+            --generate-notes

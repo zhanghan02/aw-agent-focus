@@ -12,12 +12,12 @@ import re
 import shlex
 import socket
 import sqlite3
-import subprocess
 import sys
 from time import monotonic, sleep
 import tomllib
 
 from agent_hook import DATA_DIR, DEFAULT_AW_URL, atomic_write, aw_request, bucket_path, loopback_url
+from activitywatch import ActivityWatchInstallation, find_activitywatch, launch_activitywatch
 
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -179,17 +179,8 @@ def manage_hooks(args):
 
 
 def aw_executable():
-    for env, relative in (
-        ("LOCALAPPDATA", "Programs/ActivityWatch/aw-qt.exe"),
-        ("ProgramFiles", "ActivityWatch/aw-qt.exe"),
-        ("ProgramFiles(x86)", "ActivityWatch/aw-qt.exe"),
-    ):
-        parent = os.environ.get(env)
-        if parent:
-            candidate = Path(parent) / relative
-            if candidate.is_file():
-                return candidate
-    return None
+    installation = find_activitywatch()
+    return installation.executable if installation else None
 
 
 def pythonw_executable(python_exe=None):
@@ -339,14 +330,12 @@ def t3_probe_status():
 
 
 def launch_detached_aw(executable):
-    subprocess.Popen(
-        [str(executable)],
-        cwd=executable.parent,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=(subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0,
-    )
+    if isinstance(executable, ActivityWatchInstallation):
+        return launch_activitywatch(executable)
+    installation = find_activitywatch()
+    if installation is None or installation.executable != Path(executable):
+        installation = ActivityWatchInstallation(Path(executable))
+    return launch_activitywatch(installation)
 
 
 def get_aw(path, timeout=0.6):
@@ -358,7 +347,7 @@ def get_aw(path, timeout=0.6):
 
 def status(args):
     data_dir = resolve_data_dir(getattr(args, "data_dir", None))
-    executable = aw_executable()
+    installation = find_activitywatch()
     config_path = args.config_path or window_config_path()
     poll_time = None
     config_error = None
@@ -391,7 +380,8 @@ def status(args):
         pending = 0
     t3_info = t3_probe_status()
     result = {
-        "aw_qt_path": str(executable) if executable else None,
+        "aw_qt_path": str(installation.display_path) if installation else None,
+        "aw_installation_source": installation.source if installation else None,
         "window_config_path": str(config_path),
         "poll_time": poll_time,
         "config_error": config_error,
@@ -451,16 +441,16 @@ def wait_for_watcher():
 
 
 def configure_aw(args):
-    executable = aw_executable()
+    installation = find_activitywatch()
     running = isinstance(get_aw("info"), dict) if args.start else False
-    if os.name != "nt" and (args.autostart is not None or args.autostart_services is not None or (args.start and not running)):
-        raise ValueError("Start ActivityWatch manually on this platform")
-    if (args.autostart or (args.start and not running)) and executable is None:
-        raise ValueError("aw-qt.exe not found in the ActivityWatch installation directories")
+    if os.name != "nt" and (args.autostart is not None or args.autostart_services is not None):
+        raise ValueError("ActivityWatch autostart configuration is only implemented on Windows")
+    if (args.autostart or (args.start and not running)) and installation is None:
+        raise ValueError("ActivityWatch was not found. Install it or set AW_ACTIVITYWATCH_PATH")
     path = args.config_path or window_config_path()
     changed = update_poll_time(path, args.poll_time)
     if args.autostart is not None:
-        configure_autostart(executable, args.autostart)
+        configure_autostart(installation.executable if installation else None, args.autostart)
     if getattr(args, "autostart_services", None) is not None:
         configure_companion_autostart(
             args.autostart_services,
@@ -473,7 +463,7 @@ def configure_aw(args):
         print("A separate ActivityWatch Startup shortcut is still present.")
     if args.start:
         if not running:
-            launch_detached_aw(executable)
+            launch_detached_aw(installation)
         elif changed:
             print("Restart ActivityWatch to apply the new poll_time to the running watcher.")
         if not wait_for_watcher():
