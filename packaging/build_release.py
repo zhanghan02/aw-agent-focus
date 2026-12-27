@@ -135,6 +135,8 @@ def make_macos_binaries_executable(root: Path) -> None:
 
 
 def build_windows(stage: Path, output: Path, version: str, activitywatch: Path) -> Path:
+    stage = stage.resolve()
+    output = output.resolve()
     build = ROOT / "build/release"
     dist = build / "dist"
     work = build / "work"
@@ -160,6 +162,8 @@ def build_windows(stage: Path, output: Path, version: str, activitywatch: Path) 
 
 
 def build_macos(stage: Path, output: Path, version: str, activitywatch: Path) -> Path:
+    stage = stage.resolve()
+    output = output.resolve()
     build = ROOT / "build/release"
     dist = build / "dist"
     work = build / "work"
