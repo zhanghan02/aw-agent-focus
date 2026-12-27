@@ -74,7 +74,7 @@ python3 server.py --demo
 仓库的 GitHub Release workflow 会在发布 `v*` 标签后生成桌面安装包，并把官方 ActivityWatch 一起放入安装包。
 
 - Windows 提供 x64 `.exe` 安装器
-- macOS 提供 Apple Silicon 和 Intel `.dmg`
+- macOS 提供 Apple Silicon `.dmg`
 - 启动器会先启动 ActivityWatch，再启动本地看板并打开浏览器
 - macOS 首次运行需要在「系统设置 → 隐私与安全性 → 辅助功能」允许 ActivityWatch 读取前台窗口
 
