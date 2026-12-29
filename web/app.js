@@ -37,7 +37,8 @@ const metricKeys = ["task_deep_minutes", "task_interruptions", "task_distraction
 const state = {
   dates: null, day: null, reports: new Map(),
   request: 0, loading: false, saving: false, refreshing: false,
-  sessionFilter: "top", loadedAt: 0, focusLockUntil: 0,
+  sessionFilter: "top", heatmapScrolled: false,
+  loadedAt: 0, focusLockUntil: 0,
 };
 const query = new URLSearchParams(location.search);
 const instantMotion = query.get("instant") === "1";
@@ -196,17 +197,36 @@ async function getReport(date, reports) {
   return reports.get(date);
 }
 
-async function load(date, refreshDates = false, restoreDayFocus = false) {
+async function load(date, refreshDates = false, restoreDayFocus = false, forceFresh = false) {
   const request = ++state.request;
   state.loading = true;
   state.refreshing = refreshDates;
   $("refresh").disabled = true;
   feedback();
   try {
-    const dates = refreshDates ? await api("/api/dates") : state.dates;
-    const selected = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : dates.selected_date;
+    const requestedDate = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : "";
+    let dates = state.dates;
     const reports = refreshDates ? new Map() : state.reports;
-    const day = selected ? await getReport(selected, reports) : null;
+    let day = null;
+    if (refreshDates) {
+      const params = new URLSearchParams({ include_day: "1" });
+      if (requestedDate) params.set("date", requestedDate);
+      if (forceFresh) params.set("fresh", "1");
+      const bundle = await api("/api/dates?" + params.toString());
+      const bundledDay = bundle.day_report || null;
+      delete bundle.day_report;
+      dates = bundle;
+      const selected = requestedDate || dates.selected_date;
+      if (bundledDay && bundledDay.date === selected) {
+        reports.set(selected, Promise.resolve(bundledDay));
+        day = bundledDay;
+      } else if (selected) {
+        day = await getReport(selected, reports);
+      }
+    } else {
+      const selected = requestedDate || dates.selected_date;
+      day = selected ? await getReport(selected, reports) : null;
+    }
     if (request !== state.request) return false;
     state.dates = dates;
     const lockInfo = day?.focus_lock || dates?.focus_lock;
@@ -289,8 +309,17 @@ async function toggleFocusLock() {
   }
 }
 
+const isoWeekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+function heatmapLevel(day) {
+  if (!day?.active_minutes) return 0;
+  const score = focusScore(day) ?? 0;
+  return score >= 80 ? 5 : score >= 65 ? 4 : score >= 50 ? 3 : score >= 38 ? 2 : 1;
+}
+
 function renderDates() {
-  const { days, mode, aw_healthy, aw_url, web_watcher, web_buckets, t3_probe } = state.dates;
+  const { days, heatmap_days: rawHeatDays, mode, aw_healthy, aw_url, web_watcher, web_buckets, t3_probe, selected_date: latestSelected } = state.dates;
+  const heatDays = rawHeatDays?.length ? rawHeatDays : days;
   const badge = $("mode");
   badge.className = "mode " + (mode === "demo" ? "demo" : aw_healthy ? "live" : "offline");
   const probeSuffix = (web_watcher ? " · Web 域名" : " · 仅窗口标题") + (t3_probe ? " · T3 探针" : "");
@@ -305,8 +334,7 @@ function renderDates() {
          : "未检测到 aw-watcher-web 浏览器扩展，当前使用窗口标题回退分类",
        t3_probe ? "已接入 T3 Code 本地只读生命周期探针" : ""].filter(Boolean).join(" · ")
     : "使用虚构工作日数据（含 aw-watcher-web 域名级融合演示）";
-  const maxFocus = peak(days.map(day => day.task_deep_minutes));
-  const maxOpens = peak(days.map(day => day.task_interruptions));
+
   const milestone = days.findIndex(day => day.guard_esc_saves > 0);
   const before = days.slice(0, Math.max(0, milestone)).filter(day => day.active_minutes > 0)
     .sort((a, b) => focusScore(a) - focusScore(b) || b.task_interruptions - a.task_interruptions)[0];
@@ -317,35 +345,150 @@ function renderDates() {
   const next = afterSelected ? before : after;
   compare.onclick = () => selectDate(next?.date);
   if (next) compare.title = "切到 " + next.date + (afterSelected ? "（防抖前最低分）" : "（防抖后最新）");
-  $("dates").replaceChildren(...days.map((day, index) => {
-    const score = focusScore(day);
-    const choice = button(null, "day" + (index === milestone ? " milestone-day" : ""), () => selectDate(day.date, true));
-    choice.setAttribute("aria-pressed", String(day.date === state.day?.date));
-    const label = element("time", "", shortDate(day.date));
-    label.dateTime = day.date;
-    const dayName = weekdays.format(new Date(day.date + "T12:00:00"));
-    const top = element("span", "day-top");
-    top.append(label, element("span", "weekday", dayName), element("span", "badge day-score " + scoreTone(score), number(score, 0)));
-    const mini = element("span", "mini");
-    const streams = element("span", "mini-streams");
-    for (const [value, max, color] of [[day.task_deep_minutes, maxFocus, "focus"], [day.task_interruptions, maxOpens, "rose"]]) {
-      const track = element("span", "mini-track");
-      const bar = element("i");
-      bar.style.width = (value / max * 100) + "%";
-      bar.style.background = "var(--" + color + ")";
-      track.append(bar);
-      streams.append(track);
+
+  if (!heatDays.length) {
+    $("dates").replaceChildren();
+    $("heatmap-months").replaceChildren();
+    $("heatmap-stats").replaceChildren();
+    $("heatmap-range").textContent = "";
+    return;
+  }
+
+  const firstDateObj = new Date(heatDays[0].date + "T12:00:00");
+  const leadPad = (firstDateObj.getDay() + 6) % 7;
+  const totalSlots = leadPad + heatDays.length;
+  const totalWeeks = Math.ceil(totalSlots / 7);
+  const trailPad = totalWeeks * 7 - totalSlots;
+  const firstYm = heatDays[0].date.slice(0, 7).replace("-", ".");
+  const lastYm = heatDays.at(-1).date.slice(0, 7).replace("-", ".");
+  $("heatmap-range").textContent = `近 ${totalWeeks} 周 · ${firstYm} – ${lastYm}`;
+
+  const monthsRoot = $("heatmap-months");
+  monthsRoot.style.setProperty("--weeks", totalWeeks);
+  const monthMarks = [];
+  let seenMonth = "";
+  for (let i = 0; i < heatDays.length; i++) {
+    const ym = heatDays[i].date.slice(0, 7);
+    if (ym !== seenMonth) {
+      seenMonth = ym;
+      const weekCol = Math.floor((leadPad + i) / 7);
+      monthMarks.push({ weekCol, label: Number(ym.slice(5)) + "月" });
     }
-    const dayShield = element("span", "day-shield");
-    if (day.guard_esc_saves) dayShield.append(icon("shield"));
-    mini.append(streams, dayShield);
-    mini.setAttribute("aria-hidden", "true");
-    choice.setAttribute("aria-label", day.date + " " + dayName + "，稳态 " + number(score, 0)
-      + "，深水区 " + number(day.task_deep_minutes) + " 分钟，疑似干扰 " + number(day.task_interruptions)
-      + " 次，Esc 挽回 " + number(day.guard_esc_saves) + " 次");
-    choice.append(top, mini);
-    return choice;
-  }));
+  }
+  const monthFrag = document.createDocumentFragment();
+  let prevCol = -99;
+  for (let i = 0; i < monthMarks.length; i++) {
+    const { weekCol, label } = monthMarks[i];
+    const nextCol = monthMarks[i + 1]?.weekCol ?? 999;
+    if (i === 0 && nextCol - weekCol < 3) continue;
+    if (weekCol - prevCol < 3) continue;
+    const span = element("span", "", label);
+    span.style.gridColumnStart = String(weekCol + 1);
+    monthFrag.append(span);
+    prevCol = weekCol;
+  }
+  monthsRoot.replaceChildren(monthFrag);
+
+  const cellsFrag = document.createDocumentFragment();
+  for (let p = 0; p < leadPad; p++) {
+    const pad = element("span", "hm-cell hm-future");
+    pad.setAttribute("aria-hidden", "true");
+    cellsFrag.append(pad);
+  }
+
+  let activeCount = 0;
+  let totalScore = 0;
+  let totalDeepMinutes = 0;
+  let totalSaves = 0;
+  let curStreak = 0;
+  let maxStreak = 0;
+  const selectedDate = state.day?.date;
+
+  for (let i = 0; i < heatDays.length; i++) {
+    const day = heatDays[i];
+    const active = day.active_minutes > 0;
+    const score = focusScore(day);
+    if (active) {
+      activeCount++;
+      totalScore += score ?? 0;
+      totalDeepMinutes += day.task_deep_minutes || 0;
+      curStreak++;
+      if (curStreak > maxStreak) maxStreak = curStreak;
+    } else {
+      curStreak = 0;
+    }
+    totalSaves += day.guard_esc_saves || 0;
+
+    const level = heatmapLevel(day);
+    const dayName = isoWeekdays[(leadPad + i) % 7];
+    const cell = element(
+      "button",
+      "hm-cell hm-level-" + level + (day.guard_esc_saves > 0 ? " has-shield" : ""),
+    );
+    cell.type = "button";
+    cell.dataset.date = day.date;
+    const tip = active
+      ? `${day.date} ${dayName} · 稳态 ${number(score, 0)} 分\n深水区 ${number(day.task_deep_minutes)} 分钟 · 活跃 ${number(day.active_minutes)} 分钟\n疑似干扰 ${number(day.task_interruptions, 0)} 次`
+        + (day.guard_esc_saves ? ` · 🛡 Esc 挽回 ${number(day.guard_esc_saves, 0)} 次` : "")
+      : `${day.date} ${dayName}\n未采集前台活动`;
+    cell.dataset.tooltip = tip;
+    cell.setAttribute("aria-label", tip.replace(/\n/g, "，"));
+    cell.setAttribute("aria-pressed", String(day.date === selectedDate));
+    cellsFrag.append(cell);
+  }
+
+  for (let p = 0; p < trailPad; p++) {
+    const pad = element("span", "hm-cell hm-future");
+    pad.setAttribute("aria-hidden", "true");
+    cellsFrag.append(pad);
+  }
+  $("dates").replaceChildren(cellsFrag);
+
+  const scrollBox = $("heatmap-scroll");
+  if (!state.heatmapScrolled && scrollBox) {
+    scrollBox.scrollLeft = scrollBox.scrollWidth;
+    state.heatmapScrolled = true;
+  }
+
+  const currentRow = heatDays.find(d => d.date === selectedDate) || days.find(d => d.date === selectedDate);
+  const currentScore = focusScore(currentRow);
+  const currentIdx = heatDays.findIndex(d => d.date === selectedDate);
+  const currentWeekday = currentIdx >= 0 ? isoWeekdays[(leadPad + currentIdx) % 7] : "";
+  const deepHoursText = totalDeepMinutes >= 60
+    ? `${number(totalDeepMinutes / 60, 1)} 小时`
+    : `${number(totalDeepMinutes, 0)} 分钟`;
+
+  const statTile = (title, val, sub, actionNode = null) => {
+    const box = element("div", "hm-stat");
+    const head = element("div", "hm-stat-label");
+    head.append(element("span", "", title));
+    if (actionNode) head.append(actionNode);
+    box.append(head, element("div", "hm-stat-value", val), element("div", "hm-stat-sub", sub));
+    return box;
+  };
+
+  const jumpBack = selectedDate && latestSelected && selectedDate !== latestSelected
+    ? button("回到最新", "hm-jump-btn", () => selectDate(latestSelected, true))
+    : null;
+
+  const avgScore = activeCount ? Math.round(totalScore / activeCount) : null;
+  $("heatmap-stats").replaceChildren(
+    statTile(
+      "活跃采集 / 均分",
+      activeCount ? `${activeCount} 天 · 均分 ${avgScore}` : "0 天",
+      `当前连续 ${curStreak} 天 · 最长 ${maxStreak} 天`,
+    ),
+    statTile("累计深水区", deepHoursText, `合计 ${number(totalDeepMinutes, 0)} 分钟专注`),
+    statTile("护盾累计拦截", `${number(totalSaves, 0)} 次`, `估算挽回 ${number(totalSaves * 4, 0)} 分钟`),
+    statTile(
+      "当前查看",
+      selectedDate ? `${shortDate(selectedDate)} ${currentWeekday}` : "—",
+      currentRow?.active_minutes
+        ? `稳态 ${number(currentScore, 0)} 分 · 深水区 ${number(currentRow.task_deep_minutes)}m`
+        : "当天无采集记录",
+      jumpBack,
+    ),
+  );
 }
 
 function renderHero(day, dailySummary, baseline) {
@@ -422,7 +565,7 @@ function buildGauge() {
   }
   svg.append(graphic("text", { x: 90, y: 95, class: "gauge-number", "text-anchor": "middle" }),
     graphic("text", { x: 90, y: 113, class: "gauge-scale", "text-anchor": "middle" }, "/ 100"));
-  svg.append(graphic("title", {}, "参考任务专注时长、疑似干扰次数、提交后打开干扰应用的比例与过载小时，不直接按窗口切换扣分"));
+  svg.append(graphic("title", {}, "按全天同一目标专注时长、疑似干扰次数、提交后打开干扰应用的比例和过载小时评分"));
   $("gauge").replaceChildren(svg);
   return svg;
 }
@@ -434,10 +577,10 @@ function renderKpis(data) {
     + (data.guard_work_chats ? "（含工作沟通 " + number(data.guard_work_chats, 0) + " 次）" : "")
     + (data.guard_nudges ? " · 召回 " + number(data.guard_nudges, 0) + " 次" : "");
   const cards = [
-    ["任务连续专注", "focus", "分钟", focusDetail, "分钟", 1],
+    ["目标连续专注", "focus", "分钟", focusDetail, "分钟", 1],
     ["疑似干扰", "rose", "次", "原始打开 " + number(data.distraction_opens, 0) + " 次 · 不含已确认协作", "次", 0],
     ["提交后打开干扰应用", "purple", "%", "60 秒内 · " + number(data.agent_prompts, 0) + " 次提交", "百分点", 1],
-    ["任务切换", "amber", "次", switchDetail, "次", 0],
+    ["目标切换", "amber", "次", switchDetail, "次", 0],
     ["微摩擦护盾战绩", "shield", "次", shieldDetail, "次", 0],
   ];
   const days = state.dates.days;
@@ -1107,7 +1250,7 @@ function renderTrend(days, selectedDate) {
     empty(root, "暂无趋势数据");
     return;
   }
-  const width = 560, height = 200, left = 32, right = 531, top = 27, bottom = 144;
+  const width = 620, height = 168, left = 32, right = 590, top = 24, bottom = 118;
   const step = (right - left) / days.length;
   const focusPeak = Math.max(0, ...activeDays.map(day => day.task_deep_minutes));
   const maxFocus = focusPeak > 0 ? chartLimit(focusPeak) : 60;
@@ -1151,9 +1294,9 @@ function renderTrend(days, selectedDate) {
   }
   if (firstGuard >= 0) {
     const labelX = cap(milestone - 9, left, width - 154);
-    svg.append(graphic("line", { x1: milestone, x2: milestone, y1: 18, y2: 183, class: "trend-milestone" }),
-      graphic("rect", { x: labelX, y: 0, width: 144, height: 18, rx: 5, class: "milestone-label" }),
-      graphic("text", { x: labelX + 72, y: 12.3, "text-anchor": "middle", class: "milestone-text" },
+    svg.append(graphic("line", { x1: milestone, x2: milestone, y1: 17, y2: 151, class: "trend-milestone" }),
+      graphic("rect", { x: labelX, y: 0, width: 144, height: 17, rx: 5, class: "milestone-label" }),
+      graphic("text", { x: labelX + 72, y: 11.8, "text-anchor": "middle", class: "milestone-text" },
         state.dates.mode === "demo" ? "🛡 启用 2.5s 微摩擦网关" : "🛡 首次记录 Esc 挽回"));
   }
 
@@ -1162,21 +1305,21 @@ function renderTrend(days, selectedDate) {
     const active = day.date === selectedDate;
     const sampled = day.active_minutes > 0;
     const group = graphic("g", { class: "trend-point", role: "button", "aria-pressed": active });
-    group.append(graphic("rect", { x: x - step / 2, y: 20, width: step, height: height - 20, fill: "transparent" }),
-      graphic("line", { x1: x, x2: x, y1: top, y2: 181, class: "trend-crosshair" }),
-      graphic("text", { x, y: 195, "text-anchor": "middle", class: active ? "selected-label" : "chart-label" }, shortDate(day.date)));
+    group.append(graphic("rect", { x: x - step / 2, y: 18, width: step, height: height - 18, fill: "transparent" }),
+      graphic("line", { x1: x, x2: x, y1: top, y2: 149, class: "trend-crosshair" }),
+      graphic("text", { x, y: 163, "text-anchor": "middle", class: active ? "selected-label" : "chart-label" }, shortDate(day.date)));
     if (sampled) {
       group.append(graphic("circle", { cx: x, cy: point.focus.y, r: active ? 4.4 : 3.2, class: "trend-focus-dot" }),
         graphic("circle", { cx: x, cy: point.opens.y, r: active ? 4.4 : 3.2, class: "trend-open-dot" }));
     } else {
       group.append(graphic("line", { x1: x - step * .42, x2: x + step * .42, y1: bottom, y2: bottom, class: "trend-missing-line" }),
-        graphic("rect", { x: x - 20, y: bottom + 13, width: 40, height: 18, rx: 5, class: "trend-missing-pill" }),
-        graphic("text", { x, y: bottom + 25.5, "text-anchor": "middle", class: "trend-missing-label" }, "未采集"));
+        graphic("rect", { x: x - 20, y: bottom + 10, width: 40, height: 17, rx: 5, class: "trend-missing-pill" }),
+        graphic("text", { x, y: bottom + 22, "text-anchor": "middle", class: "trend-missing-label" }, "未采集"));
     }
     if (day.guard_esc_saves) {
-      const barHeight = 21 * day.guard_esc_saves / maxGuard;
-      group.append(graphic("rect", { x: x - 8, y: 181 - barHeight, width: 16, height: barHeight, rx: 3, fill: guardFill }),
-        graphic("text", { x: x + 12, y: 179, class: "guard-count" }, number(day.guard_esc_saves, 0)));
+      const barHeight = 18 * day.guard_esc_saves / maxGuard;
+      group.append(graphic("rect", { x: x - 8, y: 149 - barHeight, width: 16, height: barHeight, rx: 3, fill: guardFill }),
+        graphic("text", { x: x + 12, y: 147, class: "guard-count" }, number(day.guard_esc_saves, 0)));
     }
     tooltipFor(group, day.date + (sampled ? "\n深水区 " + number(day.task_deep_minutes) + " 分钟 · 疑似干扰 "
       + number(day.task_interruptions) + " 次\nEsc 挽回 " + number(day.guard_esc_saves) + " 次" : "\n未采集前台活动"));
@@ -1371,9 +1514,9 @@ function renderTaskFlow(day) {
   const pending = row => ["possible", "unknown"].includes(row.status);
   const labels = { same: "同一任务", possible: "疑似关联", unknown: "未知", different: "不同任务", interrupted: "疑似干扰", mixed: "部分调整" };
   const routeTypes = { return: "往返", chain: "连续操作", pair: "相邻两步" };
-  $("task-summary").textContent = `跨窗口协作 ${number(metrics.task_linked_minutes)} 分钟 · 识别到任务切换 ${metrics.task_switches || 0} 次`
+  $("task-summary").textContent = `跨窗口协作 ${number(metrics.task_linked_minutes)} 分钟 · 识别到目标切换 ${metrics.task_switches || 0} 次`
     + (metrics.task_return_seconds == null ? "" : ` · 干扰后返回中位 ${duration(metrics.task_return_seconds)}`);
-  $("task-summary").title = "任务切换只计明确不同的步骤；返回用时从离开到切回，不代表思路已恢复。";
+  $("task-summary").title = "同一目标下切换子任务不重复计数。返回用时从离开到切回，不代表思路已恢复。";
   $("task-longest").textContent = longest
     ? `最长 ${duration(longest.seconds)}　${longest.start_label} – ${longest.end_label}　${activityLabel(longest)}（合并 ${longest.switches} 次切换）`
     : "暂无可识别的连续工作片段";
@@ -1551,22 +1694,204 @@ function legacySwitchTimes(windows, ops) {
   return times.sort((a, b) => a - b);
 }
 
-function trajectoryData(day, goals) {
+const CLUSTER_THEMES = [
+  { solid: "#2563eb", lightSoft: "#dbeafe", lightInk: "#1e40af", darkSoft: "#1c3564", darkInk: "#dbeafe" },
+  { solid: "#0d9488", lightSoft: "#ccfbf1", lightInk: "#115e59", darkSoft: "#124241", darkInk: "#ccfbf1" },
+  { solid: "#7c3aed", lightSoft: "#ede9fe", lightInk: "#5b21b6", darkSoft: "#342261", darkInk: "#ede9fe" },
+  { solid: "#d97706", lightSoft: "#fef3c7", lightInk: "#92400e", darkSoft: "#4b3212", darkInk: "#fef3c7" },
+  { solid: "#0284c7", lightSoft: "#e0f2fe", lightInk: "#075985", darkSoft: "#143955", darkInk: "#e0f2fe" },
+  { solid: "#16a34a", lightSoft: "#dcfce7", lightInk: "#166534", darkSoft: "#164229", darkInk: "#dcfce7" },
+  { solid: "#c026d3", lightSoft: "#fae8ff", lightInk: "#86198f", darkSoft: "#461c52", darkInk: "#fae8ff" },
+  { solid: "#4f46e5", lightSoft: "#e0e7ff", lightInk: "#3730a3", darkSoft: "#25275f", darkInk: "#e0e7ff" },
+  { solid: "#65a30d", lightSoft: "#ecfccb", lightInk: "#3f6212", darkSoft: "#2b3e14", darkInk: "#ecfccb" },
+  { solid: "#0891b2", lightSoft: "#cffafe", lightInk: "#155e75", darkSoft: "#143d4c", darkInk: "#cffafe" },
+  { solid: "#b45309", lightSoft: "#ffedd5", lightInk: "#7c2d12", darkSoft: "#462612", darkInk: "#ffedd5" },
+  { solid: "#9333ea", lightSoft: "#f3e8ff", lightInk: "#6b21a8", darkSoft: "#3a1e5c", darkInk: "#f3e8ff" },
+];
+const WINDOW_WORK_THEMES = [
+  { solid: "#3b82c4", lightSoft: "#e1effa", lightInk: "#1e4b75", darkSoft: "#1d3752", darkInk: "#d7eaf8" },
+  { solid: "#2b9384", lightSoft: "#daf3ee", lightInk: "#17544c", darkSoft: "#173f3b", darkInk: "#d2f1eb" },
+  { solid: "#6c63c9", lightSoft: "#e8e6fb", lightInk: "#3d3584", darkSoft: "#2c2856", darkInk: "#e4e1fa" },
+  { solid: "#3d8b5e", lightSoft: "#dff2e6", lightInk: "#1f5436", darkSoft: "#1b3d2b", darkInk: "#d7efe0" },
+  { solid: "#2c88a8", lightSoft: "#ddf0f7", lightInk: "#184e63", darkSoft: "#173a49", darkInk: "#d4ecf5" },
+  { solid: "#8a5ab8", lightSoft: "#efe5f9", lightInk: "#522e75", darkSoft: "#37234d", darkInk: "#ebdDF7" },
+  { solid: "#a67c2e", lightSoft: "#f7eed8", lightInk: "#634712", darkSoft: "#413216", darkInk: "#f4e7c8" },
+  { solid: "#4c72b0", lightSoft: "#e3eaf6", lightInk: "#27416d", darkSoft: "#21324f", darkInk: "#dce6f5" },
+];
+const WINDOW_OTHER_THEMES = [
+  { solid: "#7c8fa1", lightSoft: "#e2e8ee", lightInk: "#3e4f5e", darkSoft: "#273340", darkInk: "#cbd6e2" },
+  { solid: "#8b879e", lightSoft: "#e7e5ee", lightInk: "#48445a", darkSoft: "#2d2b3b", darkInk: "#d4d1e2" },
+  { solid: "#76948d", lightSoft: "#e0ece9", lightInk: "#3a544e", darkSoft: "#243633", darkInk: "#c8dcd7" },
+  { solid: "#968a7c", lightSoft: "#ece7e1", lightInk: "#574c40", darkSoft: "#36302a", darkInk: "#dfd7cd" },
+  { solid: "#7a8da8", lightSoft: "#e2e8f1", lightInk: "#3b4c63", darkSoft: "#263142", darkInk: "#cbd5e4" },
+];
+const DISTRACTION_THEMES = [
+  { solid: "#eb634b", lightSoft: "#ffd9cf", lightInk: "#9c2b19", darkSoft: "#4e201b", darkInk: "#ffd9cf" },
+  { solid: "#e04f65", lightSoft: "#ffd7df", lightInk: "#961e34", darkSoft: "#4c1d28", darkInk: "#ffd7df" },
+  { solid: "#e87448", lightSoft: "#ffdfd1", lightInk: "#993815", darkSoft: "#4d2619", darkInk: "#ffdfd1" },
+];
+const OFFLINE_THEME = {
+  solid: "#8b6fc9", lightSoft: "#ebe4fa", lightInk: "#4d3584", darkSoft: "#332850", darkInk: "#e5dcf8",
+};
+const GENERIC_TASK_CORES = new Set(["理解项目目标", "首页", "搜索", "欢迎回来", "新对话", "新建会话"]);
+
+function resolveThemeEntry(entry, darkMode) {
+  return {
+    solid: entry.solid,
+    soft: darkMode ? entry.darkSoft : entry.lightSoft,
+    ink: darkMode ? entry.darkInk : entry.lightInk,
+  };
+}
+
+function hashString(text) {
+  let h = 2166136261;
+  const s = String(text || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function normalizeTaskCore(name) {
+  let s = String(name || "").trim();
+  s = s.replace(/\s*[(\[（【]\d+[)\]）】]\s*$/, "");
+  s = s.replace(/\s*·\s*独立$/, "");
+  s = s.replace(/^(?:查阅资料\s*·\s*|查看\s+)/, "");
+  return s.replace(/[\s·\-_/|:：]+/g, "").toLowerCase();
+}
+
+let currentTimelinePalette = null;
+
+function buildTimelinePalette(day, darkMode) {
+  const book = day?.task_book;
+  const rawCatalog = book?.catalog || {};
+  const windows = day?.timeline?.segments || [];
+  const hasBookOps = Boolean(book?.ops?.length);
+  const sourceOps = hasBookOps ? book.ops : windows;
+
+  // Synthesize a lightweight catalog if task_book is absent (--original mode).
+  const catalog = { ...rawCatalog };
+  const normalizedOps = sourceOps.map((o, idx) => {
+    const start = o.start;
+    const end = o.end;
+    const sec = Math.max(0, end - start);
+    const kind =
+      o.kind === "distraction" || o.kind === "distraction_glance"
+        ? "distraction"
+        : o.work || ["deep_focus", "focused_work", "co_work"].includes(o.kind)
+          ? "work"
+          : "other";
+    if (hasBookOps) {
+      return { objective: o.objective, seconds: o.seconds ?? sec, app: o.app || "", task: o.task || null, known: Boolean(o.known), work: Boolean(o.work), kind };
+    }
+    const rawTitle = String(o.title || "").trim();
+    const known = kind === "work" && Boolean(rawTitle) && rawTitle.toLowerCase() !== String(o.app || "").toLowerCase();
+    let tid = null;
+    if (known) {
+      const [projPart, topicPart] = rawTitle.includes(" / ") ? rawTitle.split(" / ", 2) : ["", rawTitle];
+      tid = "seg:" + normalizeTaskCore(topicPart || rawTitle);
+      if (!catalog[tid]) {
+        catalog[tid] = { name: topicPart || rawTitle, project: projPart || "未识别项目", related: [] };
+      }
+    }
+    return { idx, start, end, seconds: sec, app: o.app || "", task: tid, known, work: kind === "work", kind };
+  });
+
+  // The server assigns objectives before computing focus time and transitions.
+  // Keep original task IDs for event details, manual corrections and drill-downs.
+  const groups = day?.timeline?.goal_groups || {};
+  const clusterMeta = new Map();
+  const tidToCluster = new Map();
+  const opClusters = normalizedOps.map(o => {
+    if (!o.known || !o.work || o.kind !== "work" || !catalog[o.task]) return null;
+    const group = o.objective || groups[o.task];
+    const id = group?.id || o.task;
+    if (!clusterMeta.has(id)) {
+      clusterMeta.set(id, { id, name: group?.name || catalog[o.task].name, seconds: 0, apps: new Set() });
+    }
+    const item = clusterMeta.get(id);
+    item.seconds += o.seconds;
+    item.apps.add(displayApp(appName(o.app || "其他")));
+    tidToCluster.set(o.task, id);
+    return id;
+  });
+  const ranked = [...clusterMeta.values()].sort((a, b) => b.seconds - a.seconds);
+  ranked.forEach((item, index) => {
+    item.style = resolveThemeEntry(CLUSTER_THEMES[index % CLUSTER_THEMES.length], darkMode);
+    item.apps = [...item.apps];
+  });
+
+  const windowColorCache = new Map();
+  function windowStyle(appLabel, kind) {
+    const key = kind + ":" + appLabel;
+    if (windowColorCache.has(key)) return windowColorCache.get(key);
+    const h = hashString(appLabel);
+    const pool = kind === "distraction"
+      ? DISTRACTION_THEMES
+      : kind === "work"
+        ? WINDOW_WORK_THEMES
+        : WINDOW_OTHER_THEMES;
+    const resolved = resolveThemeEntry(pool[h % pool.length], darkMode);
+    windowColorCache.set(key, resolved);
+    return resolved;
+  }
+
+  function opStyle(opIndex, appLabel, kind, isOffline = false) {
+    if (isOffline) return { style: resolveThemeEntry(OFFLINE_THEME, darkMode), clusterId: null };
+    if (kind === "distraction") return { style: windowStyle(appLabel, "distraction"), clusterId: null };
+    const cid = opClusters[opIndex] || null;
+    if (cid && clusterMeta.has(cid)) {
+      return { style: clusterMeta.get(cid).style, clusterId: cid };
+    }
+    return { style: windowStyle(appLabel, kind), clusterId: null };
+  }
+
+  function taskStyle(tid, appRaw, kindRaw, known, objectiveId) {
+    if (objectiveId && clusterMeta.has(objectiveId)) return clusterMeta.get(objectiveId).style;
+    const appLabel = displayApp(appName(appRaw || "其他"));
+    if (kindRaw === "distraction" || kindRaw === "distraction_glance") {
+      return windowStyle(appLabel, "distraction");
+    }
+    if (known && tid && tidToCluster.has(tid)) {
+      return clusterMeta.get(tidToCluster.get(tid)).style;
+    }
+    const normKind = kindRaw === "other" || kindRaw === "unclassified" ? "other" : "work";
+    return windowStyle(appLabel, normKind);
+  }
+
+  const topClusters = ranked
+    .filter(c => !GENERIC_TASK_CORES.has(normalizeTaskCore(c.name)) && c.seconds >= 10)
+    .slice(0, 6);
+
+  const clusterNames = new Map([...clusterMeta.values()].map(c => [c.id, c.name]));
+
+  return { opStyle, taskStyle, topClusters, clusterNames, clusterMeta };
+}
+
+function trajectoryData(day, goals, palette) {
   const data = day.timeline,
     book = day.task_book,
-    epoch = data.day_start_epoch;
+    epoch = data.day_start_epoch,
+    darkMode = document.documentElement.dataset.theme === "dark",
+    pal = palette || buildTimelinePalette(day, darkMode);
   const tasks = book?.catalog || {};
   const windows = data.segments;
   const ops = book?.ops?.length ? book.ops : windows;
-  // Canvas tuples: start, end, app, task ID, class, label, operation ID, detail.
+  // Canvas tuples: start, end, app, task ID, class, label, operation ID, detail, colorStyle, clusterId, objective evidence.
   const events = [];
   let w = 0;
-  for (const o of ops) {
+  for (let opIdx = 0; opIdx < ops.length; opIdx++) {
+    const o = ops[opIdx];
     if (o.end <= o.start) continue;
     while (w < windows.length && windows[w].end <= o.start) w++;
     const source = windows[w];
     const raw = source && source.start < o.end && source.app === o.app ? source : null;
-    const title = o.known ? tasks[o.task]?.name : raw?.title;
+    let title = o.known ? tasks[o.task]?.name : raw?.title;
+    // Recover short Chinese module names clipped by the catalog tokenizer.
+    const caption = o.objective?.subtask && raw?.title?.split(" / ").at(-1);
+    if (caption && title && caption.includes(title) && /^(?:[A-Z]\d{1,2} +)?[\u4e00-\u9fff]{2,22}$/.test(caption))
+      title = caption;
     const app = displayApp(appName(o.app || "其他"));
     const kind =
       o.kind === "distraction" || o.kind === "distraction_glance"
@@ -1591,17 +1916,23 @@ function trajectoryData(day, goals) {
       end_label: new Date(o.end * 1000).toTimeString().slice(0, 8),
       duration_seconds: o.end - o.start,
     };
-    events.push([o.start - epoch, o.end - epoch, app, o.task, kind, name, o.id, detail]);
+    const { style, clusterId } = pal.opStyle(opIdx, app, kind, o.annotation_id != null);
+    events.push([o.start - epoch, o.end - epoch, app, o.task, kind, name, o.id, detail, style, clusterId, o.objective]);
   }
   if (book?.ops?.length)
     for (const z of windows) {
-      if (z.annotation_id != null)
-        events.push([z.start - epoch, z.end - epoch, "线下标记", null, "other", z.title, null, z]);
+      if (z.annotation_id != null) {
+        const { style } = pal.opStyle(-1, "线下标记", "other", true);
+        events.push([z.start - epoch, z.end - epoch, "线下标记", null, "other", z.title, null, z, style, null]);
+      }
     }
   events.sort((a, b) => a[0] - b[0]);
-  const times = goals
-    ? data.task_segments.filter((s) => s.switches).map((s) => s.start - epoch)
-    : (data.window_switch_times || legacySwitchTimes(windows, ops)).map((t) => t - epoch);
+  const windowTimes = (data.window_switch_times || legacySwitchTimes(windows, ops)).map(t => t - epoch);
+  const times = goals ? data.task_segments.filter(s => s.switches).map(s => s.start - epoch) : windowTimes;
+  const blocks = (data.focus_blocks || []).map(b => ({
+    ...b, start: b.start - epoch, end: b.end - epoch, style: pal.clusterMeta.get(b.goal)?.style,
+  })).filter(b => b.style);
+
   const ai = (book?.rounds || [])
     .map((turn) => ({
       s: turn.start - epoch,
@@ -1616,11 +1947,14 @@ function trajectoryData(day, goals) {
     for (const pin of data.agent_pins) {
       ai.push({ s: pin.timestamp - epoch, e: null, app: pin.agent, status: pin.phase, single: true });
     }
-  return { times, events, ai, tasks, length: data.day_end_epoch - epoch };
+  return { times, windowTimes, events, ai, tasks, blocks, clusterNames: pal.clusterNames, length: data.day_end_epoch - epoch };
 }
 
-function mountTrajectory(day, goals, previous, select) {
-  const D = trajectoryData(day, goals);
+function mountTrajectory(day, goals, previous, select, palette) {
+  const D = trajectoryData(day, goals, palette);
+  const focused = goals && timelineMode === "focus";
+  const longest = day.task_flow?.longest;
+  const epoch = day.timeline.day_start_epoch;
   const darkMode = document.documentElement.dataset.theme === "dark";
   const root = document.getElementById("timeline");
   const controller = new AbortController();
@@ -1703,6 +2037,7 @@ function mountTrajectory(day, goals, previous, select) {
     open: false,
     cat: null,
     app: null,
+    cluster: null,
     ai: null,
     mark: O.length ? (O.at(-1)[0] + O.at(-1)[1]) / 2 : (A.at(-1)?.s ?? begin),
   });
@@ -1711,6 +2046,12 @@ function mountTrajectory(day, goals, previous, select) {
     return d <= 90 ? 5 : d <= 1800 ? 30 : 240;
   }
   function useUnit(d) {
+    if (focused) {
+      period = 240;
+      ticks = 25;
+      maxValue = 100;
+      return;
+    }
     period = unit(d);
     let max = density(S.l);
     for (let i = lb(T, S.l); i < lb(T, S.r); i++) max = ma(max, density(T[i]));
@@ -1800,12 +2141,48 @@ function mountTrajectory(day, goals, previous, select) {
       return h;
     };
   function relevant(z, q = S) {
-    return z && (!q.cat || z[4] === q.cat) && (!q.app || z[2] === q.app);
+    return z && (!q.cat || z[4] === q.cat) && (!q.app || z[2] === q.app) && (!q.cluster || z[9] === q.cluster);
   }
   function matching(q) {
-    return q.cat || q.app ? T.filter((t) => relevant(toEvent.get(t) || at(t + 0.001), q)) : T;
+    return q.cat || q.app || q.cluster ? T.filter((t) => relevant(toEvent.get(t) || at(t + 0.001), q)) : T;
+  }
+  // Measure intersections with foreground records, never the wall-clock
+  // width of a band. An excursion or a sampling gap contributes no goal time.
+  function concentration(left, right, filter) {
+    const totals = new Map();
+    let observed = 0, best = 0, leader = null, selected = 0, last = -Infinity;
+    for (let i = ma(0, index(left)); i < O.length && O[i][0] < right; i++) {
+      const z = O[i];
+      if (z[7]?.annotation_id != null) continue;
+      const seconds = mi(right, z[1]) - ma(left, z[0]);
+      if (seconds <= 0) continue;
+      observed += seconds;
+      last = z[1];
+      if (filter && relevant(z, filter)) selected += seconds;
+      const id = z[9];
+      if (!id) continue;
+      const sum = (totals.get(id) || 0) + seconds;
+      totals.set(id, sum);
+      if (sum > best) {
+        leader = id;
+        best = sum;
+      }
+    }
+    const seconds = filter ? selected : best;
+    return { leader, seconds, observed, last, share: observed ? 100 * seconds / observed : null };
+  }
+  function focusAt(t, filter) {
+    const m = concentration(t - 240, t, filter);
+    return m.observed >= 120 && t - m.last <= 15 ? m.share : null;
+  }
+  const selection = () => S.cat || S.app || S.cluster ? S : null;
+  function reading(t) {
+    if (!focused) return density(t, activeT) + " 次";
+    const share = focusAt(t, selection());
+    return share === null ? "采样不足" : percent(share);
   }
   let rowStats = new Map(),
+    bandH = 28,
     pop = 0,
     solo = -1,
     grain;
@@ -1825,37 +2202,32 @@ function mountTrajectory(day, goals, previous, select) {
     aiRows = A.filter((a) => a.s < S.r && (a.e ?? a.s) >= S.l);
     activeT = matching(S);
   }
-  function bounds() {
+  function bounds(nextBandH) {
     W = C.clientWidth;
     tiny = W < 690;
-    x0 = tiny ? 64 : 116;
-    x1 = W - (tiny ? 9 : 24);
-    bh = tiny ? 23 : clip(Math.round(window.innerHeight / 32), 22, 30);
-    H = Math.round(clip(window.innerHeight - (W > 820 ? (window.innerHeight <= 900 ? 307 : 393) : 371), 385, 635));
-    if (tiny) H = clip(H, 345, 455);
-    H = ma(
-      H,
-      271 + (S.open ? bh * rows.length : 15) - (tiny ? 57 : 0) + ma(0, ...aiRows.map((a) => a.row - 1)) * 20,
+    x0 = tiny ? 62 : 112;
+    x1 = W - (tiny ? 9 : focused ? 36 : 24);
+    bh = tiny ? 21 : 23;
+    dy = tiny ? 16 : 18;
+    bandH = nextBandH ?? (S.open ? bh * rows.length : 28);
+    let n = ma(
+      1,
+      aiRows.reduce((p, a) => ma(p, a.row + 1), 0),
     );
+    y0 = 32;
+    y1 = y0 + (tiny ? 96 : 116);
+    topY = y1 + 15;
+    bandY = y1 + 28;
+    aiY = bandY + bandH + 22;
+    const bottomPad = !tiny ? ma(16, 25 - (n - 1) * dy) : 15;
+    H = Math.ceil(aiY + (n - 1) * dy + bottomPad);
     C.style.height = H + "px";
     let d = clip(devicePixelRatio, 1.5, 2.5);
     C.width = base.width = Math.ceil(W * d);
     C.height = base.height = Math.ceil(H * d);
     g.setTransform(C.width / W, 0, 0, C.height / H, 0, 0);
   }
-  function geometry() {
-    dy = tiny ? 18 : 20;
-    let n = ma(
-      1,
-      aiRows.reduce((p, a) => ma(p, a.row + 1), 0),
-    );
-    aiY = H - 20 - (n - 1) * dy;
-    let bandH = mix(38, bh * rows.length, open);
-    bandY = aiY - 32 - bandH;
-    y1 = bandY - 42;
-    y0 = 41;
-    topY = y1 + 19;
-  }
+  function geometry() {}
   const y = (v) => y1 - ((y1 - y0) * v) / maxValue;
   function grid() {
     let tick =
@@ -1865,29 +2237,25 @@ function mountTrajectory(day, goals, previous, select) {
     let s = tick < 60;
     for (let j = Math.ceil(l / tick); j * tick <= r; j++) {
       let xx = X(j * tick);
-      line(xx, y0 - 13, xx, y1, darkMode ? "#b6dcff16" : "#253c6211");
+      line(xx, y0 - 8, xx, y1, darkMode ? "#b6dcff16" : "#253c6211");
       line(xx, bandY - 5, xx, H - 7, darkMode ? "#b6dcff16" : "#314a6712");
-      line(xx, y1 + 1, xx, y1 + 6, "#9bafbc");
-      write(tm(tick * j, s), clip(xx, x0 + 6, x1 - 12), topY, gray, tiny ? 10 : 12, "center");
+      line(xx, y1 + 1, xx, y1 + 5, "#9bafbc");
+      write(tm(tick * j, s), clip(xx, x0 + 6, x1 - 12), topY, gray, tiny ? 10 : 11.5, "center");
     }
-    for (let n = 0; n < maxValue; n += ticks) {
+    for (let n = 0; n < maxValue + (focused ? 1 : 0); n += ticks) {
       let yy = y(n);
       g.setLineDash(n ? [2, 4] : []);
       line(x0, yy, x1, yy, n ? (darkMode ? "#93c4ef32" : "#56799735") : darkMode ? "#425972" : "#a8bece");
       g.setLineDash([]);
-      if (!tiny) write(n, x1 + 7, yy, gray, 11);
+      if (!tiny) write(focused ? n + "%" : n, x1 + 6, yy, gray, 10.5);
     }
-    let name = S.cat ? cat[S.cat] : S.app || (goals ? "任务切换" : "窗口切换");
-    write(
-      tiny && name.length > 8 ? name.slice(0, 7) + "…" : name,
-      tiny ? 1 : 6,
-      y0 + 22,
-      ink,
-      tiny ? 11 : 13,
-      "left",
-      600,
-    );
-    write("次 / " + shortName(), tiny ? 1 : 6, y0 + 43, gray, tiny ? 10 : 12);
+    const name = focused ? (selection() ? "前台占比" : "目标集中度")
+      : S.cluster ? D.clusterNames.get(S.cluster) || "选定目标"
+      : S.cat ? cat[S.cat] : S.app || (goals ? "目标切换" : "窗口切换");
+    const limit = tiny ? 5 : 8;
+    write(name.length > limit ? name.slice(0, limit - 1) + "…" : name,
+      tiny ? 1 : 6, y0 + 16, ink, tiny ? 11 : 12.5, "left", 600);
+    write(focused ? "近 4 分钟" : "次 / " + shortName(), tiny ? 1 : 6, y0 + 34, gray, tiny ? 10 : 11.5);
     if (tiny) write("0", x0 - 5, y1, gray, 10, "right");
   }
   function series(ts) {
@@ -1930,11 +2298,54 @@ function mountTrajectory(day, goals, previous, select) {
     g.fill(a);
     return a;
   }
+  function focusWave() {
+    const filter = selection();
+    const warning = S.cat === "distraction";
+    const step = (r - l) / mi(1400, ma(320, x1 - x0));
+    hitPeaks = [];
+    rawDots = [];
+    field(x0, y0 - 3, x1, y1 + 1);
+    function draw(target, background) {
+      const fill = gradient(0, y0, 0, y1, background
+        ? [[0, "#839bab38"], [1, "#839bab0a"]]
+        : warning ? [[0, "#eb634b99"], [1, "#eb634b12"]]
+        : [[0, darkMode ? "#28cdb580" : "#13ab9559"], [1, darkMode ? "#188eaa10" : "#108da008"]]);
+      let points = [];
+      function flush() {
+        if (points.length > 1) {
+          const path = trace(points);
+          const area = new Path2D(path);
+          area.lineTo(points.at(-1)[0], y1);
+          area.lineTo(points[0][0], y1);
+          area.closePath();
+          g.fillStyle = fill;
+          g.fill(area);
+          g.strokeStyle = background ? "#8ba1b287" : warning ? "#eb634b" : darkMode ? "#60dfc5" : "#087e73";
+          g.lineWidth = background ? 1 : 1.8;
+          g.stroke(path);
+        }
+        points = [];
+      }
+      for (let i = 0; i <= Math.ceil((r - l) / step); i++) {
+        const t = mi(r, l + step * i);
+        const value = focusAt(t, target);
+        const pt = [X(t), value, t];
+        if (!background) rawDots.push(pt);
+        if (value === null) flush();
+        else points.push(pt);
+      }
+      flush();
+    }
+    if (filter) draw(null, true);
+    draw(filter, false);
+    g.restore();
+  }
   function wave() {
+    if (focused) return focusWave();
     let raw = series(T),
       v = raw;
     field(x0, y0 - 5, x1, y1);
-    if (S.cat || S.app || emphasis < 1) {
+    if (S.cat || S.app || S.cluster || emphasis < 1) {
       let p = trace(raw);
       fillTrace(p, darkMode ? "#516a8785" : "#d5e2ec85");
       g.strokeStyle = "#aec3d5";
@@ -2030,13 +2441,13 @@ function mountTrajectory(day, goals, previous, select) {
   }
   function bandPos(z) {
     let i = rowIndex.get(z[2]) ?? rows.length - 1;
-    return bandY + mix(19, bh * (i + 0.5), open);
+    return bandY + mix(14, bh * (i + 0.5), open);
   }
   function bands() {
     let labelX = tiny ? 0 : 6;
     if (open < 0.82) {
       g.globalAlpha = 1 - open;
-      write(goals ? "任务光谱" : "窗口光谱", labelX, bandY + 18, ink, tiny ? 11 : 13, "left", 600);
+      write(goals ? "工作目标" : "窗口光谱", labelX, bandY + 14, ink, tiny ? 11 : 12.5, "left", 600);
       g.globalAlpha = 1;
     }
     if (open > 0.1) {
@@ -2054,7 +2465,7 @@ function mountTrajectory(day, goals, previous, select) {
           labelX,
           cy,
           name === S.app ? blue : ink,
-          tiny ? 10 : 12,
+          tiny ? 10 : 11.5,
           "left",
           S.app === name ? 650 : 500,
         );
@@ -2067,11 +2478,16 @@ function mountTrajectory(day, goals, previous, select) {
       });
       g.globalAlpha = 1;
     }
-    field(x0, bandY - 2, x1, aiY - 13);
+    field(x0, bandY - 2, x1, aiY - 11);
     const flat = open < 0.02,
       cap = flat ? 1.45 : 0.8;
-    if (flat) box(x0, bandY + 1, x1 - x0, 36, darkMode ? "#233447" : "#eff3f5", 5);
-    let items = [];
+    if (flat) box(x0, bandY + 1, x1 - x0, 26, darkMode ? "#233447" : "#eff3f5", 5);
+    // Collapse the same objective across apps, retaining the original
+    // operations for hit-testing, filters, expansion and window mode.
+    const merged = goals && flat && !S.app;
+    const items = [];
+    const spanning = new Map();
+    let bi = 0;
     for (let i = ma(0, index(l)); i < O.length && O[i][0] < r; i++) {
       let z = O[i],
         a = ma(x0, X(z[0])),
@@ -2080,19 +2496,31 @@ function mountTrajectory(day, goals, previous, select) {
       let cy = bandPos(z),
         kind = z[4],
         h =
-          mix(kind === "distraction" ? 36 : kind === "work" ? 29 : 21, bh - 8, open) *
+          mix(kind === "distraction" ? 26 : kind === "work" ? 21 : 15, bh - 6, open) *
           (1 - (z[2] !== rows[solo] ? pop * 0.83 : 0)),
         w = b - a;
+      if (merged && z[9]) {
+        while (bi < D.blocks.length && D.blocks[bi].start <= z[0]) {
+          const block = D.blocks[bi++];
+          spanning.set(block.goal, block);
+          if (block.end <= l) continue;
+          const left = ma(x0, X(block.start)), right = mi(x1, X(block.end));
+          const entry = [block.start, block.end, "", null, "work", block.name, null, null, block.style, block.goal];
+          items.push({ z: entry, a: left, b: right, w: right - left, cy, h, kind: "work" });
+        }
+        if (spanning.get(z[9])?.end > z[0]) continue;
+      }
       items.push({ z, a, b, w, cy, h, kind });
     }
     for (let pass = 0; pass < 2; pass++)
       for (let { z, a, b, w, cy, h, kind } of items) {
         let ok = relevant(z);
         if ((ok && kind === "distraction" ? 1 : 0) !== pass) continue;
-        let c = goals && kind === "work" && z[3] ? taskColor(z[3]) : stripe[kind],
+        const style = z[8] || { solid: stripe[kind], soft: "#bde7dc", ink: dark[kind] };
+        let c = style.solid,
           wide = ma(kind === "distraction" ? cap : 0.68, w - (w > 7 ? 0.9 : 0));
         const yy = cy - h / 2;
-        if (!ok) g.globalAlpha = 0.21;
+        if (!ok) g.globalAlpha = 0.2;
         if (w < 5) {
           g.fillStyle = c;
           g.fillRect(a, yy, wide, h);
@@ -2103,14 +2531,14 @@ function mountTrajectory(day, goals, previous, select) {
             yy,
             wide,
             h,
-            pastel ? { work: "#bde7dc", distraction: "#ffccbc", other: "#d5e0e5" }[kind] : c,
+            pastel ? style.soft : c,
             mi(4, w / 5),
           );
-          if (pastel && h > 12) box(a, yy, 2.5, h, c, 1.2);
-          let name = open > 0.6 || goals ? z[5] || z[2] : z[2];
+          if (pastel && h > 12) box(a, yy, 3, h, c, 1.3);
+          let name = merged && z[9] ? D.clusterNames.get(z[9]) : open > 0.6 || goals ? z[5] || z[2] : z[2];
           font(11, 550);
           if (h > 12 && w > g.measureText(name).width + 14)
-            write(name, (a + b) / 2, cy, pastel ? dark[kind] : "#fff", 11, "center", 550);
+            write(name, (a + b) / 2, cy, pastel ? style.ink : "#fff", 11, "center", 550);
         }
         g.globalAlpha = 1;
       }
@@ -2138,13 +2566,13 @@ function mountTrajectory(day, goals, previous, select) {
   }
   function agents() {
     let first = tiny ? 0 : 6;
-    write("AI 执行", first, aiY + 1, ink, tiny ? 11 : 13, "left", 600);
-    if (!tiny && H - aiY > 35) write(S.ai === null ? "点选回合" : "已选回合", first, aiY + 21, gray, 11);
+    write("AI 执行", first, aiY + 1, ink, tiny ? 11 : 12.5, "left", 600);
+    if (!tiny && H - aiY > 23) write(S.ai === null ? "点选回合" : "已选回合", first, aiY + 17, gray, 10.5);
     if (!aiRows.length) {
-      write("没有已记录的回合", x0, aiY, gray, 12);
+      write("没有已记录的回合", x0, aiY, gray, 11.5);
       return;
     }
-    field(x0 - 5, aiY - 12, x1 + 5, H);
+    field(x0 - 5, aiY - 11, x1 + 5, H);
     for (let i = 0; i < lanes.length; i++) {
       let b = aiY + i * dy;
       if (b < H) line(x0, b, x1, b, darkMode ? "#3c3750" : "#e9e6f0");
@@ -2210,24 +2638,87 @@ function mountTrajectory(day, goals, previous, select) {
     let z = clip((x - u) / (u1 - u || 1));
     return y(mix(v, v1, z * z * (3 - 2 * z)));
   }
+  let expanded = !!restoreView?.expanded;
+  const details = $("subtasks"), subtaskButton = $("subtasks-toggle");
+  function showSubtasks(id) {
+    subtaskButton.hidden = !id;
+    details.hidden = !id || !expanded;
+    subtaskButton.setAttribute("aria-expanded", String(!details.hidden));
+    subtaskButton.textContent = details.hidden ? "查看构成" : "收起构成";
+    if (details.hidden) return;
+    const parts = new Map();
+    let uncertain = 0;
+    for (const z of O) {
+      if (z[0] >= S.r || z[1] <= S.l) continue;
+      const seconds = mi(z[1], S.r) - ma(z[0], S.l);
+      if (z[9] !== id) {
+        if (!z[10] && z[2] === "Obsidian" && /^readme(\.md)?$/i.test(z[5])) uncertain += seconds;
+        continue;
+      }
+      const key = z[10]?.subtask || z[3];
+      if (!parts.has(key)) parts.set(key, { names: new Map(), apps: new Set(), reasons: new Set(), seconds: 0 });
+      const part = parts.get(key);
+      const caption = z[5] || task(z[3]);
+      const known = part.names.get(z[3]);
+      part.names.delete(z[3]);
+      part.names.set(z[3], known && known.length > caption.length ? known : caption);
+      part.apps.add(z[2]);
+      part.reasons.add(z[10]?.reason || (day.timeline.goal_groups?.[z[3]] ? "相同主题" : "原任务"));
+      part.seconds += seconds;
+    }
+    const note = $("subtask-unconfirmed");
+    note.hidden = !uncertain;
+    note.textContent = uncertain ? "Obsidian 的 README 缺少文件路径，另有 " + elapsed(uncertain) + " 未计入此目标。" : "";
+    $("subtask-list").replaceChildren(...[...parts.values()].sort((a, b) => b.seconds - a.seconds).map(part => {
+      const row = element("tr");
+      const names = [...new Set(part.names.values())];
+      const name = element("td", "", names.pop());
+      if (names.length) {
+        const aliases = element("small", "", "曾用名 · " + names.join("、"));
+        aliases.title = aliases.textContent;
+        name.append(aliases);
+      }
+      row.append(name, element("td", "", [...part.apps].join("、")),
+        element("td", "", [...part.reasons].join("、")), element("td", "", elapsed(part.seconds)));
+      return row;
+    }));
+  }
+  subtaskButton.onclick = () => {
+    expanded = !expanded;
+    summary();
+  };
+  showSubtasks(null);
   function summary() {
-    $("switches").textContent = (lb(activeT, S.r) - lb(activeT, S.l)).toLocaleString("en-US");
-    $("switches").nextElementSibling.textContent =
-      S.cat || S.app
-        ? "次切入 · " + (S.app || cat[S.cat])
-        : S.ai !== null
-          ? "次切换 · 可见时段"
-          : goals
-            ? "次任务切换"
-            : "次窗口切换";
+    const focusLabel = S.cluster ? (D.clusterNames.get(S.cluster) || "选定目标") : (S.app || cat[S.cat]);
+    const times = focused ? T : activeT;
+    $("switches").textContent = (lb(times, S.r) - lb(times, S.l)).toLocaleString("en-US");
+    const unitLabel = $("switches").nextElementSibling;
+    if (focused) {
+      const stats = concentration(S.l, S.r, selection());
+      const label = focusLabel || D.clusterNames.get(stats.leader) || "未识别目标";
+      showSubtasks(S.app || S.cat || !stats.seconds ? null : S.cluster || stats.leader);
+      $("objective-name").textContent = label;
+      $("objective-name").title = label;
+      $("objective-share").textContent = percent(stats.share);
+      $("objective-time").textContent = stats.observed
+        ? (S.cat || S.app ? "停留 " : "投入 ") + elapsed(stats.seconds) + " · 有效前台 " + elapsed(stats.observed) : "无前台记录";
+      $("objective-summary").title = (selection() ? "选中项" : "主要目标") + "占有效前台时间的比例";
+      unitLabel.textContent = "次目标切换 · " +
+        (lb(D.windowTimes, S.r) - lb(D.windowTimes, S.l)) + " 次窗口切换";
+    } else {
+      unitLabel.textContent = focusLabel ? "次切入 · " + focusLabel : goals ? "次目标切换" : "次窗口切换";
+    }
     $("aiCount").textContent = aiRows.length;
     $("aiCount").nextElementSibling.textContent = day.task_book ? "个 AI 回合" : "个 AI 事件";
-    $("range").textContent = range(S.l, S.r);
+    $("range").textContent = range(S.l, S.r, S.r - S.l < 3600 || S.l % 60 !== 0 || S.r % 60 !== 0);
     root.querySelectorAll("[data-size]").forEach((el) => {
       let v = Number(el.dataset.size) || end - begin;
       el.classList.toggle("active", Math.abs(S.r - S.l - v) < 0.01);
     });
     root.querySelectorAll("[data-cat]").forEach((el) => el.setAttribute("aria-pressed", el.dataset.cat === S.cat));
+    $("goal-key")?.querySelectorAll("button[data-cluster]").forEach((el) => {
+      el.setAttribute("aria-pressed", String(el.dataset.cluster === S.cluster));
+    });
     $("spread").setAttribute("aria-pressed", S.open);
     $("spread").lastElementChild.textContent = S.open ? "合回光谱" : "按应用展开";
     let tr = $("trail");
@@ -2236,7 +2727,10 @@ function mountTrajectory(day, goals, previous, select) {
       let indexList = history.length <= 2 ? history.map((_, i) => i) : [0, history.length - 1];
       indexList.forEach((i) => {
         let b = document.createElement("button");
-        b.textContent = i ? history[i].app || cat[history[i].cat] || range(history[i].l, history[i].r) : "全天";
+        const histFocus = history[i].cluster
+          ? D.clusterNames.get(history[i].cluster)
+          : (history[i].app || cat[history[i].cat]);
+        b.textContent = i ? histFocus || range(history[i].l, history[i].r) : "全天";
         b.onclick = () => back(i);
         tr.append(b);
         let arr = document.createElement("span");
@@ -2248,8 +2742,8 @@ function mountTrajectory(day, goals, previous, select) {
       desc.textContent =
         S.ai !== null
           ? "AI 回合 · " + task(A[S.ai].t)
-          : S.app || S.cat
-            ? (S.app || cat[S.cat]) + " · 单独查看"
+          : S.app || S.cat || S.cluster
+            ? focusLabel + " · 单独查看"
             : S.open
               ? "按应用展开"
               : "选定区间";
@@ -2271,22 +2765,24 @@ function mountTrajectory(day, goals, previous, select) {
       als = active(t),
       a = selected || als.at(-1);
     $("clock").textContent = tm(t, true);
-    $("density").textContent = "近 " + shortName() + " " + density(t, activeT) + " 次";
+    $("density").textContent = "近 " + shortName() + " " + reading(t);
     let n = index(t);
     const info = $("task");
     info.textContent = z ? "" : "无前台采样";
     if (z) {
       const swatch = document.createElement("i");
       swatch.className = "status";
-      swatch.style.background = goals && z[4] === "work" && z[3] ? taskColor(z[3]) : stripe[z[4]];
+      swatch.style.background = z[8]?.solid || stripe[z[4]];
       const topic = document.createElement("span");
       topic.textContent = z[5] || "";
       info.append(swatch, z[2], topic);
     }
     $("track-note").disabled = !z?.[7];
     $("track-pick").disabled = !z?.[6];
+    const objective = focused && z && (z[10] || day.timeline.goal_groups?.[z[3]]);
     $("record").textContent = z
-      ? range(z[0], z[1], true) + "　" + dur(z[1] - z[0]) + (z[4] === "distraction" ? " · 疑似干扰" : "")
+      ? range(z[0], z[1], true) + "　" + dur(z[1] - z[0])
+        + (z[4] === "distraction" ? " · 疑似干扰" : objective ? " · " + objective.name : "")
       : "用左右键查看相邻记录";
     $("aiTitle").textContent = a ? activityLabel({ app: a.app, title: task(a.t) }) : "没有已确认的执行回合";
     let status = !a
@@ -2329,35 +2825,37 @@ function mountTrajectory(day, goals, previous, select) {
     let t = clip(mark, l, r - 0.00001),
       x = X(t),
       z = at(t),
-      dotY = nearestDot(x);
+      dotY = focused ? focusAt(t, selection()) : nearestDot(x);
+    if (focused && dotY !== null) dotY = y(dotY);
     let ai = hot?.ai || A[S.ai];
     if (ai && ai.e) {
       let a = clip(X(ai.s), x0, x1),
         b = clip(X(ai.e), x0, x1);
-      box(a, y0 - 9, b - a, aY(ai) - y0 + 10, "#8062c90b");
+      box(a, y0 - 7, b - a, aY(ai) - y0 + 8, "#8062c90b");
       g.setLineDash([3, 3]);
-      for (let u of [a, b]) line(u, y0 - 7, u, aY(ai), violet, 0.95);
+      for (let u of [a, b]) line(u, y0 - 5, u, aY(ai), violet, 0.95);
       g.setLineDash([]);
       if (b - a > 98) {
-        if (X(ai.s) > x0 + 10) write("提交", a, y0 - 3, violet, 11, "center");
+        if (X(ai.s) > x0 + 10) write("提交", a, y0 - 3, violet, 10.5, "center");
         if (X(ai.e) < x1 - 10)
-          write(ai.status === "blocked_waiting" ? "阻塞" : "完成", b, y0 - 4, violet, 11, "center");
+          write(ai.status === "blocked_waiting" ? "阻塞" : "完成", b, y0 - 3, violet, 10.5, "center");
       }
     }
     if (drag && Math.abs(drag.x - drag.at) > 4) {
       let a = mi(drag.x, drag.at),
-        b = ma(drag.x, drag.at);
-      box(x0, 28, a - x0, H - 30, darkMode ? "#0d1c2fbc" : "#f7f9fbd4");
-      box(b, 28, x1 - b, H - 30, "#f7f9fbd4");
-      box(a, 28, b - a, H - 30, "#21588c12");
-      line(a, 26, a, H - 2, blue);
-      line(b, 26, b, H - 2, blue);
+        b = ma(drag.x, drag.at),
+        veil = darkMode ? "#0d1c2fbc" : "#f7f9fbd4";
+      box(x0, 23, a - x0, H - 25, veil);
+      box(b, 23, x1 - b, H - 25, veil);
+      box(a, 23, b - a, H - 25, "#21588c12");
+      line(a, 22, a, H - 2, blue);
+      line(b, 22, b, H - 2, blue);
       write(
         range(time(a), time(b), true) + " · " + dur(time(b) - time(a)),
         clip((a + b) / 2, 110, W - 110),
-        13,
+        11,
         ink,
-        12,
+        11.5,
         "center",
         600,
       );
@@ -2366,25 +2864,27 @@ function mountTrajectory(day, goals, previous, select) {
     for (let [u, v, tt] of hitPeaks) {
       if (Math.abs(x - u) < 25 || (ai && Math.abs(u - X(ai.s)) < 36) || (ai && Math.abs(u - X(ai.e)) < 36))
         continue;
-      write(Math.round(v) + " 次", u, y(v) - 14, darkMode ? "#9dd5ff" : "#2b6090", 11, "center", 600);
+      write(Math.round(v) + " 次", u, ma(y0 - 2, y(v) - 11), darkMode ? "#9dd5ff" : "#2b6090", 10.5, "center", 600);
     }
     let u = clip(x, x0, x1);
-    line(u, 27, u, H - 4, darkMode ? "#c1e0ff99" : "#1739518a", 1);
-    dot(u, dotY, 8, "#1666b729");
-    dot(u, dotY, 5, "#fff");
-    dot(u, dotY, 3.4, blue);
-    let label = tm(t, true) + "   " + density(t, activeT) + " 次",
-      width = 124,
+    line(u, 23, u, H - 4, darkMode ? "#c1e0ff99" : "#1739518a", 1);
+    if (dotY !== null) {
+      dot(u, dotY, 7.5, "#1666b729");
+      dot(u, dotY, 4.6, "#fff");
+      dot(u, dotY, 3.1, blue);
+    }
+    let label = tm(t, true) + "   " + reading(t),
+      width = focused ? 134 : 118,
       pos = clip(u - width / 2, 0, W - width);
-    box(pos, 0, width, 25, "#17334a", 5);
-    write(label, pos + width / 2, 12, "#fff", 12, "center", 550);
+    box(pos, 0, width, 22, "#17334a", 5);
+    write(label, pos + width / 2, 11, "#fff", 11.5, "center", 550);
     if (z && relevant(z)) {
       let a = clip(X(z[0]), x0, x1),
         b = clip(X(z[1]), x0, x1),
-        h = mix(36, bh - 6, open),
+        h = mix(26, bh - 5, open),
         c = bandPos(z);
       g.strokeStyle = darkMode ? "#e0ebff" : "#122f49";
-      g.lineWidth = 1.6;
+      g.lineWidth = 1.5;
       g.beginPath();
       g.roundRect(a - 1, c - h / 2, ma(3, b - a + 2), h, 2);
       g.stroke();
@@ -2408,28 +2908,33 @@ function mountTrajectory(day, goals, previous, select) {
     const fromL = l,
       fromR = r,
       fromM = clip(mark, l, r),
-      fromOp = open;
+      fromOp = open,
+      fromBandH = bandH;
     S = { ...S, ...q };
     S.mark = clip(S.mark, S.l, S.r - 0.0001);
     setup();
-    bounds();
+    const toBandH = S.open ? ((C.clientWidth < 690 ? 21 : 23) * rows.length) : 28;
+    bounds(fromBandH);
     summary();
     solo = rows.indexOf(S.app || old.app);
     let p0 = pop;
     let start = performance.now(),
-      duration = reduce.matches || instantMotion ? 0 : 500,
-      fromF = old.cat || old.app,
-      filter = S.cat || S.app,
+      duration = reduce.matches || instantMotion ? 0 : 420,
+      fromF = old.cat || old.app || old.cluster,
+      filter = S.cat || S.app || S.cluster,
       oldTimes = matching(old);
     function tick(n) {
       let h = duration ? clip((n - start) / duration) : 1,
-        k = 1 - (1 - h) ** 4;
+        k = 1 - (1 - h) ** 4,
+        ease = h * h * (3 - 2 * h);
       let width = (fromR - fromL) * Math.pow((S.r - S.l) / (fromR - fromL), k);
       let ratio = mix((fromM - fromL) / (fromR - fromL), (S.mark - S.l) / (S.r - S.l), k);
       mark = mix(fromM, S.mark, k);
       l = clip(mark - ratio * width, begin, end - width);
       r = l + width;
-      open = mix(fromOp, +S.open, h * h * (3 - 2 * h));
+      open = mix(fromOp, +S.open, ease);
+      const curBandH = h === 1 ? toBandH : mix(fromBandH, toBandH, ease);
+      if (Math.abs(curBandH - bandH) > 0.25 || (h === 1 && bandH !== toBandH)) bounds(curBandH);
       pop = mix(p0, S.app ? 1 : 0, k);
       if (fromF && !filter) {
         activeT = oldTimes;
@@ -2462,7 +2967,7 @@ function mountTrajectory(day, goals, previous, select) {
   function zoom(a, b, t, expand = true, which = null) {
     let w = clip(b - a, 12, end - begin),
       l = clip((a + b - w) / 2, begin, end - w);
-    change({ l, r: l + w, mark: t, open: expand, app: null, cat: null, ai: which });
+    change({ l, r: l + w, mark: t, open: expand, app: null, cat: null, cluster: null, ai: which });
   }
   function around(t, d, expanded = true) {
     zoom(t - d / 2, t + d / 2, t, expanded);
@@ -2470,7 +2975,7 @@ function mountTrajectory(day, goals, previous, select) {
   function isolate(update) {
     let q = { ...S, ...update },
       z = at(q.mark);
-    if ((q.app || q.cat) && !relevant(z, q)) {
+    if ((q.app || q.cat || q.cluster) && !relevant(z, q)) {
       let best = Infinity;
       for (let e of O) {
         if (!relevant(e, q) || e[1] <= q.l || e[0] >= q.r) continue;
@@ -2493,7 +2998,7 @@ function mountTrajectory(day, goals, previous, select) {
       peak = null,
       row = null,
       dist = 12;
-    if (yy >= aiY - 12) {
+    if (yy >= aiY - 11) {
       for (let a of aiRows) {
         let err = Math.abs(aY(a) - yy),
           u = X(a.s),
@@ -2507,7 +3012,7 @@ function mountTrajectory(day, goals, previous, select) {
       }
     }
     if (yy <= y1) peak = hitPeaks.find((pt) => Math.hypot(x - pt[0], yy - y(pt[1])) < 22);
-    if (yy >= bandY && yy < aiY - 15 && S.open) row = rows[Math.floor((yy - bandY) / bh)];
+    if (yy >= bandY && yy < bandY + bh * rows.length && S.open) row = rows[Math.floor((yy - bandY) / bh)];
     return { t: peak ? peak[2] : time(x), peak, ai, row };
   }
   function hover(e) {
@@ -2585,11 +3090,11 @@ function mountTrajectory(day, goals, previous, select) {
     if (Math.abs(start.x - p.x) > 5) {
       let a = time(mi(start.x, p.x)),
         b = time(ma(start.x, p.x));
-      zoom(a, b, (a + b) / 2);
+      zoom(a, b, (a + b) / 2, !focused);
       return;
     }
     if (p.left) {
-      if (row && row !== "其余应用" && row !== "无记录") isolate({ app: S.app === row ? null : row, cat: null });
+      if (row && row !== "其余应用" && row !== "无记录") isolate({ app: S.app === row ? null : row, cat: null, cluster: null });
       else if (p.y >= bandY && p.y < aiY - 12) $("spread").click();
       return;
     }
@@ -2631,7 +3136,12 @@ function mountTrajectory(day, goals, previous, select) {
     zoom(z[1] - 1800, z[1], (z[0] + z[1]) / 2, true);
   };
   $("parallel").onclick = () => around(busy.s + 0.5, 900);
-  $("peak").onclick = () => zoom(maxT - 240, maxT + 0.001, maxT, true);
+  $("peak").onclick = () => {
+    if (focused && longest) {
+      const a = longest.start - epoch, b = longest.end - epoch;
+      zoom(a, b, (a + b) / 2, false);
+    } else zoom(maxT - 240, maxT + 0.001, maxT, true);
+  };
   $("spread").onclick = () => change({ open: !S.open, app: null });
   $("close").onclick = () => $("help").close();
   $("info").onclick = () => $("help").showModal();
@@ -2646,7 +3156,7 @@ function mountTrajectory(day, goals, previous, select) {
   root
     .querySelectorAll("[data-cat]")
     .forEach(
-      (b) => (b.onclick = () => isolate({ cat: S.cat === b.dataset.cat ? null : b.dataset.cat, app: null })),
+      (b) => (b.onclick = () => isolate({ cat: S.cat === b.dataset.cat ? null : b.dataset.cat, app: null, cluster: null })),
     );
   function step(dir) {
     let i = index(S.mark),
@@ -2680,7 +3190,8 @@ function mountTrajectory(day, goals, previous, select) {
       if (empty || e.altKey || e.ctrlKey || e.metaKey || $("help").open) return;
       if (e.key === "Escape" && $("segment-popover").hidden) {
         e.stopPropagation();
-        back();
+        if (!details.hidden) subtaskButton.click();
+        else back();
       }
       if (["ArrowLeft", "ArrowRight"].includes(e.key)) {
         e.preventDefault();
@@ -2706,10 +3217,16 @@ function mountTrajectory(day, goals, previous, select) {
     summary();
     baseRender();
   }
+  $("goal-key").addEventListener("keydown", e => {
+    if (e.key === "Escape" && S.cluster) back();
+  }, opts);
   window.addEventListener("resize", redraw, opts);
   $("switch-estimate").textContent = !goals && !day.timeline.window_switch_times
     ? "当前服务按连续片段内的操作边界估算切换时刻，全天总数取自窗口记录。" : "";
-  $("peak").disabled = !T.length;
+  $("objective-summary").hidden = !focused || empty;
+  $("peak").lastChild.textContent = focused ? "最长专注" + (longest ? " " + duration(longest.seconds) : "") : "切换最密";
+  $("peak").title = focused && longest ? longest.title + " · " + longest.start_label + " – " + longest.end_label : "";
+  $("peak").disabled = focused ? !longest : !T.length;
   $("parallel").disabled = !busy;
   $("parallel").title = busy ? "最多 " + active(busy.s).length + " 个 AI 回合同时执行" : "当天没有 AI 回合";
   $("latest").disabled = !O.length;
@@ -2727,6 +3244,7 @@ function mountTrajectory(day, goals, previous, select) {
   if (restoreView && !empty) {
     const adapt = (q) => ({
       ...q,
+      cluster: D.clusterNames.has(q.cluster) ? q.cluster : null,
       l: Math.max(begin, q.l),
       r: q.r === restoreView.end ? end : Math.min(end, q.r),
       mark: q.mark === restoreView.latest ? init().mark : q.mark,
@@ -2743,26 +3261,34 @@ function mountTrajectory(day, goals, previous, select) {
     $("task").textContent = "暂无前台采样";
     for (const id of ["clock", "density", "record", "aiTitle", "agent", "trail", "range"]) $(id).textContent = "";
     $("switches").textContent = "0";
+    $("switches").nextElementSibling.textContent = goals ? "次目标切换" : "次窗口切换";
     $("aiCount").textContent = "0";
+    $("goal-key").hidden = true;
   }
   root
     .querySelectorAll("[data-size],[data-cat],#spread,#prev,#next,#track-note,#track-pick")
     .forEach((el) => (el.disabled = empty));
   if (!empty) redraw();
   return {
+    toggleCluster(clusterId) {
+      if (empty) return;
+      isolate({ cluster: S.cluster === clusterId ? null : clusterId, cat: null, app: null });
+    },
     dispose() {
       halt();
       controller.abort();
       drag = null;
-      return { date: day.date, view: S, history, end, latest: init().mark };
+      return { date: day.date, view: S, history, end, latest: init().mark, expanded };
     },
   };
 }
 
-let windowMode = true;
+let timelineMode = "focus";
 let trajectory;
-$("timeline-mode").addEventListener("click", () => {
-  windowMode = !windowMode;
+$("timeline-mode").addEventListener("click", event => {
+  const mode = event.target.closest("button")?.dataset.mode;
+  if (!mode || mode === timelineMode) return;
+  timelineMode = mode;
   renderTimeline(state.day.timeline);
 });
 
@@ -2777,17 +3303,26 @@ function elapsed(seconds) {
   return n < 60 ? n + " 秒" : Math.floor(n / 60) + " 分 " + String(n % 60).padStart(2, "0") + " 秒";
 }
 
-function renderEvents(events) {
+let currentEventFolds = new Map();
+
+function buildEventList(events) {
   const root = $("event-list");
   const folds = new Map();
-  $("event-panel").hidden = !events?.length;
-  if (!events?.length) return folds;
+  if (!events?.length) {
+    root.replaceChildren();
+    root.dataset.dirty = "0";
+    currentEventFolds = folds;
+    return folds;
+  }
   const opened = new Set([...root.querySelectorAll("details[open]")].map(d => d.dataset.start));
   const oldScroll = root.dataset.day === state.day?.date ? root.scrollTop : 0;
   root.dataset.day = state.day?.date || "";
+  root.dataset.dirty = "0";
   const rows = new Map((state.day?.task_book?.ops || []).map(o => [o.id, o]));
   const catalog = state.day?.task_book?.catalog || {};
+  const alternative = state.day?.task_book?.comparison?.labels;
   const compact = !$("brief-events").checked;
+  let visibleCount = 0;
   const list = document.createDocumentFragment();
   for (const e of [...events].reverse()) {
     if (!e.ids) continue;
@@ -2796,63 +3331,130 @@ function renderEvents(events) {
     const heading = element("summary");
     panel.dataset.start = String(e.start);
     panel.hidden = compact && e.duration_seconds < 10 && !opened.has(panel.dataset.start);
-    const hue = e.known ? taskColor(e.task) : e.kind === "distraction_glance" ? "var(--rose)" : "var(--quiet)";
+    if (!panel.hidden) visibleCount++;
+    const hue = currentTimelinePalette
+      ? currentTimelinePalette.taskStyle(e.task, e.app, e.kind, e.known, ops[0]?.objective?.id).solid
+      : (e.known ? taskColor(e.task) : e.kind === "distraction_glance" ? "var(--rose)" : "var(--quiet)");
     panel.style.setProperty("--event", hue);
     const title = e.known ? e.title : appName(e.app) + " · " + (e.kind === "distraction_glance" ? "疑似干扰" : "待识别");
     const path = [...new Set(ops.filter(o => o.task === e.task).map(o => o.step || appName(o.app)))];
-    const steps = element("span", "event-path", path.slice(0,4).join(" → ") + (path.length > 4 ? " …" : ""));
+    const steps = element("span", "event-path", path.slice(0, 4).join(" → ") + (path.length > 4 ? " …" : ""));
     heading.append(element("time", "", e.start_label + " – " + e.end_label), element("strong", "", title),
       steps, element("span", "event-elapsed", elapsed(e.duration_seconds)));
     if (e.other_seconds) steps.append(element("small", "", " 另计 " + elapsed(e.other_seconds)));
     panel.append(heading);
-    const body = element("div", "event-body");
-    const alternative = state.day?.task_book?.comparison?.labels;
-    if (alternative) {
-      const matched = ops.filter(o => o.task === e.task).flatMap(o => alternative[o.id] || []);
-      const names = [...new Set(matched)];
-      if (names.length) body.append(element("div", "event-compare", "MineContext 对照　" + names.join(" · ")));
+    let bodyBuilt = false;
+    const populateBody = () => {
+      if (bodyBuilt) return;
+      bodyBuilt = true;
+      const body = element("div", "event-body");
+      if (alternative) {
+        const matched = ops.filter(o => o.task === e.task).flatMap(o => alternative[o.id] || []);
+        const names = [...new Set(matched)];
+        if (names.length) body.append(element("div", "event-compare", "MineContext 对照　" + names.join(" · ")));
+      }
+      if (e.other_seconds) {
+        const side = e.side.map(s => (s.known ? s.title : appName(s.app || s.title) + " 待识别") + " " + elapsed(s.seconds));
+        body.append(element("p", "", "期间另计 " + side.join("、") + "，未计入本事件。"));
+      }
+      for (const op of ops) {
+        const other = op.task !== e.task;
+        const item = element("div", other ? "event-action side" : "event-action");
+        const label = op.step || (other && op.known ? catalog[op.task]?.name : "") || (op.known ? catalog[op.task]?.name : "待识别");
+        item.append(element("span", "", time(op.start) + ":" + String(new Date(op.start * 1000).getSeconds()).padStart(2, "0")),
+          element("span", "", appName(op.app)), element("span", "", label),
+          element("span", "", other ? "另计" : op.via), element("span", "", elapsed(op.seconds)));
+        body.append(item);
+      }
+      panel.append(body);
+    };
+    panel._populateBody = populateBody;
+    panel.addEventListener("toggle", () => { if (panel.open) populateBody(); });
+    if (opened.has(panel.dataset.start)) {
+      populateBody();
+      panel.open = true;
     }
-    if (e.other_seconds) {
-      const side = e.side.map(s => (s.known ? s.title : appName(s.app || s.title) + " 待识别") + " " + elapsed(s.seconds));
-      body.append(element("p", "", "期间另计 " + side.join("、") + "，未计入本事件。"));
-    }
-    for (const op of ops) {
-      const other = op.task !== e.task;
-      const item = element("div", other ? "event-action side" : "event-action");
-      const label = op.step || (other && op.known ? catalog[op.task]?.name : "") || (op.known ? catalog[op.task]?.name : "待识别");
-      item.append(element("span", "", time(op.start) + ":" + String(new Date(op.start * 1000).getSeconds()).padStart(2,"0")),
-        element("span", "", appName(op.app)), element("span", "", label),
-        element("span", "", other ? "另计" : op.via), element("span", "", elapsed(op.seconds)));
-      body.append(item);
-    }
-    panel.append(body);
-    panel.open = opened.has(panel.dataset.start);
     list.append(panel);
     folds.set(e.start, panel);
   }
+  $("event-count").textContent = "· 共 " + visibleCount + " 段";
   root.replaceChildren(list);
   root.scrollTop = oldScroll;
+  currentEventFolds = folds;
   return folds;
 }
 
+function ensureEventList() {
+  if ($("event-list").dataset.dirty === "1") {
+    return buildEventList(state.day?.timeline?.events);
+  }
+  return currentEventFolds;
+}
+
+function renderEvents(events) {
+  const root = $("event-list");
+  const panelEl = $("event-panel");
+  panelEl.hidden = !events?.length;
+  if (!events?.length) {
+    $("event-count").textContent = "";
+    root.replaceChildren();
+    root.dataset.dirty = "0";
+    currentEventFolds = new Map();
+    return currentEventFolds;
+  }
+  if (!panelEl.open) {
+    if (root.dataset.day !== (state.day?.date || "")) {
+      root.replaceChildren();
+      root.dataset.day = state.day?.date || "";
+    }
+    const compact = !$("brief-events").checked;
+    let visibleCount = 0;
+    for (const e of events) {
+      if (e.ids && (!compact || e.duration_seconds >= 10)) visibleCount++;
+    }
+    $("event-count").textContent = "· 共 " + visibleCount + " 段";
+    root.dataset.dirty = "1";
+    currentEventFolds = new Map();
+    return currentEventFolds;
+  }
+  return buildEventList(events);
+}
+
 $("brief-events").addEventListener("change", () => renderTimeline(state.day.timeline));
+$("event-panel").addEventListener("toggle", () => {
+  const isOpen = $("event-panel").open;
+  $("track-pick").setAttribute("aria-expanded", String(isOpen));
+  if (isOpen) ensureEventList();
+});
 
 function renderTimeline(data) {
-  const goals = !windowMode && Array.isArray(data.task_segments);
-  const folds = renderEvents(data.events);
+  const hasGoals = Array.isArray(data.task_segments);
+  const goals = hasGoals && timelineMode !== "windows";
+  const darkMode = document.documentElement.dataset.theme === "dark";
+  currentTimelinePalette = buildTimelinePalette(state.day, darkMode);
+  renderEvents(data.events);
   const toggle = $("timeline-mode");
-  toggle.hidden = !Array.isArray(data.task_segments);
-  toggle.textContent = goals ? "查看窗口" : "查看任务";
+  toggle.hidden = !hasGoals;
+  for (const option of toggle.querySelectorAll("button"))
+    option.setAttribute("aria-pressed", String(option.dataset.mode === timelineMode));
   const key = $("goal-key");
-  key.hidden = !goals;
-  const items = (state.day?.task_book?.tasks || []).filter(t => t.seconds > t.unknown).slice(0, 5);
-  key.replaceChildren(...items.map(t => {
-    const item = element("span");
-    const dot = element("i", "dot");
-    dot.style.background = taskColor(t.id);
-    item.append(dot, t.name + " · " + duration(t.seconds));
-    return item;
-  }), element("span", "", "灰色 · 待识别或其他"), element("span", "rose", "红色 · 疑似干扰"));
+  const clusters = currentTimelinePalette.topClusters;
+  key.hidden = !clusters.length;
+  key.replaceChildren(
+    ...clusters.map(c => {
+      const chip = button(null, "goal-chip", () => trajectory?.toggleCluster(c.id));
+      chip.dataset.cluster = c.id;
+      chip.setAttribute("aria-pressed", "false");
+      chip.style.setProperty("--chip", c.style.solid);
+      const appsNote = c.apps.length > 1 ? "（跨 " + c.apps.join(" / ") + "）" : "";
+      chip.title = c.name + appsNote + " · " + elapsed(c.seconds);
+      const dot = element("i", "dot");
+      dot.style.background = c.style.solid;
+      chip.append(dot, element("span", "", c.name + " · " + duration(c.seconds)));
+      return chip;
+    }),
+    element("span", "goal-hint", "点击目标高亮对应时段 · 时长按全天累计"),
+  );
   closePopover();
   const annotations = $("annotations");
   annotations.hidden = !data.annotations.length;
@@ -2868,15 +3470,20 @@ function renderTimeline(data) {
   const previous = trajectory?.dispose();
   if (!state.day?.timeline) return;
   const byOperation = new Map();
-  for (const e of data.events || []) for (const id of e.ids || []) byOperation.set(id, folds.get(e.start));
+  for (const e of data.events || []) for (const id of e.ids || []) byOperation.set(id, e.start);
   trajectory = mountTrajectory(state.day, goals, previous, (point, note) => {
     if (!point) return;
-    const fold = byOperation.get(point[6]);
-    if (!note && fold) {
-      fold.hidden = false;
-      fold.open = true;
-      fold.scrollIntoView({ block: "nearest" });
-      fold.querySelector("summary").focus({ preventScroll: true });
+    const eventStart = byOperation.get(point[6]);
+    if (!note && eventStart != null) {
+      $("event-panel").open = true;
+      const fold = ensureEventList().get(eventStart);
+      if (fold) {
+        fold.hidden = false;
+        fold._populateBody?.();
+        fold.open = true;
+        fold.scrollIntoView({ block: "nearest" });
+        fold.querySelector("summary").focus({ preventScroll: true });
+      }
     } else if (note && point[7]) {
       const segment = point[7];
       const control = $("track-note");
@@ -2884,7 +3491,7 @@ function renderTimeline(data) {
       openSegment(segment, control, activityLabel(segment, windowTopics(state.day.task_book)(segment)));
       $("segment-popover").scrollIntoView({ block: "nearest" });
     }
-  });
+  }, currentTimelinePalette);
 }
 
 function setSessionFilter(filter) {
@@ -3097,7 +3704,7 @@ function renderHourly(rows) {
     cell.style.setProperty("--flash", ((row?.flashes || 0) / maxFlash * 100) + "%");
     cell.lastElementChild.hidden = !row?.oom_warning;
     cell.dataset.tooltip = label + ":00" + (row?.oom_warning ? " · 过载提醒" : "") + "\n深水区 " + number(row?.deep_minutes || 0)
-      + " 分钟 · 任务闪切 " + number(row?.flashes || 0) + " 次\n任务切换 " + number(row?.switches || 0)
+      + " 分钟 · 目标闪切 " + number(row?.flashes || 0) + " 次\n目标切换 " + number(row?.switches || 0)
       + " 次 · 疑似干扰 " + number(row?.distraction_opens || 0) + " 次";
     cell.setAttribute("aria-label", cell.dataset.tooltip.replace(/\n/g, "，"));
   }
@@ -3144,8 +3751,10 @@ function render() {
   renderDates();
   const day = state.day;
   const days = state.dates.days;
-  renderReview(day, days.find(item => item.date === day?.date)?.baseline);
-  renderHero(day, days.find(item => item.date === day?.date) || (day && {...day.kpis, oom_hours:day.hourly.filter(h=>h.oom_warning).length}), days.find(item => item.active_minutes > 0));
+  const heatDays = state.dates.heatmap_days?.length ? state.dates.heatmap_days : days;
+  const matchedSummary = days.find(item => item.date === day?.date) || heatDays.find(item => item.date === day?.date);
+  renderReview(day, matchedSummary?.baseline);
+  renderHero(day, matchedSummary || (day && {...day.kpis, oom_hours:day.hourly.filter(h=>h.oom_warning).length}), days.find(item => item.active_minutes > 0) || heatDays.find(item => item.active_minutes > 0));
   renderKpis(day?.kpis || {});
   if ($("task-details").dataset.date !== day?.date) {
     $("task-details").dataset.date = day?.date || "";
@@ -3214,8 +3823,26 @@ if (storedTheme !== "light" && storedTheme !== "dark") {
   try { storedTheme = localStorage.getItem("aw-focus-theme"); } catch { /* Storage can be disabled. */ }
 }
 applyTheme(storedTheme === "light" ? "light" : "dark");
-$("refresh").addEventListener("click", () => load(state.day?.date, true));
+$("refresh").addEventListener("click", () => load(state.day?.date, true, false, true));
 $("focus-lock")?.addEventListener("click", toggleFocusLock);
+$("dates").addEventListener("click", event => {
+  const cell = event.target.closest("button.hm-cell");
+  if (cell?.dataset.date) selectDate(cell.dataset.date, true);
+});
+$("dates").addEventListener("pointermove", event => {
+  const cell = event.target.closest("button.hm-cell");
+  if (cell?.dataset.tooltip) showTooltip(cell.dataset.tooltip, event.clientX + 14, event.clientY + 16);
+  else hideTooltip();
+});
+$("dates").addEventListener("pointerleave", hideTooltip);
+$("dates").addEventListener("focusin", event => {
+  const cell = event.target.closest("button.hm-cell");
+  if (cell?.dataset.tooltip) {
+    const anchor = cell.getBoundingClientRect();
+    showTooltip(cell.dataset.tooltip, anchor.left, anchor.bottom + 8);
+  }
+});
+$("dates").addEventListener("focusout", hideTooltip);
 if (!instantMotion) {
   setInterval(() => {
     if (state.focusLockUntil > 0) renderFocusLockButton();
@@ -3226,14 +3853,24 @@ document.addEventListener("keydown", event => {
     if (!$("segment-popover").hidden) closePopover(true);
     hideTooltip();
   }
-  if (!["ArrowLeft", "ArrowRight"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey
+  const inDates = $("dates").contains(document.activeElement);
+  const navKeys = inDates ? ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"] : ["ArrowLeft", "ArrowRight"];
+  if (!navKeys.includes(event.key) || event.altKey || event.ctrlKey || event.metaKey
       || event.shiftKey || event.target.closest("input, textarea, select, [contenteditable]")) return;
-  const days = state.dates?.days || [];
+  const days = state.dates?.heatmap_days?.length ? state.dates.heatmap_days : (state.dates?.days || []);
   const index = days.findIndex(day => day.date === state.day?.date);
-  const next = days[index + (event.key === "ArrowLeft" ? -1 : 1)];
+  if (index < 0) return;
+  let step = event.key === "ArrowLeft" ? -1 : 1;
+  if (inDates) {
+    step = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" ? -7 : 7;
+  }
+  const nextIndex = inDates && step === 7 && index < days.length - 1
+    ? Math.min(days.length - 1, index + 7)
+    : index + step;
+  const next = days[nextIndex];
   if (next) {
     event.preventDefault();
-    selectDate(next.date, $("dates").contains(document.activeElement));
+    selectDate(next.date, inDates);
   }
 });
 function maybeAutoRefresh() {

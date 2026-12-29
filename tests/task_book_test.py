@@ -167,6 +167,82 @@ class TestBook(unittest.TestCase):
         self.assertEqual(second["tasks"][0]["total"], 600)
         self.assertEqual(second["tasks"][0]["seconds"], 300)
 
+    def test_shared_objective_keeps_subtasks_and_measures_only_foreground_time(self):
+        steps = [
+            (3000, 400, "T3 Code", "workbench / 具身智能 Harness 感知与状态分析"),
+            (3401, 400, "Obsidian", "具身智能 Agent-Harness 渐进式交互架构"),
+            (3802, 3, "WeChat", "private"),
+            (3806, 420, "T3 Code", "workbench / 具身智能决策与规划分析"),
+        ]
+        data, report = self.run_day(steps)
+        timeline, k = report["timeline"], report["kpis"]
+        self.assertEqual(len(data["tasks"]), 3)
+        self.assertEqual(len(timeline["window_switch_times"]), 3)
+        self.assertEqual(len(timeline["goal_groups"]), 3)
+        self.assertEqual(len(timeline["task_segments"]), 4)
+        self.assertEqual(k["task_switches"], 0)
+        self.assertEqual(k["task_interruptions"], 1)
+        self.assertEqual(k["task_deep_blocks"], 1)
+        block, = timeline["focus_blocks"]
+        self.assertEqual(block["name"], "具身智能 Harness")
+        self.assertEqual(block["seconds"], 1220)
+        self.assertEqual(k["task_deep_minutes"], 20.3)
+        self.assertAlmostEqual(report["hourly"][9]["task_deep_minutes"] * 60, 599)
+        self.assertAlmostEqual(report["hourly"][10]["task_deep_minutes"] * 60, 621)
+        self.assertEqual(report["review"]["topics"][0]["seconds"], 1220)
+
+        # A long detour, a gap or a manual split must break an otherwise deep run.
+        for middle in ([(3802, 29, "WeChat", "private")], [], [(3802, 30, "T3 Code", "workbench / 账号管理")]):
+            _, split = self.run_day(steps[:2] + middle + [(3832, *steps[3][1:])])
+            self.assertEqual(split["kpis"]["task_deep_minutes"], 0)
+        data, _ = self.run_day(steps)
+        self.change(data, "new", name="具身智能 · 另一项工作", project="workbench", ids=[data["ops"][1]["id"]])
+        _, edited = self.run_day(steps)
+        self.assertEqual(edited["kpis"]["task_deep_blocks"], 0)
+
+    def test_objective_does_not_follow_alternation_or_shared_workspace(self):
+        steps = [
+            (i * 210, 210, *item)
+            for i, item in enumerate([
+                ("T3 Code", "workbench / 星河计划 Harness 交互设计"),
+                ("Codex", "workbench / 账号管理"),
+                ("T3 Code", "workbench / 星河计划 Harness 模块设计"),
+                ("Codex", "workbench / 账号管理"),
+                ("T3 Code", "workbench / 星河计划 Harness 交互设计"),
+                ("Codex", "workbench / 账号管理"),
+            ])
+        ]
+        data, report = self.run_day(steps)
+        groups = report["timeline"]["goal_groups"]
+        self.assertEqual(len(groups), 2)
+        self.assertNotIn(data["ops"][1]["task"], groups)
+        self.assertEqual(report["kpis"]["task_deep_blocks"], 0)
+        self.assertEqual(report["kpis"]["task_switches"], 5)
+
+    def test_focus_returns_respect_absence_and_total_grace(self):
+        from analyzer import objective_blocks
+
+        def run(detours):
+            ops, start = [], 0
+            for i in range(detours + 1):
+                if i:
+                    ops.append(dict(start=start, end=start + 12, work=False, linked=False))
+                    start += 12
+                ops.append(dict(start=start, end=start + 180, seconds=180, task="one", app="Code",
+                                known=True, work=True, linked=False))
+                start += 180
+            return objective_blocks(ops, {"one": dict(name="核对合同")}, {}, [], set(), set())
+
+        self.assertEqual([b["seconds"] for b in run(1)], [360])
+        self.assertEqual([b["seconds"] for b in run(6)], [1080, 180])
+        # Real AFK time is omitted from the foreground stream, even for a tiny gap.
+        ops = [dict(start=t, end=t + 610, seconds=610, task="one", app="Code",
+                    known=True, work=True, linked=bool(t)) for t in (0, 612)]
+        meta = {"one": dict(name="核对合同")}
+        self.assertEqual(objective_blocks(ops, meta, {}, [], set(), set())[0]["seconds"], 1220)
+        blocks = objective_blocks(ops, meta, {}, [(610, 612)], set(), set())
+        self.assertEqual([b["seconds"] for b in blocks], [610, 610])
+
     def test_chat_privacy_and_score(self):
         events = [
             dict(

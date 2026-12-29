@@ -709,6 +709,134 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
             unclassified_targets = {item["target"] for item in report["unclassified_items"]}
             self.assertIn("customtool", unclassified_targets)
 
+    def test_bundled_overview_gzip_and_live_cache_invalidation(self):
+        from datetime import date, timedelta
+        import gzip
+        from unittest.mock import patch
+        import analyzer
+        import server
+
+        # 1) Verify /api/dates?include_day=1 and gzip response compression on DashboardServer
+        demo_dash = server.Dashboard(demo=True)
+        self.addCleanup(demo_dash.book.db.close)
+        httpd = server.DashboardServer(("127.0.0.1", 0), demo_dash)
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = httpd.server_port
+            req = Request(
+                f"http://127.0.0.1:{port}/api/dates?include_day=1",
+                headers={"Accept-Encoding": "gzip, deflate"},
+            )
+            with urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+                payload = json.loads(gzip.decompress(resp.read()).decode("utf-8"))
+            self.assertIn("day_report", payload)
+            self.assertEqual(payload["day_report"]["date"], payload["selected_date"])
+            self.assertEqual(len(payload["days"]), 7)
+            self.assertGreaterEqual(len(payload["heatmap_days"]), 365)
+            self.assertEqual(analyzer.parse_date(payload["heatmap_days"][0]["date"]).weekday(), 0)
+            self.assertEqual(payload["heatmap_days"][-1]["date"], payload["days"][-1]["date"])
+
+            html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+            self.assertNotIn("metrics-drawer", html)
+            self.assertNotIn("查看评分和详细指标", html)
+            self.assertIn('class="card heatmap-card"', html)
+            self.assertIn('class="card spectrum-card"', html)
+            self.assertIn('class="card task-flow"', html)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # 2) Verify live Dashboard caches historical days across refreshes and invalidates on mutations
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            today_dt = date.today()
+            today_iso = today_dt.isoformat()
+            yesterday_iso = (today_dt - timedelta(days=1)).isoformat()
+            t_start = analyzer.day_bounds(today_dt)[0] + 3600
+            y_start = analyzer.day_bounds(today_dt - timedelta(days=1))[0] + 3600
+            calls = []
+
+            def fake_load(start, end, aw_url=None, data_dir=None, extra_state_dir=None):
+                calls.append((start, end))
+                win_events = []
+                if start <= y_start < end:
+                    win_events.append({
+                        "timestamp": y_start,
+                        "duration": 1500.0,
+                        "data": {"app": "Code.exe", "title": "repo / Yesterday deep focus"},
+                    })
+                if start <= t_start < end:
+                    win_events.append({
+                        "timestamp": t_start,
+                        "duration": 600.0,
+                        "data": {"app": "CustomApp.exe", "title": "Today custom utility"},
+                    })
+                return {
+                    "buckets": {"aw-watcher-window_box": {"hostname": "box", "events": win_events}},
+                    "guard_events": [],
+                    "thread_index": {},
+                    "task_reviews": analyzer.read_annotations(tmp_dir / "task_reviews.json"),
+                    "annotations": analyzer.read_annotations(tmp_dir / "annotations.json"),
+                    "domain_rules": analyzer.read_domain_rules(tmp_dir / "domain_rules.json"),
+                    "t3_probe": True,
+                    "aw_url": "http://127.0.0.1:5600",
+                    "aw_healthy": True,
+                }
+
+            with patch("server.load_live_dataset", fake_load):
+                live_dash = server.Dashboard(demo=False, data_dir=tmp_dir, integrate=True)
+                try:
+                    # Cold boot computes all 14 days once and persists historical week_cache.json
+                    first = live_dash.overview(include_day=True)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(first["day_report"]["date"], today_iso)
+                    self.assertTrue((tmp_dir / "week_cache.json").is_file())
+
+                    # Warm page refresh hits in-memory cache with zero ActivityWatch queries
+                    second = live_dash.overview(include_day=True)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(second["day_report"]["kpis"], first["day_report"]["kpis"])
+
+                    # Manual fresh=1 refresh queries ONLY today's narrow window, reusing cached historical days!
+                    refreshed = live_dash.overview(include_day=True, fresh=True)
+                    self.assertEqual(len(calls), 2)
+                    narrow_span_days = (calls[-1][1] - calls[-1][0]) / 86400.0
+                    self.assertLessEqual(narrow_span_days, 3.5)
+                    self.assertEqual(refreshed["days"][-2]["date"], yesterday_iso)
+                    self.assertGreaterEqual(refreshed["days"][-2]["deep_focus_minutes"], 24.0)
+
+                    # Adding an annotation on today invalidates today immediately without re-querying 15 days
+                    live_dash.change_annotation({
+                        "date": today_iso,
+                        "start": t_start,
+                        "end": t_start + 300.0,
+                        "note": "Standup sync",
+                    })
+                    after_ann = live_dash.overview(include_day=True)
+                    self.assertEqual(len(calls), 3)
+                    self.assertEqual(len(after_ann["day_report"]["timeline"]["annotations"]), 1)
+
+                    # Restarting Dashboard reuses persisted week_cache.json so cold restart only fetches <=3 days!
+                finally:
+                    if live_dash.book.text:
+                        live_dash.book.text.db.close()
+                    live_dash.book.db.close()
+
+                calls.clear()
+                restarted = server.Dashboard(demo=False, data_dir=tmp_dir, integrate=True)
+                try:
+                    warm_boot = restarted.overview(include_day=True)
+                    self.assertEqual(len(calls), 1)
+                    restart_span_days = (calls[0][1] - calls[0][0]) / 86400.0
+                    self.assertLessEqual(restart_span_days, 3.5)
+                    self.assertEqual(len(warm_boot["day_report"]["timeline"]["annotations"]), 1)
+                finally:
+                    if restarted.book.text:
+                        restarted.book.text.db.close()
+                    restarted.book.db.close()
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(AwAgentFocusSmokeSuite)

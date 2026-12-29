@@ -67,6 +67,73 @@ def score(k):
     )
 
 
+def focus_groups(ops, meta, steps):
+    """Find named objectives without merging task IDs, edits or window records."""
+    # Require a subject boundary in at least one title. A workspace, a shared
+    # application or repeated round trips alone say nothing about the objective.
+    excluded = {o["task"] for o in ops if o.get("boundary") or o["via"] == "人工纠正"
+                or o["evidence"].get("contested")}
+    names = {}
+    for o in ops:
+        tid = o["task"]
+        if not o["known"] or not o["work"] or tid in excluded or tid in names:
+            continue
+        name = meta[tid]["name"]
+        if name.endswith("· 独立") or not safe(name):
+            continue
+        names[tid] = re.sub(r"\s*(?:[（(]\d+[）)]|·\s*的分叉)$", "", name).strip()
+
+    subjects = set()
+    for name in names.values():
+        match = re.match(r"([\u4e00-\u9fff]{4,16}|[A-Za-z][A-Za-z_-]{4,23})\s*·\s*\S", name)
+        if not match:
+            continue
+        noun = match[1]
+        if noun.casefold() in {"账号管理", "任务管理", "管理系统", "系统管理", "理解项目目标",
+                               "查阅资料", "工作平台", "个人中心", "dashboard", "settings", "project"}:
+            continue
+        if not noun.startswith(("按照", "查看", "分析", "如何", "帮我", "继续", "重新", "请你")):
+            subjects.add(noun)
+
+    # Prefer the most specific prefix and never chain A≈B, B≈C into A≈C.
+    candidates = defaultdict(list)
+    for tid, name in names.items():
+        subject = next((name[:i] for i in range(min(len(name), 24), 3, -1)
+                        if name[:i] in subjects and (i == len(name) or not name[i].isascii()
+                                                    or not name[i].isalnum())), None)
+        # Preserve copies and branches of a specific task even if the title
+        # has no separate project prefix. Do not group generic short labels.
+        if subject or len(name) >= 8:
+            candidates[subject or name].append(tid)
+
+    # For mixed-language titles the short catalog label may have dropped
+    # the product name. Only keep a word confirmed by distinct task titles.
+    titles = {w.start: w.title.rsplit(" / ", 1)[-1] for w in steps}
+    by_task = defaultdict(set)
+    for op in ops:
+        title = titles.get(op["start"])
+        if title and safe(title):
+            by_task[op["task"]].add(title)
+    groups = {}
+    for subject, members in candidates.items():
+        projects = {meta[k]["project"] for k in members} - {"", "未识别项目", "local-file"}
+        if len(members) < 2 or len(projects) > 1:
+            continue
+        qualifiers = defaultdict(set)
+        for tid in members:
+            for title in by_task[tid]:
+                if not title.startswith(subject):
+                    continue
+                word = re.match(r"\s*(?:Agent[- ]+)?([A-Z][a-zA-Z]{3,20})(?![a-zA-Z0-9])", title[len(subject):])
+                if word and safe(word[1]):
+                    qualifiers[word[1]].add(tid)
+        confirmed = [word for word, tasks in qualifiers.items() if len(tasks) >= 2]
+        label = subject + " " + confirmed[0] if len(confirmed) == 1 else subject
+        group = dict(id=fingerprint("focus:" + subject), name=label)
+        groups.update(dict.fromkeys(members, group))
+    return groups
+
+
 def intervals(events, start, end):
     """Pair only unambiguous starts. Pair across midnight before clipping."""
     pending, result, seen = {}, [], set()
@@ -122,6 +189,10 @@ class Book:
         self.today = today
         self.mc = companion
         self.text = text
+        self.revision_seq = 0
+        self._last_pruned_cutoff = None
+        self._day_priors = {}
+        self._day_totals = {}
         if directory:
             directory.mkdir(exist_ok=True, parents=True)
         self.db = sqlite3.connect(
@@ -151,6 +222,14 @@ class Book:
             )
             for table in ("requests", "changes", "checks"):
                 self.db.execute(f"DELETE FROM {table} WHERE day<?", (cutoff,))
+            for cache in (self._day_priors, self._day_totals):
+                for stale in [k for k in cache if k < cutoff]:
+                    cache.pop(stale, None)
+            self._last_pruned_cutoff = cutoff
+
+    def prune_if_needed(self):
+        if self.cutoff() != self._last_pruned_cutoff:
+            self.prune()
 
     def history(self):
         return {
@@ -176,9 +255,20 @@ class Book:
             return None
         meta = self.history()
         totals = defaultdict(float)
-        for r in self.db.execute("SELECT summary FROM days"):
-            for item in json.loads(r[0])["tasks"]:
-                totals[item["id"]] += item["seconds"]
+        active_days = set()
+        for r_day, r_ver in self.db.execute("SELECT day, version FROM days").fetchall():
+            active_days.add(r_day)
+            cached = self._day_totals.get(r_day)
+            if not cached or cached[0] != r_ver:
+                s_row = self.db.execute("SELECT summary FROM days WHERE day=?", (r_day,)).fetchone()
+                pairs = tuple((item["id"], item["seconds"]) for item in json.loads(s_row[0])["tasks"]) if s_row else ()
+                cached = (r_ver, pairs)
+                self._day_totals[r_day] = cached
+            for tid, secs in cached[1]:
+                totals[tid] += secs
+        if len(self._day_totals) > len(active_days):
+            for stale in set(self._day_totals) - active_days:
+                self._day_totals.pop(stale, None)
         for task in data["tasks"]:
             task.update(meta[task["id"]], total=round(totals[task["id"]], 2))
         if data.get("expired"):
@@ -254,6 +344,7 @@ class Book:
                         )
             self.db.execute("INSERT INTO requests VALUES(?,?)", (req, day))
             self.db.execute("UPDATE days SET version=lower(hex(randomblob(12))) WHERE day=?", (day,))
+            self.revision_seq += 1
             return {"ok": True}
 
     def session(self, day):
@@ -286,13 +377,23 @@ class Attribution:
         for key, meta in self.meta.items():
             if "待识别" not in meta["name"] and meta["name"] != "沟通片段":
                 self.lookup[meta["name"].casefold()].add(key)
-        for row in book.db.execute(
-            "SELECT detail FROM days WHERE day<? AND detail IS NOT NULL ORDER BY day DESC LIMIT 14",
+        for r_day, r_ver in book.db.execute(
+            "SELECT day, version FROM days WHERE day<? AND detail IS NOT NULL ORDER BY day DESC LIMIT 14",
             (day,),
-        ):
-            for item in reversed(json.loads(row[0])["ops"]):
-                if item.get("evidence") and item.get("topics") and item["task"] not in self.prior:
-                    self.prior[item["task"]] = item
+        ).fetchall():
+            cached = book._day_priors.get(r_day)
+            if not cached or cached[0] != r_ver:
+                d_row = book.db.execute("SELECT detail FROM days WHERE day=?", (r_day,)).fetchone()
+                day_items = {}
+                if d_row and d_row[0]:
+                    for item in reversed(json.loads(d_row[0])["ops"]):
+                        if item.get("evidence") and item.get("topics") and item["task"] not in day_items:
+                            day_items[item["task"]] = item
+                cached = (r_ver, tuple(day_items.items()))
+                book._day_priors[r_day] = cached
+            for tid, item in cached[1]:
+                if tid not in self.prior:
+                    self.prior[tid] = item
         self.historical = dict(self.prior)
 
     def register(self, key, name, project, related=()):
@@ -732,6 +833,9 @@ class Attribution:
             stable = i
         return local
 
+    def focus_groups(self, ops, steps):
+        return focus_groups(ops, self.meta, steps)
+
     def collect(self, local, interruptions, events, pauses, offline):
         self.rounds.extend(intervals(events, self.start, self.end))
         self.interruptions.update(interruptions)
@@ -739,7 +843,7 @@ class Attribution:
             self.used.append((a, b))
         self.rows.extend(local)
 
-    def finish(self, report):
+    def finish(self, report, *, include_present=True):
         # A single person can have only one foreground operation per instant.
         ops = []
         last = self.start
@@ -808,13 +912,19 @@ class Attribution:
                 ops[j]["interrupted"] = True
             else:
                 unattributed += 1
+
+        def goal_id(op):
+            group = op.get("objective") or report["timeline"]["goal_groups"].get(op["task"])
+            return group["id"] if group else op["task"]
+
         spans = []
         carry = {}
         if any(t["continued"] for t in self.rounds):
             yesterday = str(date.fromisoformat(day) - timedelta(days=1))
             history = db.execute("SELECT detail FROM days WHERE day=?", (yesterday,)).fetchone()
             if history and history[0]:
-                carry = {t["id"]: t.get("task") for t in json.loads(history[0])["rounds"]}
+                carry = {t["id"]: (t.get("task"), t.get("goal", t.get("task")))
+                         for t in json.loads(history[0])["rounds"]}
         for turn in self.rounds:
             a, b = turn["start"], turn["end"]
             if b is None:
@@ -823,8 +933,9 @@ class Attribution:
             idx = bisect_left(ends, a + 0.00001)
             origin = ops[idx] if idx < len(ops) and ops[idx]["start"] <= a and ops[idx]["work"] else None
             target = origin["task"] if origin and origin["known"] and not turn["continued"] else None
+            objective = goal_id(origin) if target else None
             if turn["continued"]:
-                target = carry.get(turn["id"])
+                target, objective = carry.get(turn["id"], (None, None))
             elif target is None and idx and (not origin or not origin["known"]):
                 prior_op = ops[idx - 1]
                 if (
@@ -834,7 +945,9 @@ class Attribution:
                     and not covers(self.used, prior_op["end"], a)
                 ):
                     target = prior_op["task"]
+                    objective = goal_id(prior_op)
             turn["task"] = target
+            turn["goal"] = objective
             stats = defaultdict(float)
             for op in ops[idx:]:
                 if op["start"] >= b:
@@ -842,7 +955,7 @@ class Attribution:
                 seconds = min(b, op["end"]) - max(a, op["start"])
                 category = "unknown" if not op["known"] and op["kind"] != "distraction" else op["kind"]
                 if target and op["known"] and op["work"]:
-                    category = "same" if target == op["task"] else "parallel"
+                    category = "same" if objective == goal_id(op) else "parallel"
                 stats[category] += seconds
             stats["away"] = covers(union(self.used), a, b)
             stats["gap"] = max(0, b - a - sum(stats.values()))
@@ -888,4 +1001,14 @@ class Attribution:
                     "INSERT OR REPLACE INTO days VALUES(?,?,?,?)",
                     (day, raw, body, version),
                 )
+                if self.book._last_pruned_cutoff and day < self.book._last_pruned_cutoff:
+                    self.book._last_pruned_cutoff = None
+            day_items = {}
+            for item in reversed(ops):
+                if item.get("evidence") and item.get("topics") and item["task"] not in day_items:
+                    day_items[item["task"]] = item
+            self.book._day_priors[day] = (version, tuple(day_items.items()))
+            self.book._day_totals[day] = (version, tuple((item["id"], item["seconds"]) for item in tasks))
+        if not include_present:
+            return None
         return self.book.present(day)

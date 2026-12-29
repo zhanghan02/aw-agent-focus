@@ -175,6 +175,7 @@ class TextModel:
         self.pending = set()
         self.inputs = queue.Queue(maxsize=160)
         self.answers = {}
+        self.generation = 0
         self.retry = 0
         self.lock = threading.Lock()
         self.status = "未开启"
@@ -189,6 +190,7 @@ class TextModel:
                     "DELETE FROM labels WHERE seen<?", (time.time() - 89 * 86400,)
                 )
                 self.answers.update(db.execute("SELECT key,n FROM labels"))
+                self.generation = len(self.answers)
             threading.Thread(target=self.worker, args=(path, cfg), daemon=True).start()
 
     def predict(self, words, day):
@@ -239,6 +241,7 @@ class TextModel:
                     )
                 with self.lock:
                     self.answers.update((k, n) for (k, _), n in zip(items, values))
+                    self.generation = len(self.answers)
                     self.status = "已连接"
             except (
                 OSError,
