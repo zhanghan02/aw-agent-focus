@@ -1,162 +1,67 @@
-# AW Agent Focus
+<h1 align="center">AW Agent Focus</h1>
 
-给并行开着多个 Coding Agent 的开发者用的注意力拓扑与微摩擦面板。基于 [ActivityWatch](https://github.com/ActivityWatch/activitywatch) 本地窗口事件与 Claude Code / Codex 生命周期 Hooks，看清你在 Agent 思考那十几秒空隙里是怎么失焦切去聊天软件的，并用 2.5 秒微摩擦遮罩把无意识手滑拦下来。
+<p align="center">
+  <strong>Where do you go while your coding agent runs?<br>How long does it take to get back?</strong>
+</p>
 
-A local-first attention topology and micro-friction dashboard for developers orchestrating multiple AI coding agents, built on top of ActivityWatch and Claude Code / Codex lifecycle hooks. Zero third-party Python dependencies (`stdlib` only).
+<p align="center">
+  A local-first dashboard that pairs ActivityWatch window history with Claude Code and Codex events.
+</p>
 
-![演示模式截图：7日干预趋势、微逃避桑基流向图、全天心流光谱轴与多AI会话轮询拆解](docs/screenshot.png)
+<p align="center">
+  <a href="https://github.com/zhanghan02/aw-agent-focus/actions/workflows/ci.yml"><img src="https://github.com/zhanghan02/aw-agent-focus/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="https://github.com/zhanghan02/aw-agent-focus/releases/latest"><img src="https://img.shields.io/github/v/release/zhanghan02/aw-agent-focus?color=147D76" alt="Latest release"></a>
+  <a href="#try-the-demo"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB" alt="Python 3.11 or newer"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-526174" alt="MIT license"></a>
+</p>
 
-## 自动归类与评分
+<p align="center">
+  <a href="README.zh-CN.md"><strong>简体中文</strong></a> &nbsp; · &nbsp;
+  <a href="#try-the-demo">Try the demo</a> &nbsp; · &nbsp;
+  <a href="https://github.com/zhanghan02/aw-agent-focus/releases/latest">Download</a> &nbsp; · &nbsp;
+  <a href="docs/setup.md">Setup</a> &nbsp; · &nbsp;
+  <a href="docs/privacy.md">Privacy</a>
+</p>
 
-启动面板后，AW 自动计算任务投入、中断和专注评分，日视图和七日趋势使用同一套归类结果。无需抽查、确认或手动切换。线索不足时仍按本机规则处理，不能判明主题的片段单独统计。可能存在误判，主题覆盖率只反映识别到具体主题的时间占比。
+![A replay of 15 switches from coding tools and browsers to chat, social media and video apps](docs/images/switches.png)
 
-跨项目投入只计在主项目下。后台执行时长不加到人的投入中，评分保留提交后 60 秒的观察窗口。实时提醒和拦截规则保持原样。
+*One day in the demo. Of 15 switches to potential distractions, 8 went to WeChat. The dashboard UI is in Simplified Chinese.*
 
-### 工作阶段与实际用时
+## Try the demo
 
-「全天工作轨迹」默认显示目标集中度。曲线越高，代表近 4 分钟的有效前台时间越集中在一个目标上。采样不足 2 分钟或记录中断时留白。拖选时段，上方会列出这一段的主要目标、实际投入时间和占有效前台时间的比例。该占比与全天稳态评分分别计算。
-
-点「查看构成」可以展开当前目标，核对每个子任务的前台应用、归组依据和实际投入。改过名的 T3 会话会列出所选时段内出现的曾用名。点「最长专注」定位到当天投入时间最长的连续工作段。切到「目标切换」或「窗口切换」可在原时段对照两种计数。点目标图例单独高亮，点「按应用展开」查看各窗口，Esc 逐级返回。图表获得焦点时，左右键可逐条查看。
-
-选中记录后点「查看阶段」定位到下方明细，点「线下标记」可添加备注。阶段栏默认折叠不足 10 秒的独立片段，勾选「包含不足 10 秒的片段」可查看。
-
-同一系统里的登录、首页和表单在有重复的业务模块或详情页佐证时可合并。浏览案例与返回同一工作窗口可通过网页类别和重复往返关联。恢复同一目标时，短暂离开的操作可在同一行展开。普通返回最多跨 60 秒，连续浏览已达两分钟的业务模块最多跨 120 秒。阶段明细中的「另计」表示期间穿插的其他活动。实际投入仅累计该目标的前台秒数，缺测、离席和其他活动不会增加专注时长。明确的人工边界、干扰和离席会截断阶段。
-
-### 可选的前台标题与文本模型
-
-单独运行 AW 即可使用本地分析。Windows 下可按程序启用通用 UI Automation 采集。文本模型与标题采集互相独立，都不要求安装 MineContext。配置文件位于 `--data-dir` 指定的目录，名称为 `text-settings.json`。以下是本机兼容接口的配置示例，修改后重启面板。
-
-```json
-{
-  "apps": ["ChatGPT"],
-  "base_url": "http://127.0.0.1:11434/v1",
-  "model": "your-model",
-  "comparison": false
-}
-```
-
-- `apps` 是允许采集标题的进程名列表，省略扩展名。默认关闭。Windows PowerShell 每约 3 秒获取一次前台窗口中唯一可见的文档名称或选中标签名，不读取聊天正文、输入框或截图。仅对通用窗口标题补充主题。未暴露辅助功能信息、标题相同或短暂切换时可能遗漏。采集开启之前没有的标题无法回补。
-- 标题经过敏感样式过滤，仍可能包含业务信息。成功采样保存在当前用户数据目录的 `text-context.sqlite3`，保留含今天在内的 90 个自然日。任务名称属于长期汇总。名单请只包含可接受这一保留方式的应用。
-- 模型可通过 `AW_TEXT_BASE_URL`、`AW_TEXT_MODEL`、`AW_TEXT_API_KEY` 配置。使用兼容 OpenAI Chat Completions 的接口，公网使用 HTTPS。本机或内网也可使用 HTTP。Windows 可在当前用户下使用 PowerShell 的 `ConvertFrom-SecureString` 保存 `dpapi_key`。不要将密钥、数据库或本机配置提交到仓库。
-- 启用模型后，后台分批提交固定词表中的概念和配对关系，判断网页用途及反复打开的工具页是否服务于当前任务。请求不包含原始标题、网址、会话内容或时间。输出限制为候选编号，按词组缓存。模型不可用时继续使用本地分析。可设置 `model_from`（YYYY-MM-DD）限制最早参与推理的日期。
-- 明确的工作标题优先。相同应用内的同名文档复用任务，同名不同会话仍可能混淆。时间来自前台活动区间，文档变更时在该区间内切分，采样长期缺失的部分不沿用旧标题。
-
-### 可选的 MineContext 对照
-
-只有设置 `comparison` 为 `true` 才启用。此时独立运行的 MineContext 仍按其自身设置使用截图和模型。对照结果保存至 `comparison/tasks.sqlite3`，不参与主看板评分。展开工作阶段可见同一时段的对照主题。后台刷新有延迟。
-
-配套源码版通过当前用户目录下的连接文件发布本机接口，默认安装版不提供此接口。归类对所有前台窗口使用同一套证据，不需要接入每种 AI 客户端的会话库。原有 Agent 生命周期记录继续用于计算后台执行区间。
-
-- **先看采集时刻。** MineContext 在本机从活动、意图、状态、语义和操作流程五类结果提取短语。新采集的结果在合并前记录脱敏信号，保留期为含当天在内的 90 天。历史数据只按已有截图引用的时刻对齐，整段摘要不能直接计时。
-- **把浏览资料归回目标。** MineContext 为参考资料生成只在本机比对的名称指纹。AW 要求不同类型的工作记录同时支持目标和资料名称，再用浏览器域名、页面标题与活动时间匹配。单个观测点可向前后匹配 3 分钟。间隔最长 30 分钟的两次观测之间，需要同一目标和实际访问的资料吻合。离席和线下标记会阻断延续。临近的工作窗口只有在证据吻合或被同目标资料夹住时才延续。
-- **按目标计算专注。** 同一目标可以包含多个窗口和子任务。T3 按记录发生时的会话身份识别改名，同名会话需要时间或访问记录消除歧义。同日修改的具体文件可关联会话与前台画板。同源分支还可通过画板及其同目录配套说明建立关联。缺少会话证据时，沿用任务名称中明确重复的主题。保留人工拆分。仅在同一工作区或频繁往返不会自动归组。缺少目录的 Obsidian README 单独列出。15 秒内回到原目标可以接续，每段累计最多允许 60 秒短暂离开。离席、线下标记和人工拆分会截断。仅累计实际投入该目标的前台时间，满 20 分钟计入深度专注。日评分、小时热力图和趋势图共用这一结果。
-- **自动重算。** 每两分钟刷新当天记录，次日回算前一天，模型恢复或新摘要到达后自动更新。跨天复用同一目标，连续专注按日分段。明细归属可随证据变化。
-- **再看工作内容。** 标题、关键词和摘要共同提供目标线索。项目名称可以动态识别。AW 按时间、来源、独立采集点和窗口标题综合判断，合并后的长摘要权重较低。没有证据时保留待识别。多条解释相互竞争时，操作明细会提示“存在分歧”，该提示无需用户处理。
-- **内网只接收受限线索。** 已有向量在 MineContext 内比较。难以区分的候选由内网模型辅助选择，候选词必须来自本机已提取的工作短语或受限提示词。新增接口不返回整段摘要、截图路径、聊天正文和向量。源码版使用原截图频率，比较最近一次保留画面的粗细两种图像指纹。重复画面仍会过滤，保留的画面增多时，内网模型处理量也会增加。
-- **理解覆盖率。** 一段有主题的时间仍可能归错任务。整屏多窗口、截图缺失和任务快速切换都会影响判断。日视图后台自动更新，比较版本时应使用同一截止时间、同一组操作和同一批上下文。
-
-新增记录保存于 AW 数据目录的 `tasks.sqlite3`。项目、任务和每日统计长期保留，当天和此前 89 个自然日可以查看明细。正常运行时到期清除操作明细和逐条修正，仅保留纠正后的汇总。不会清理 ActivityWatch 或 MineContext 自己的文件。原有 AW 窗口历史仍受原有设置控制。请勿分享数据库或连接凭据。
-
-在启动参数中加 `--original` 可停用新增分析并使用原有面板。此模式不访问新库，停用期间不运行明细清理，恢复后会补做。离线验证用 `python -B -m unittest discover -s tests -p "*_test.py"` 和 `python -B tests/smoke.py`。
-
-## 先看效果（无需安装 ActivityWatch）
-
-需要 Python 3.11 以上，无需安装任何 `pip` 依赖：
+Run seven days of synthetic activity with **Python 3.11+**. No pip packages, ActivityWatch installation, API key or agent configuration required.
 
 ```sh
 git clone https://github.com/zhanghan02/aw-agent-focus.git
 cd aw-agent-focus
-python3 server.py --demo
+python server.py --demo
 ```
 
-浏览器打开 <http://127.0.0.1:8765/>。演示数据由 [`demo.py`](demo.py) 里的确定性公式合成，展示开启 2.5 秒微摩擦防抖前后 7 天的状态转移与心流变化。
+Use `python3` if needed. Open [127.0.0.1:8765](http://127.0.0.1:8765/) and press **▶** on the switch map. Stop the server with **Ctrl+C**.
 
-## 下载桌面安装包
+## Read one afternoon
 
-仓库的 GitHub Release workflow 会在发布 `v*` 标签后生成桌面安装包，并把官方 ActivityWatch 一起放入安装包。
+At **15:00** in the demo, the developer starts comparing retrieval results. Over the next **50 minutes**, they switch windows twice and stay on the same goal. The agent runs for much of that time. Its background work adds no extra minutes to the developer's total.
 
-- Windows 提供 x64 `.exe` 安装器
-- macOS 提供 Apple Silicon `.dmg`
-- 启动器会先启动 ActivityWatch，再启动本地看板并打开浏览器
-- macOS 首次运行需要在「系统设置 → 隐私与安全性 → 辅助功能」允许 ActivityWatch 读取前台窗口
+![A day of foreground activity, grouped by goal and aligned with 14 agent turns](docs/images/timeline.png)
 
-安装包为未签名构建。Windows 可能显示 SmartScreen 提示，macOS 可能需要在 Finder 中右键打开。正式发布时可在 GitHub Releases 页面直接下载对应平台文件。
+- **Find a stretch of focused work.** Select **最长专注** to jump to that 50-minute stretch. Compare **目标切换** (goal changes) with **窗口切换** (window switches).
+- **Check a delayed return.** Under **Agent 返回延迟归因**, find **11:07:08**. Claude asked for permission while WeChat was in front. The next work window opened **8 seconds** later.
+- **Review the day.** Scroll to **工作复盘** for recurring switches, time by topic and interruptions during agent waits. [How the metrics work](docs/metrics.md)
 
-## 接上自己的机器
+## Use your own activity
 
-1. 安装并启动 [ActivityWatch](https://activitywatch.net/)（默认监听 `http://127.0.0.1:5600`）。
-2. （推荐）在常用浏览器安装官方 [ActivityWatch Web Watcher (`aw-watcher-web`)](https://github.com/ActivityWatch/aw-watcher-web) 扩展（支持 Chrome / Edge / Firefox / Brave），开启浏览器域名级精准归类与同站点翻页合并；未安装时自动回退到窗口标题规则。
-3. 将窗口采样间隔调至 1 秒，并把生命周期打点脚本挂入本机 Claude Code（`~/.claude/settings.json`）与 Codex（`~/.codex/hooks.json`）（若本机使用 T3 Code，分析器会只读查询本地会话与变更元数据）：
+| Choose a starting point | What you get |
+| --- | --- |
+| [Windows x64 or macOS Apple Silicon](https://github.com/zhanghan02/aw-agent-focus/releases/latest) | Unsigned desktop builds bundle ActivityWatch and launch the dashboard in your browser. |
+| [Run from source](docs/setup.md) on Windows, macOS or Linux | Start [ActivityWatch](https://activitywatch.net/), then run `python server.py`. This is the version shown above. |
+| [Connect Claude Code or Codex](docs/setup.md#agent-events) | Add prompt, completion and permission events. Compatible T3 Code history is detected locally. |
+| [Pause before opening chat](docs/setup.md#windows-guard) | The optional Windows guard gives you four seconds to go back, or you can choose a work chat pass. |
 
-   Windows 可以由脚本管理 ActivityWatch 和伴随服务的开机启动：
+**Release note** · The screenshots show `main`. The [v0.1.3 installers](https://github.com/zhanghan02/aw-agent-focus/releases/tag/v0.1.3) predate the goal concentration chart and calendar heatmap.
 
-   ```powershell
-   python setup_hooks.py configure-aw --poll-time 1 --autostart --autostart-services --start
-   ```
+## What stays on your machine
 
-   macOS 和 Linux 由系统手动启动 ActivityWatch：
+The default analysis runs locally. The agent hooks record prompt length, project and session metadata without saving prompt text. ActivityWatch window titles and local reports can still contain sensitive information. The dashboard has no sign-in, so keep it on `127.0.0.1`. [Data storage and optional model requests](docs/privacy.md)
 
-   ```sh
-   python3 setup_hooks.py configure-aw --poll-time 1 --start
-   ```
-
-   两个平台都可以继续安装生命周期 Hooks 并查看状态：
-
-   ```sh
-   python3 setup_hooks.py install-hooks
-   python3 setup_hooks.py status
-   ```
-
-4. 启动本地实时可视化面板：
-
-   ```sh
-   python3 server.py
-   ```
-
-   打开 <http://127.0.0.1:8765/> 即可查看本机实时数据（右上角显示 `Live 在线 · Web 域名 · T3 探针` 表示已检测到网页扩展桶与 T3 Code 探针）：
-   - 选中日期，在页面最下方查看 **工作复盘**。直接看主要工作、反复出现的行为和建议，无需回忆每次切换。评分和详细指标默认收起。
-   - 任务归类和统计自动更新，已保存的历史修正继续生效。
-   - 点击全天光谱轴上的任意片段可一键标记或取消「线下讨论 / 会议」；
-   - 在左下角切换至 **`待归类/规则`** 标签页，可将任意未识别域名或桌面工具一键归类为 **工作 / 事务辅助（联调免罚） / 干扰** 并实时重算；
-   - 点击顶部 **`🔒 25m 深水区锁`** 可一键开启 25 分钟深水区硬锁（期间切向聊天软件将自动拦截退回）。
-
-5. （可选，仅 Windows）开启防脱敏微摩擦护盾与 Agent 完成闲置召回：
-
-   ```powershell
-   python wechat_guard.py --run
-   ```
-
-   切向微信等目标应用时会在窗口上方覆盖固定 4 秒半透明微摩擦遮罩：按 `Esc` 立即最小化并退回前序工作窗口；**冷却结束后不会自动放行**（8 秒未选自动收起退回），并排提供两档确认按钮：**`确认进入 · 90s (F9)`**（常规看一眼或简短回复，90 秒内往返免拦）与 **`💬 工作沟通 · 15m免拦 (F10)`**（适合边微信沟通工作边切浏览器查资料，15 分钟内跨窗口自由往返零弹窗；连续离开聊天软件满 5 分钟或满 15 分钟自动恢复防抖）。若后台 Agent 回合已完成或停在权限等待而你仍在聊天窗口停留超过 18 秒，右上角会自动弹出置顶轻提示一键切回。
-
-## 几个设计决定
-
-- **工作复盘。** 按合并后的工作段起点归纳主题，优先匹配业务编号、文件名和完整标题。展示累计至少一分钟的前四项，按前台时长排序。只有应用名或标题无效时单列为无法辨认。用时表示前台停留，无法据此判断效率或工作成果。
-- **重复行为。** 按整十分钟分段，统计疑似干扰应用的打开次数，扣除已识别的工作沟通、同一任务和线下标记。至少两个 AI 窗口或会话各出现两次、共回看至少三次才列为反复查看，每次停留 1 至不足 15 秒。可配对的 Agent 回合最多观察前 60 秒，完成或请求确认时截止。排除离开电脑、线下标记、缺少窗口记录或采样中断超过 5 秒的等待。普通提交后 60 秒统计仍保留在详细指标中。
-- **比较口径。** 选中日期之前的 7 个自然日中，取前台活跃满 30 分钟各日的每活跃小时疑似干扰次数中位数。少于 3 个样本日或选中日期活跃不足 30 分钟时不判断升降。首页仍列出 7 天，计算每个日期的基线会额外只读更早 7 天。
-
-- **无需登记软件。** 任何采集到的前台软件都可以起步。15 分钟内回到原窗口或页面时，识别为往返；没有返回时，连续三个以上与起点有共同证据的步骤按路径展示（每段最多向后查 30 分钟），剩余切换可从「相邻两步」查看。优先保留较短往返，避免重叠计数。离开电脑、线下标记或超过 5 秒的采样缺口阻断关联。只能区分采集器能观察到的窗口与页面，不能凭相同标题推断实际意图。
-- **为什么合并。** 业务编号、文件名、项目名、多个中英文主题词提供关联证据；不同编号、其他工作区、干扰应用阻止自动合并。同一站点、刚完成回复或单纯返回并不足以确认同一任务。T3 会话和近期完成记录补充证据，微信 F10 工作沟通期间不直接计入疑似干扰，但也不自动认定所有页面都相关。未知软件不必先标为工作，未关联的未知停留不直接计为专注。
-- **读数口径。** 最长任务和 ≥20 分钟任务按合并后的活跃秒数计算。协作时长计往返中途操作、连续路径中合并到上一步的后续操作。目标切换只计有明确差异或人工拆开的边界。干扰后返回指离开到切回，不代表思路恢复。原始光谱和窗口指标沿用同站合并口径；任务判别可进一步区分同站页面，因此任务步骤数不等于原始切换次数。
-- **本地数据。** T3 探针只读项目、会话标识、历史标题、分叉、访问时间、运行时间及已完成变更的文件路径。归组时使用本地指纹匹配，不将 T3 原始标识、完整路径写入报告，不提取消息、命令或补丁正文。网页路径在本地用于区分页面、匹配业务编号及识别同一个本地文件。`task_reviews.json` 只保存日期、步骤摘要标识及选择，不学习长期偏好；演示模式的修正只在内存中生效。
-- **窗口焦点与 `aw-watcher-web` 域名级时间轴融合。** 仅看窗口标题会把 `localhost` 联调页和技术博客误判成离开工作，也会把同一文档站内的连续点击翻页算成高频闪切。`analyzer.py` 以操作系统前台窗口为真源，在时间轴上叠加 `aw-watcher-web` 激活标签页域名（自动剥离 URL 中的 Query / Hash / 凭证并将内网地址归并为 `localhost` / `intranet`）：将同站点或同代码仓内的连续翻页合并为一段沉浸阅读，对多个网页版 AI 会话标签页之间的快速轮询保留过载告警，并把切向视频、社交与问答站点的行为按具体站点记入桑基图流向。
-- **穿透任务栏、托盘与新标签页的瞬态点击。** 在 Windows 上从右下角系统托盘打开聊天软件或按 `Ctrl+T` 新开标签页输入网址时，焦点会先在 `explorer.exe` 或空白新标签页停留 0.1~3 秒。`analyzer.py` 自动穿透 `<5 秒` 的壳层与新标签页中转，把触发源准确归因到前序真实工作窗口，也不会误记为离开工作。
-- **用原生 Agent Hooks 代替全局键盘钩子。** 不挂 `WH_KEYBOARD_LL` 低级键盘钩子（避免 Windows UIPI 管理员窗口盲区、输入掉帧与安全软件误报），也不截屏喂视觉模型。直接用 Claude Code / Codex 的 `UserPromptSubmit` 与 `Stop` 钩子记录精确时间戳，且**绝不保存 Prompt 原文或环境变量密钥**（仅记录字符长度与项目名）。
-- **区分“线下同事打断”与“切屏分心”。** 纯屏幕探针看不到有人走到工位找你讨论业务，但这类时段通常表现为单一业务页面长停留或伴随交谈产生的键鼠静止（AFK）。分析器将其单列为「线下讨论 / 业务占线」，并支持在时间轴上一键人工标注，不混充失焦损耗。
-- **区分“跨窗口事务联调”与“无序高频闪切”，并为深度阅读提供微查词软容错。** 开发者在工作流与接码/翻译/代理等辅助工具之间往返复制粘贴时，分析器将其识别为靛蓝色的 `事务联调（Co-work）` 而非过载闪切；在连续 20 分钟深度阅读或编码中穿插不超过 2 次 `≤15 秒` 的词典/翻译查询或 `≤4 秒` 的护盾 `Esc` 秒退，软容错算法会将其平滑拼接为完整的 `≥20m 深水区`。
-- **防脱敏微摩擦：固定 4 秒冷却 + 主动双档确认（90s 常规 / 15m 工作沟通通行证）。** 单纯倒计时自动放行会产生“发呆干等自动进聊天软件”的肌肉适应，而无差别阶梯加秒又会惩罚“边微信聊工作边切网页查资料”的正常协作。`wechat_guard.py` 采用固定 4 秒冷却 + 主动确认：日常看一眼点 `F9` 给 90 秒短免检；确认要谈工作点 `F10` 开启 15 分钟跨网页往返通行证（连续离开聊天窗口专注干活满 5 分钟即自动提前收口）。
-
-## 已知限制
-
-- 实时采集依赖本机已安装运行 ActivityWatch（支持 `127.0.0.1:5600` API 在线读取及本地 SQLite 只读回退）。
-- `server.py` 与 `agent_hook.py` 跨平台可用（Windows / macOS / Linux）；`wechat_guard.py` 的置顶防抖遮罩调用 Win32 `SetWinEventHook` API，仅支持 Windows 10/11 桌面会话（macOS / Linux 尚未实现原生窗口遮罩）。
-- 面板无身份认证，默认仅绑定 `127.0.0.1`，请勿直接暴露至公网。
-
-## 测试
-
-```sh
-python3 -B tests/smoke.py
-```
-
-测试完全离线运行：校验 7 日演示数据生成、托盘点击穿透归因、线下讨论标注分流、滑动租约防抖状态机、Hook 隐私零原文落盘及 HTTP 服务各接口响应。
-
-[MIT License](LICENSE)
+[Contributing and code layout](CONTRIBUTING.md) · [Report a problem](https://github.com/zhanghan02/aw-agent-focus/issues) · [MIT license](LICENSE)

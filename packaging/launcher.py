@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from activitywatch import ActivityWatchInstallation, find_activitywatch, launch_activitywatch
+from aw_agent_focus.integrations.activitywatch import ActivityWatchInstallation, find_activitywatch, launch_activitywatch
 
 
 DEFAULT_HOST = "127.0.0.1"

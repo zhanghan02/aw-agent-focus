@@ -13,8 +13,8 @@ from dataclasses import replace
 from datetime import date, timedelta, datetime
 from pathlib import Path
 
-from analyzer import day_bounds, parse_date, covers
-from task_book import CHAT, SECRET
+from aw_agent_focus.analyzer import day_bounds, parse_date, covers
+from aw_agent_focus.tasks.task_book import CHAT, SECRET
 
 PRIVATE = re.compile(
     r"联系人|私聊|会话列表|群聊|邮件|邮箱|凭据|口令|私钥|账号密码|新对话|新聊天|"

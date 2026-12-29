@@ -40,6 +40,9 @@ def pyinstaller_entry(script: Path, name: str, dist: Path, work: Path, *, window
     command.append("--windowed" if windowed else "--noconsole")
     if add_web:
         command.extend(["--add-data", f"{ROOT / 'web'}{os.pathsep}web"])
+        if os.name == "nt":
+            helper = Path("aw_agent_focus/text/foreground.ps1")
+            command.extend(["--add-data", f"{ROOT / helper}{os.pathsep}{helper.parent}"])
     command.append(str(script))
     run(command)
     if platform.system() == "Darwin" and windowed:

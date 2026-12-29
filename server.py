@@ -15,16 +15,16 @@ import time
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from analyzer import (
+from aw_agent_focus.analyzer import (
     Analyzer, DEFAULT_AW_URL, VALID_RULE_ROLES, day_bounds, fingerprint,
     heatmap_dates_for, load_live_dataset, normalize_aw_url,
     normalize_rule_target, parse_date, read_annotations, read_domain_rules,
     state_paths, timestamp,
 )
-from demo import build_demo_dataset
-from minecontext import Companion
-from task_book import Book
-from text_work import TextAnalysis
+from aw_agent_focus.demo import build_demo_dataset
+from aw_agent_focus.integrations.minecontext import Companion
+from aw_agent_focus.tasks.task_book import Book
+from aw_agent_focus.text.work import TextAnalysis
 from wechat_guard import read_focus_lock, write_focus_lock
 
 

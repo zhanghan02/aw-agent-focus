@@ -10,9 +10,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from analyzer import Analyzer, Window, day_bounds, read_t3_lifecycle
-from t3_objectives import T3Objectives
-from task_book import Book
+from aw_agent_focus.analyzer import Analyzer, Window, day_bounds, read_t3_lifecycle
+from aw_agent_focus.integrations.t3_objectives import T3Objectives
+from aw_agent_focus.tasks.task_book import Book
 
 DAY = date(2026, 12, 19)
 START, END = day_bounds(DAY)

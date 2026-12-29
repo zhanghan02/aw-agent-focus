@@ -5,7 +5,7 @@ No raw URLs, chat contents or arbitrary window captions go into the ledger.
 import re
 from collections import Counter, defaultdict
 
-from analyzer import SWITCH_GAP, covers, task_evidence, fingerprint
+from aw_agent_focus.analyzer import SWITCH_GAP, covers, task_evidence, fingerprint
 
 NAVIGATION = {
     "首页",

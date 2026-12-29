@@ -8,7 +8,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from threading import RLock
 
-from analyzer import (
+from aw_agent_focus.analyzer import (
     PHASES,
     SWITCH_GAP,
     covers,
@@ -20,10 +20,9 @@ from analyzer import (
     task_evidence,
     union,
 )
-
-from goal_windows import goals_for_steps
-from work_events import refine_operations
-from work_evidence import normalize, related, resolve
+from aw_agent_focus.tasks.goal_windows import goals_for_steps
+from aw_agent_focus.tasks.work_events import refine_operations
+from aw_agent_focus.tasks.work_evidence import normalize, related, resolve
 
 CHAT = re.compile(
     r"wechat|weixin|微信|钉钉|飞书|dingtalk|lark|telegram|discord|slack|(^|\b)qq\b|whatsapp",
@@ -764,7 +763,7 @@ class Attribution:
             lambda w: CHAT.search(w.app) or CHAT.search(w.title),
         )
         if self.book.text:
-            from text_work import correlate
+            from aw_agent_focus.text.work import correlate
             correlate(self, local, steps, barriers, reviewed_starts, links, changes)
         # A generic AI/terminal step bracketed by the same identified task is a
         # useful local fallback. Do not bridge breaks or manual boundaries.

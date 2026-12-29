@@ -20,6 +20,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from aw_agent_focus import analyzer
+
 
 def http_json(url: str, payload: dict | None = None) -> dict:
     if payload is None:
@@ -226,7 +228,6 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertEqual(after_work_done.seconds, 4.0)
 
     def test_obsidian_reading_session_and_focused_work_tier(self):
-        import analyzer
 
         dataset = {
             "buckets": {
@@ -275,7 +276,6 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertEqual(sessions[0]["task"], "knowledge-vault / Building effective AI agents")
 
     def test_web_watcher_domain_fusion_privacy_and_navigation_merge(self):
-        import analyzer
 
         private_ip = ".".join(("192", "168", "10", "42"))
         secret_query = "oa_code=NEVER_STORE_QUERY_8848"
@@ -392,7 +392,6 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertIn(("Chrome (Web AI)", "Gemini / State Machine Review"), sessions)
 
     def test_task_flow_cross_page_return_and_boundaries(self):
-        import analyzer
 
         day = '2026-12-09'
         start = analyzer.day_bounds(analyzer.parse_date(day))[0] + 3600
@@ -450,7 +449,6 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
             self.assertEqual(fixed['kpis']['raw_switches'], 2)
 
     def test_review_groups_work_and_separates_missing_titles(self):
-        import analyzer
 
         date = '2026-12-09'
         start = analyzer.day_bounds(analyzer.parse_date(date))[0] + 3600
@@ -482,7 +480,6 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertEqual(blank['review']['topics'], [])
 
     def test_review_pairs_waits_and_compares_only_earlier_active_days(self):
-        import analyzer
 
         def agent(at, event, session):
             return (at, at, dict(agent='T3 Code', thread_key='thread', event=event, session_id=session))
@@ -505,7 +502,6 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertIsNone(analyzer.review_baseline('2026-12-04', history)['rate'])
 
     def test_overnight_idle_event_clipped_at_query_boundary(self):
-        import analyzer
         from io import BytesIO
         from unittest.mock import patch
         from urllib.parse import parse_qs, urlsplit
@@ -527,14 +523,13 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                 data = [dict(timestamp=idle_start, duration=start-idle_start+28800, data=dict(status='afk'))]
             return BytesIO(json.dumps(data).encode())
 
-        with patch('analyzer.urlopen', response):
+        with patch.object(analyzer, 'urlopen', response):
             buckets = analyzer.read_api('http://127.0.0.1:5600', start, end)
         report = analyzer.Analyzer(dict(buckets=buckets)).day(day)
         self.assertEqual(report['kpis']['active_minutes'], 1)
         self.assertEqual(report['task_flow']['longest']['seconds'], 60)
 
     def test_generic_task_paths_tabs_work_chat_and_conflicts(self):
-        import analyzer
 
         day = '2026-12-09'
         start = analyzer.day_bounds(analyzer.parse_date(day))[0] + 3600
@@ -588,7 +583,6 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
     def test_t3_probe_cowork_cluster_soft_grace_and_idle_nudge(self):
         from contextlib import closing
         import sqlite3
-        import analyzer
         import wechat_guard
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -713,7 +707,6 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         from datetime import date, timedelta
         import gzip
         from unittest.mock import patch
-        import analyzer
         import server
 
         # 1) Verify /api/dates?include_day=1 and gzip response compression on DashboardServer

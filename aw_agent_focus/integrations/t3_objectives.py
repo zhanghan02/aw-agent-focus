@@ -8,7 +8,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from analyzer import clean, fingerprint, local_file_key, timestamp
+from aw_agent_focus.analyzer import clean, fingerprint, local_file_key, timestamp
 
 
 class T3Objectives:

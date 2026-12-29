@@ -533,7 +533,7 @@ def load_live_dataset(start, end, aw_url=None, data_dir=None, extra_state_dir=No
             buckets = read_sqlite(sqlite_path(), start, end)
         except (OSError, ValueError, sqlite3.Error):
             buckets = {}
-    from t3_objectives import T3Objectives
+    from aw_agent_focus.integrations.t3_objectives import T3Objectives
     objectives = T3Objectives()
     thread_index = {}
     t3_events = read_t3_lifecycle(start, end, thread_index=thread_index, objectives=objectives)
@@ -2093,7 +2093,7 @@ class Analyzer:
             if attribution is not None and feed["web"]:
                 steps = clean_windows(steps)
             if attribution is not None and attribution.samples:
-                from text_work import prepare
+                from aw_agent_focus.text.work import prepare
                 steps = prepare(attribution, steps, barriers)
             chat = work_chat_windows(steps, chat_starts)
             local_routes, links, changes = task_routes(steps, feed_name, barriers, feed['agent'], self.thread_index, reviews, chat)

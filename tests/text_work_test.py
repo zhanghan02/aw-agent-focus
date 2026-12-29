@@ -9,11 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from analyzer import Analyzer, day_bounds
+from aw_agent_focus.analyzer import Analyzer, day_bounds
+from aw_agent_focus.tasks.task_book import Book
+from aw_agent_focus.text.context import clean_title, sample_store, read_samples, purge
+from aw_agent_focus.text.model import classify, concepts, WORDS
 from server import compare_seconds
-from task_book import Book
-from text_context import clean_title, sample_store, read_samples, purge
-from text_model import classify, concepts, WORDS
 
 
 class TextWork(unittest.TestCase):

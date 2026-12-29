@@ -4,9 +4,10 @@ import threading
 from collections import defaultdict
 from datetime import date
 
-from analyzer import covers, task_evidence, SWITCH_GAP, fingerprint
-from task_book import CHAT, SECRET
-from text_context import (
+from aw_agent_focus.analyzer import covers, task_evidence, SWITCH_GAP, fingerprint
+from aw_agent_focus.tasks.task_book import CHAT, SECRET
+from aw_agent_focus.tasks.work_events import portal_page
+from aw_agent_focus.text.context import (
     capture,
     settings,
     sample_store,
@@ -14,8 +15,7 @@ from text_context import (
     split_topics,
     read_samples,
 )
-from text_model import TextModel, concepts, LABELS
-from work_events import portal_page
+from aw_agent_focus.text.model import TextModel, concepts, LABELS
 
 DEMO = {
     "3d",

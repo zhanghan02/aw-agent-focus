@@ -17,7 +17,7 @@ from time import monotonic, sleep
 import tomllib
 
 from agent_hook import DATA_DIR, DEFAULT_AW_URL, atomic_write, aw_request, bucket_path, loopback_url
-from activitywatch import ActivityWatchInstallation, find_activitywatch, launch_activitywatch
+from aw_agent_focus.integrations.activitywatch import ActivityWatchInstallation, find_activitywatch, launch_activitywatch
 
 
 ROOT_DIR = Path(__file__).resolve().parent

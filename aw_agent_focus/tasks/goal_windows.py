@@ -4,8 +4,8 @@ import re
 from bisect import bisect_left
 from collections import defaultdict
 
-from analyzer import covers, fingerprint, task_evidence
-from work_evidence import related
+from aw_agent_focus.analyzer import covers, fingerprint, task_evidence
+from aw_agent_focus.tasks.work_evidence import related
 
 
 def page_keys(window):

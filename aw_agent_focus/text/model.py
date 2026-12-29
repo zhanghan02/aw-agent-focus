@@ -12,9 +12,9 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from analyzer import fingerprint
-from task_book import CHAT, SECRET
-from text_context import PRIVATE
+from aw_agent_focus.analyzer import fingerprint
+from aw_agent_focus.tasks.task_book import CHAT, SECRET
+from aw_agent_focus.text.context import PRIVATE
 
 # Bilingual work concepts. Only dictionary literals enter a request.
 WORDS = """3d 2d scada cad dashboard heatmap demo example interactive visualisation visualization

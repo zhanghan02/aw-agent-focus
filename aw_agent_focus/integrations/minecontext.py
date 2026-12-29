@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from analyzer import day_bounds, fingerprint, parse_date
+from aw_agent_focus.analyzer import day_bounds, fingerprint, parse_date
 
 
 class Companion:

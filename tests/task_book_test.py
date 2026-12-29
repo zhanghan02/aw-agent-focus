@@ -8,8 +8,8 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from analyzer import Analyzer, day_bounds
-from task_book import Book, score
+from aw_agent_focus.analyzer import Analyzer, day_bounds
+from aw_agent_focus.tasks.task_book import Book, score
 from server import Dashboard
 
 DAY = date(2026, 12, 15)
@@ -128,7 +128,7 @@ class TestBook(unittest.TestCase):
         self.assertTrue(repeated["ops"][0]["known"])
 
     def test_multiple_roles_survive_a_generic_window(self):
-        from work_evidence import resolve
+        from aw_agent_focus.tasks.work_evidence import resolve
 
         point = dict(at=START + 2, merged=True, frames=10, projects=["NovaTools"])
         a = dict(**point, kind="intent_context", context="one", goals=["验证账单导出"])
@@ -141,7 +141,7 @@ class TestBook(unittest.TestCase):
         self.assertFalse(resolve([a, b], START + 3, START + 80, "App"))
 
     def test_conflicting_new_goals_can_use_local_server_without_history(self):
-        from work_evidence import resolve
+        from aw_agent_focus.tasks.work_evidence import resolve
 
         class Chooser:
             def choose(self, current, options):
@@ -220,7 +220,7 @@ class TestBook(unittest.TestCase):
         self.assertEqual(report["kpis"]["task_switches"], 5)
 
     def test_focus_returns_respect_absence_and_total_grace(self):
-        from analyzer import objective_blocks
+        from aw_agent_focus.analyzer import objective_blocks
 
         def run(detours):
             ops, start = [], 0
@@ -270,7 +270,7 @@ class TestBook(unittest.TestCase):
 
     def test_goal_replay_and_offline_cache(self):
         from types import SimpleNamespace
-        from analyzer import fingerprint
+        from aw_agent_focus.analyzer import fingerprint
 
         groups = [
             dict(
@@ -319,8 +319,8 @@ class TestBook(unittest.TestCase):
             companion.days.clear()
 
     def test_zero_time_and_conflicting_evidence(self):
-        from analyzer import Window, clean_windows, fingerprint
-        from goal_windows import goals_for_steps
+        from aw_agent_focus.analyzer import Window, clean_windows, fingerprint
+        from aw_agent_focus.tasks.goal_windows import goals_for_steps
 
         w = Window(
             300,
@@ -360,7 +360,7 @@ class TestBook(unittest.TestCase):
         self.assertFalse(match(groups))
 
     def test_short_goal_needs_evidence_for_product_qualifier(self):
-        from goal_windows import goal_groups
+        from aw_agent_focus.tasks.goal_windows import goal_groups
 
         def context(kind, at, name):
             return dict(kind=kind, times=[at], context=kind + str(at), projects=[], keys=[], goals=[name])
@@ -433,7 +433,7 @@ class TestBook(unittest.TestCase):
         )
 
     def test_event_resume_preserves_score_and_blocks_absence(self):
-        from analyzer import goal_timeline, work_events
+        from aw_agent_focus.analyzer import goal_timeline, work_events
 
         rows = []
         for index, (start, end, task) in enumerate([(0, 610, "x"), (611, 631, "y"), (633, 1243, "x")]):
@@ -463,8 +463,8 @@ class TestBook(unittest.TestCase):
         self.assertEqual(len(work_events(track, rows, [])), 3)
 
     def test_technical_reference_and_alias_evidence(self):
-        from analyzer import Window, fingerprint
-        from goal_windows import page_keys, align_reference_names
+        from aw_agent_focus.analyzer import Window, fingerprint
+        from aw_agent_focus.tasks.goal_windows import page_keys, align_reference_names
 
         page = Window(
             0,
@@ -489,8 +489,8 @@ class TestBook(unittest.TestCase):
         self.assertEqual(items[0]["goal"], "StudioOne界面设计")
 
     def test_reference_returns_and_conflicting_activity(self):
-        from analyzer import Window
-        from work_events import refine_operations
+        from aw_agent_focus.analyzer import Window
+        from aw_agent_focus.tasks.work_events import refine_operations
 
         for blocked in (False, True):
             windows, rows = [], []
