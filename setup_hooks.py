@@ -1,4 +1,4 @@
-"""Configure ActivityWatch, autostart services and Claude Code / Codex / T3 Code lifecycle integration."""
+"""Configure ActivityWatch, autostart services and local agent lifecycle hooks."""
 
 from contextlib import closing
 from copy import deepcopy
@@ -17,6 +17,7 @@ from time import monotonic, sleep
 import tomllib
 
 from agent_hook import DATA_DIR, DEFAULT_AW_URL, atomic_write, aw_request, bucket_path, loopback_url
+from aw_agent_focus.integrations import supervisor
 from aw_agent_focus.integrations.activitywatch import ActivityWatchInstallation, find_activitywatch, launch_activitywatch
 
 
@@ -27,10 +28,13 @@ GUARD_SCRIPT = ROOT_DIR / "wechat_guard.py"
 HOOK_EVENTS = {
     "claude": ("SessionStart", "UserPromptSubmit", "PermissionRequest", "Notification", "Stop", "StopFailure"),
     "codex": ("SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop", "Interrupt"),
+    "gemini": ("BeforeAgent", "BeforeModel", "AfterAgent"),
+    "antigravity": ("PreInvocation", "Stop"),
 }
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_SERVER_NAME = "AWAgentFocusServer"
 RUN_GUARD_NAME = "AWAgentFocusGuard"
+RUN_SUPERVISOR_NAME = "AWAgentFocusSupervisor"
 WINDOW_TABLE = "aw-watcher-window"
 
 
@@ -42,10 +46,19 @@ def resolve_data_dir(explicit=None):
 
 
 def hook_paths(args):
-    return {
+    paths = {
         "claude": args.claude_settings or Path.home() / ".claude/settings.json",
         "codex": args.codex_hooks or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "hooks.json",
+        "gemini": getattr(args, "gemini_settings", None) or Path.home() / ".gemini/settings.json",
+        "antigravity": getattr(args, "antigravity_hooks", None) or Path.home() / ".gemini/config/hooks.json",
     }
+    if getattr(args, "operation", None) == "status":
+        return paths
+    return {key: paths[key] for key in (getattr(args, "agents", None) or ("claude", "codex"))}
+
+
+def hook_section(agent):
+    return "aw-agent-focus" if agent == "antigravity" else "hooks"
 
 
 def read_settings(path):
@@ -61,17 +74,18 @@ def read_settings(path):
     return content, settings
 
 
-def is_our_hook(handler, include_legacy=False):
+def is_our_hook(handler, include_legacy=False, agent=None):
     if not isinstance(handler, dict) or not isinstance(handler.get("command"), str):
         return False
     command = handler["command"]
     script = HOOK_SCRIPT.as_posix()
     flags = re.IGNORECASE if os.name == "nt" else 0
     quoted = f'"{script}"' if os.name == "nt" else shlex.quote(script)
-    pattern = rf"\s-B -X utf8 {re.escape(quoted)} --agent (?:claude|codex)(?:\s+--data-dir\s+.+)?$"
+    choice = re.escape(agent) if agent else "(?:" + "|".join(HOOK_EVENTS) + ")"
+    pattern = rf"\s-B -X utf8 {re.escape(quoted)} --agent {choice}(?:\s+--data-dir\s+.+)?$"
     if re.search(pattern, command, flags) is not None:
         return True
-    if include_legacy:
+    if include_legacy and agent in (None, "claude", "codex"):
         return re.search(r'(?:^|[/\\"])aw_agent_hook\.py"?\s+--agent\s+(?:claude|codex)\b', command, flags) is not None
     return False
 
@@ -88,9 +102,16 @@ def hook_registration(path, agent):
         _, settings = read_settings(path)
     except (OSError, ValueError):
         return {"path": str(path), "registered": None, "events": [], "legacy_events": [], "error": "Cannot read hook configuration"}
-    hooks = settings.get("hooks", {})
+    hooks = settings.get(hook_section(agent), {})
+    if not isinstance(hooks, dict):
+        return {"path": str(path), "registered": False, "events": [], "legacy_events": []}
+    if agent == "antigravity":
+        events = [name for name in HOOK_EVENTS[agent] if isinstance(hooks.get(name), list)
+                  and any(is_our_hook(h, agent=agent) for h in hooks[name])]
+        return {"path": str(path), "registered": len(events) == len(HOOK_EVENTS[agent]),
+                "events": events, "legacy_events": []}
     events = [event for event, groups in hooks.items()
-              if any(is_our_hook(handler, include_legacy=False) for _, handlers in hook_lists(groups) for handler in handlers)]
+              if any(is_our_hook(handler, agent=agent) for _, handlers in hook_lists(groups) for handler in handlers)]
     legacy = [event for event, groups in hooks.items()
               if any(not is_our_hook(handler, False) and is_our_hook(handler, True)
                      for _, handlers in hook_lists(groups) for handler in handlers)]
@@ -122,15 +143,33 @@ def build_hook_command(agent, python_exe=None, data_dir=None):
         if any(char in script + executable for char in '%$!\x60"'):
             raise ValueError("The hook script or Python path contains shell expansion characters")
         python = f'"{executable}"' if python_exe else executable
+        if agent == "gemini" and python_exe:
+            # Gemini CLI runs PowerShell on Windows. A quoted executable alone
+            # is a string expression there, so use the call operator when needed.
+            python = executable if re.fullmatch(r"[\w./:-]+", executable) else f'& "{executable}"'
         return f'{python} -B -X utf8 "{script}" --agent {agent}{extra}'
     return f"{shlex.quote(executable)} -B -X utf8 {shlex.quote(script)} --agent {agent}{extra}"
 
 
 def apply_hook_change(hooks, agent, python_exe, install, data_dir=None):
+    if agent == "antigravity":
+        # Native invocation hooks are direct handlers under a named definition.
+        for event in HOOK_EVENTS[agent]:
+            items = hooks.get(event, [])
+            if not isinstance(items, list):
+                raise ValueError(f"Expected a hook list for {agent} {event}")
+            kept = [h for h in items if not is_our_hook(h, agent=agent)]
+            if install:
+                kept.append({"type": "command", "command": build_hook_command(agent, python_exe, data_dir), "timeout": 3})
+            if kept:
+                hooks[event] = kept
+            else:
+                hooks.pop(event, None)
+        return
     # Always prune duplicate/legacy attention hook handlers first.
     for event, groups in list(hooks.items()):
         for group, handlers in list(hook_lists(groups)):
-            remaining = [handler for handler in handlers if not is_our_hook(handler, include_legacy=True)]
+            remaining = [handler for handler in handlers if not is_our_hook(handler, include_legacy=True, agent=agent)]
             if len(remaining) == len(handlers):
                 continue
             if remaining or set(group) - {"hooks", "matcher"}:
@@ -146,7 +185,8 @@ def apply_hook_change(hooks, agent, python_exe, install, data_dir=None):
         groups = hooks.setdefault(event, [])
         if not isinstance(groups, list):
             raise ValueError(f"Expected a hook list for {agent} {event}")
-        groups.append({"hooks": [{"type": "command", "command": command, "timeout": 3}]})
+        # Gemini CLI measures the timeout in milliseconds.
+        groups.append({"hooks": [{"type": "command", "command": command, "timeout": 3000 if agent == "gemini" else 3}]})
 
 
 def manage_hooks(args):
@@ -154,26 +194,40 @@ def manage_hooks(args):
     data_dir = resolve_data_dir(getattr(args, "data_dir", None))
     explicit_data_dir = getattr(args, "data_dir", None)
     paths = {agent: path.resolve() for agent, path in hook_paths(args).items()}
-    if paths["claude"] == paths["codex"]:
-        raise ValueError("Claude and Codex must use different configuration files")
+    if len(set(paths.values())) != len(paths):
+        raise ValueError("Agents must use different configuration files")
     changes = []
     for agent, path in paths.items():
         content, settings = read_settings(path)
-        old_hooks = settings.get("hooks", {})
+        section = hook_section(agent)
+        old_hooks = settings.get(section, {})
+        if not isinstance(old_hooks, dict):
+            raise ValueError(f"Expected a hook definition for {agent}")
         hooks = deepcopy(old_hooks)
         apply_hook_change(hooks, agent, args.python_exe, install, explicit_data_dir)
         if hooks == old_hooks:
             continue
-        settings["hooks"] = hooks
-        backup = json_bytes({"hooks": old_hooks})
-        changes.append((path, backup if content is not None else None, json_bytes(settings)))
-
-    for path, backup, _ in changes:
-        if backup is not None:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        if not hooks and agent == "antigravity":
+            settings.pop(section, None)
+        else:
+            settings[section] = hooks
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        if agent in ("gemini", "antigravity"):
+            # Keep the private original alongside its owner, outside the dashboard.
+            backup_path = path.with_name(f"{path.name}.aw-agent-focus.{stamp}.bak")
+            backup = content
+        else:
             backup_path = data_dir / "backups" / f"{path.name}.{stamp}.bak"
+            backup = json_bytes({"hooks": old_hooks}) if content is not None else None
+        changes.append((path, content, backup_path, backup, json_bytes(settings)))
+
+    for _, _, backup_path, backup, _ in changes:
+        if backup is not None:
             atomic_write(backup_path, backup)
-    for path, _, updated in changes:
+    for path, original, _, _, _ in changes:
+        if (path.read_bytes() if path.exists() else None) != original:
+            raise ValueError(f"Configuration changed during setup: {path}")
+    for path, _, _, _, updated in changes:
         atomic_write(path, updated)
     print(f"Updated {len(changes)} hook configuration file(s).")
 
@@ -241,6 +295,7 @@ def startup_status():
     command = None
     server_cmd = None
     guard_cmd = None
+    supervisor_cmd = None
     if os.name == "nt":
         import winreg
 
@@ -248,6 +303,7 @@ def startup_status():
             ("ActivityWatch", "aw"),
             (RUN_SERVER_NAME, "server"),
             (RUN_GUARD_NAME, "guard"),
+            (RUN_SUPERVISOR_NAME, "supervisor"),
         ):
             try:
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
@@ -256,8 +312,10 @@ def startup_status():
                         command = val
                     elif attr == "server":
                         server_cmd = val
-                    else:
+                    elif attr == "guard":
                         guard_cmd = val
+                    else:
+                        supervisor_cmd = val
             except FileNotFoundError:
                 pass
     appdata = os.environ.get("APPDATA")
@@ -272,6 +330,8 @@ def startup_status():
         "startup_shortcuts": shortcuts,
         "server_autostart": server_cmd,
         "guard_autostart": guard_cmd,
+        "supervisor_autostart": supervisor_cmd,
+        "supervisor_running": supervisor.running(),
     }
 
 
@@ -298,19 +358,20 @@ def configure_companion_autostart(enabled, python_exe=None, data_dir=None, port=
         return
     import winreg
 
-    if enabled:
-        pyw = pythonw_executable(python_exe)
-        resolved_dir = resolve_data_dir(data_dir)
-        server_cmd = f'"{pyw}" -B -X utf8 "{SERVER_SCRIPT}" --host 127.0.0.1 --port {int(port)} --data-dir "{resolved_dir}"'
-        guard_cmd = f'"{pyw}" -B -X utf8 "{GUARD_SCRIPT}" --run --data-dir "{resolved_dir}"'
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            winreg.SetValueEx(key, RUN_SERVER_NAME, 0, winreg.REG_SZ, server_cmd)
-            winreg.SetValueEx(key, RUN_GUARD_NAME, 0, winreg.REG_SZ, guard_cmd)
-    else:
-        for name in (RUN_SERVER_NAME, RUN_GUARD_NAME):
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+        if enabled:
+            pyw = pythonw_executable(python_exe)
+            resolved_dir = resolve_data_dir(data_dir)
+            cmd = (f'"{pyw}" -B -X utf8 "{Path(__file__).resolve()}" supervise '
+                   f'--port {int(port)} --data-dir "{resolved_dir}"')
+            winreg.SetValueEx(key, RUN_SUPERVISOR_NAME, 0, winreg.REG_SZ, cmd)
+        # Replace the two legacy sign-in entries only after installing their successor.
+        remove = [RUN_SERVER_NAME, RUN_GUARD_NAME]
+        if not enabled:
+            remove.append(RUN_SUPERVISOR_NAME)
+        for name in remove:
             try:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, access=winreg.KEY_SET_VALUE) as key:
-                    winreg.DeleteValue(key, name)
+                winreg.DeleteValue(key, name)
             except FileNotFoundError:
                 pass
 
@@ -405,8 +466,10 @@ def status(args):
         print(config_error)
     startup = result["autostart"]
     print(f"Autostart (ActivityWatch): {startup['enabled']} (Run: {startup['registry_command']}; shortcuts: {startup['startup_shortcuts']})")
-    print(f"Autostart (Dashboard Server): {bool(startup.get('server_autostart'))}")
-    print(f"Autostart (WeChat Guard): {bool(startup.get('guard_autostart'))}")
+    managed = bool(startup["supervisor_autostart"])
+    print(f"Autostart (Dashboard Server): {managed or bool(startup['server_autostart'])}")
+    print(f"Autostart (WeChat Guard): {managed or bool(startup['guard_autostart'])}")
+    print(f"Supervisor at sign-in: {managed}, running: {startup['supervisor_running']}")
     print(f"ActivityWatch API healthy: {result['api']['healthy']}")
     for bucket_id, count in counts.items():
         print(f"  {bucket_id}: {count if count is not None else 'count unavailable'}")
@@ -472,13 +535,18 @@ def configure_aw(args):
 
 
 def main():
-    sys.stdout.reconfigure(encoding="utf-8")
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
     status_parser = commands.add_parser("status")
     status_parser.add_argument("--json", action="store_true")
     status_parser.add_argument("--config-path", type=Path)
     status_parser.add_argument("--data-dir", type=Path)
+    monitor = commands.add_parser("supervise", help="Run the Windows background supervisor")
+    monitor.add_argument("--port", type=int, default=8765)
+    monitor.add_argument("--data-dir", type=Path)
+    monitor.add_argument("--stop", action="store_true", help="Stop supervision, leaving services running")
     config_parser = commands.add_parser("configure-aw")
     config_parser.add_argument("--config-path", type=Path)
     config_parser.add_argument("--poll-time", type=float, default=1)
@@ -491,13 +559,25 @@ def main():
     for command in (status_parser, commands.add_parser("install-hooks"), commands.add_parser("uninstall-hooks")):
         command.add_argument("--claude-settings", type=Path)
         command.add_argument("--codex-hooks", type=Path)
+        command.add_argument("--gemini-settings", type=Path)
+        command.add_argument("--antigravity-hooks", type=Path)
         if command is not status_parser:
+            command.add_argument("--agent", dest="agents", action="append", choices=tuple(HOOK_EVENTS),
+                                 help="Target one client. Repeat for several. Defaults to Claude Code and Codex.")
             command.add_argument("--python-exe", type=Path)
             command.add_argument("--data-dir", type=Path)
     args = parser.parse_args()
     try:
         if args.operation == "status":
             status(args)
+        elif args.operation == "supervise":
+            if os.name != "nt":
+                raise ValueError("The supervisor requires Windows")
+            if args.stop:
+                supervisor.stop_supervisor()
+            else:
+                supervisor.run(pythonw_executable(), SERVER_SCRIPT, GUARD_SCRIPT,
+                               resolve_data_dir(args.data_dir), args.port)
         elif args.operation == "configure-aw":
             if not math.isfinite(args.poll_time) or args.poll_time <= 0:
                 raise ValueError("poll_time must be a finite positive number")

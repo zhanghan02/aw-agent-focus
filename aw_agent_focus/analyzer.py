@@ -56,7 +56,6 @@ AUX_APPS = {"clash-verge", "clash verge", "clash", "v2rayn", "flclash", "fleurdi
             "goldendict", "1password", "bitwarden", "keepassxc", "snipaste", "pixpin",
             "everything", "listary", "powertoys"}
 WEB_AUX_DOMAINS = {"translate.google.com", "deepl.com", "fanyi.baidu.com", "fanyi.youdao.com"}
-VALID_RULE_ROLES = {"work", "aux", "distraction"}
 SHELL_TITLES = {"", "系统托盘溢出窗口。", "系统托盘溢出窗口", "任务栏", "taskbar",
                 "system tray", "notification area", "新通知"}
 NEWTAB_TITLES = {"", "新标签页", "new tab", "无标题", "untitled", "空白页", "about:blank", "start page"}
@@ -263,7 +262,9 @@ def app_browser_tag(app_type):
 
 def read_api(url, start, end):
     def get(path):
-        with urlopen(url + "/api/0/buckets/" + path, timeout=2) as response:
+        # A cold calendar rebuild can ask the local server for a full year of events.
+        timeout = 15 if end - start > 7 * 86400 and "/events?" in path else 2
+        with urlopen(url + "/api/0/buckets/" + path, timeout=timeout) as response:
             return json.load(response)
 
     bounds = urlencode({
@@ -345,50 +346,13 @@ def read_jsonl(path):
         return
 
 
-def read_annotations(path):
-    try:
-        rows = json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return []
-    if not isinstance(rows, list):
-        raise ValueError(f"{path.name} must contain a list")
-    return rows
-
-
-def normalize_rule_target(kind, target):
-    text = str(target or "").strip().casefold()
-    if not text:
-        return ""
-    if kind == "domain":
-        text = text.lstrip(".").removeprefix("www.").split("/", 1)[0]
-    elif kind == "app":
-        text = ntpath.basename(text).removesuffix(".exe").strip()
-    return text
-
-
-def read_domain_rules(path):
-    empty_rules = {"domains": {}, "apps": {}}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (FileNotFoundError, OSError, ValueError):
-        return empty_rules
-    if not isinstance(raw, dict):
-        return empty_rules
-    cleaned = {"domains": {}, "apps": {}}
-    for section, kind in (("domains", "domain"), ("apps", "app")):
-        mapping = raw.get(section)
-        if not isinstance(mapping, dict):
-            continue
-        for key, role in mapping.items():
-            norm_key = normalize_rule_target(kind, key)
-            norm_role = str(role or "").strip().casefold()
-            if norm_key and norm_role in VALID_RULE_ROLES:
-                cleaned[section][norm_key] = norm_role
-    return cleaned
-
-
 def fingerprint(value):
     return sha256(value.encode('utf-8')).hexdigest()[:24]
+
+
+def agent_round_id(identity, submitted_at):
+    # Keep the original submit time even for rounds clipped at midnight.
+    return fingerprint(str((identity, submitted_at)))
 
 
 def local_file_key(path):
@@ -418,6 +382,11 @@ def read_t3_lifecycle(start, end, db_path=None, thread_index=None, objectives=No
                 except (sqlite3.Error, TypeError, ValueError, OverflowError, OSError):
                     # Legacy T3 versions need only the original lifecycle tables.
                     objectives.reset()
+                try:
+                    objectives.executions.read_t3(conn, tables, lower_iso, upper_iso)
+                except (sqlite3.Error, TypeError, ValueError, OverflowError, OSError):
+                    # Older databases may lack run attempts or model selections.
+                    pass
             if thread_index is not None and 'orchestration_v2_projection_threads' in tables:
                 for thread, title, alias, root in conn.execute('''
                     SELECT t.thread_id, t.title, p.title, p.workspace_root
@@ -449,6 +418,9 @@ def read_t3_lifecycle(start, end, db_path=None, thread_index=None, objectives=No
                         try:
                             req_ts = timestamp(requested_at.replace("Z", "+00:00"))
                             if start <= req_ts < end:
+                                if objectives is not None:
+                                    key = agent_round_id(("T3 Code", session_id), req_ts)
+                                    objectives.record_round(key, thread_key, req_ts)
                                 events.append({
                                     "timestamp": req_ts,
                                     "duration": 0.0,
@@ -523,7 +495,7 @@ def read_t3_lifecycle(start, end, db_path=None, thread_index=None, objectives=No
 
 def load_live_dataset(start, end, aw_url=None, data_dir=None, extra_state_dir=None):
     aw_url = normalize_aw_url(aw_url or os.environ.get("AW_BASE_URL") or DEFAULT_AW_URL)
-    primary, dirs = state_paths(data_dir, extra_state_dir)
+    _, dirs = state_paths(data_dir, extra_state_dir)
     try:
         buckets = read_api(aw_url, start, end)
         healthy = True
@@ -551,9 +523,7 @@ def load_live_dataset(start, end, aw_url=None, data_dir=None, extra_state_dir=No
         for row in read_jsonl(directory / "guard_events.jsonl"):
             guards[json.dumps(row, sort_keys=True)] = row
     return dict(buckets=buckets, guard_events=list(guards.values()),
-                thread_index=thread_index, t3_objectives=objectives, task_reviews=read_annotations(primary / 'task_reviews.json'),
-                annotations=read_annotations(primary / "annotations.json"),
-                domain_rules=read_domain_rules(primary / "domain_rules.json"),
+                thread_index=thread_index, t3_objectives=objectives,
                 t3_probe=bool(t3_events) or (Path.home() / ".t3/userdata/statev2.sqlite").is_file(),
                 aw_url=aw_url, aw_healthy=healthy)
 
@@ -609,25 +579,6 @@ def label(at, seconds=True):
     return datetime.fromtimestamp(at).strftime("%H:%M:%S" if seconds else "%H:%M")
 
 
-def parse_domain_overrides(work_env=None, distraction_env=None):
-    work_raw = os.environ.get("AW_FOCUS_WEB_WORK", "") if work_env is None else work_env
-    dist_raw = os.environ.get("AW_FOCUS_WEB_DISTRACTIONS", "") if distraction_env is None else distraction_env
-    work_domains = {
-        part.strip().casefold().lstrip(".").removeprefix("www.")
-        for part in work_raw.split(",") if part.strip()
-    }
-    distraction_domains = {}
-    for item in dist_raw.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        domain, sep, custom = item.partition("=")
-        domain = domain.strip().casefold().lstrip(".").removeprefix("www.")
-        if domain:
-            distraction_domains[domain] = custom.strip() if sep and custom.strip() else domain
-    return work_domains, distraction_domains
-
-
 def domain_suffixes(host):
     parts = [part for part in host.split(".") if part]
     for index in range(len(parts)):
@@ -645,10 +596,8 @@ def domain_in(host, domains):
     return any(candidate in domains for candidate in domain_suffixes(host))
 
 
-def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozenset(),
-                     distraction_overrides=None, aux_overrides=frozenset()):
+def classify_web_url(raw_url, page_title, browser_label):
     """Parse an aw-watcher-web URL without retaining query, fragment or credentials."""
-    distraction_overrides = distraction_overrides or {}
     text = str(raw_url or "").strip()
     if not text:
         return None
@@ -716,16 +665,6 @@ def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozense
             if "." not in host and host.isalnum():
                 local_scope = f"{host}:{port}" if port else host
 
-    # Check user overrides first (work / aux overrides beat default distractions)
-    user_work = domain_in(host, work_overrides)
-    user_aux = not user_work and domain_in(host, aux_overrides)
-    _, user_distraction = (None, None) if (user_work or user_aux) else lookup_domain(host, distraction_overrides)
-    if user_distraction:
-        label_dist = DISTRACTION_LABELS.get(user_distraction.casefold(), user_distraction)
-        return dict(kind="distraction", app=label_dist, title=title or host,
-                    task=None, display_task="", rule_target=("domain", host),
-                    context=("web-distraction", label_dist.casefold(), host), transient_newtab=False)
-
     # Web AI hosts (including x.com/i/grok and github.com/copilot)
     _, ai_brand = lookup_domain(host, WEB_AI_DOMAINS)
     if not ai_brand and host in {"x.com", "twitter.com"} and lower_segments[:2] == ["i", "grok"]:
@@ -745,7 +684,7 @@ def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozense
                     generic_title=generic,
                     context=("web-ai", ai_host.casefold(), thread_scope), transient_newtab=False)
 
-    if not user_work and not user_aux and not local_scope:
+    if not local_scope:
         _, dist_label = lookup_domain(host, WEB_DISTRACTION_DOMAINS)
         if dist_label:
             return dict(kind="distraction", app=dist_label, title=title or host,
@@ -760,7 +699,7 @@ def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozense
     else:
         site_scope = f"{host}:{port}" if port and port not in {80, 443} else host
 
-    if user_aux or (not user_work and domain_in(host, WEB_AUX_DOMAINS)):
+    if domain_in(host, WEB_AUX_DOMAINS):
         aux_title = f"{site_scope} / {title}" if title and title.casefold() != site_scope.casefold() else site_scope
         return dict(kind="aux", app=browser_label, title=aux_title,
                     task=None, display_task="", rule_target=("domain", host),
@@ -771,7 +710,7 @@ def classify_web_url(raw_url, page_title, browser_label, work_overrides=frozense
     search_prefix = next((prefix for domain, prefix in SEARCH_ENGINES.items() if domain_in(host, {domain})), None)
     is_search = bool(search_prefix and (search_prefix == "/" and segments or raw_path.startswith(search_prefix)))
     is_work = bool(
-        forced_work or user_work or local_scope or is_search
+        forced_work or local_scope or is_search
         or domain_in(host, WEB_WORK_DOMAINS)
         or first_label in WORK_SUBDOMAIN_PREFIXES
         or (lower_segments and lower_segments[0] in WORK_PATH_PREFIXES)
@@ -959,10 +898,7 @@ class Window:
 
 
 def active_windows(events, start, end, pauses, distractions, web_events=(),
-                   work_domains=frozenset(), distraction_domains=None,
-                   aux_domains=frozenset(), app_rules=None, split_tabs=False,
-                   *, prepared_tabs=None, window_starts=None):
-    app_rules = app_rules or {}
+                   *, split_tabs=False, prepared_tabs=None, window_starts=None):
     if window_starts is not None:
         ordered = events
         starts = window_starts
@@ -1023,10 +959,7 @@ def active_windows(events, start, end, pauses, distractions, web_events=(),
 
         for piece_left, piece_right, web_url, web_title in slices:
             if web_url:
-                classified = classify_web_url(
-                    web_url, web_title or raw_title, browser_label,
-                    work_domains, distraction_domains, aux_domains,
-                )
+                classified = classify_web_url(web_url, web_title or raw_title, browser_label)
                 if classified:
                     if classified["transient_newtab"] and piece_right - piece_left < 5:
                         skipped_transient = True
@@ -1059,7 +992,6 @@ def active_windows(events, start, end, pauses, distractions, web_events=(),
                 skipped_transient = True
                 continue
             title = clean(raw_title)
-            custom_app_role = None if browser else app_rules.get(app_type)
             web_distraction = browser and bool(WEB_DISTRACTION.search(stripped_browser))
             distraction_label = None
             if web_distraction:
@@ -1073,26 +1005,16 @@ def active_windows(events, start, end, pauses, distractions, web_events=(),
                         distraction_label = mapped
                         break
                 distraction_label = distraction_label or "X"
-            if custom_app_role in {"work", "aux"}:
-                distraction = False
-            elif custom_app_role == "distraction":
-                distraction = True
-            else:
-                distraction = key in distractions or app_type in distractions or web_distraction
+            distraction = key in distractions or app_type in distractions or web_distraction
             host = AI_HOSTS.get(app_type)
             if browser and WEB_AI.search(title):
                 host = f"{browser_label} (Web AI)"
             app = (distraction_label if web_distraction else
                    DISTRACTION_LABELS.get(app_type, AI_HOSTS.get(app_type, FLOW_APP_NAMES.get(app_type, raw_app))))
             task = format_task_title(app_type, title, browser)
-            aux = bool(not browser and not distraction and (
-                custom_app_role == "aux" or (custom_app_role is None and (app_type in AUX_APPS or app.casefold() in AUX_APPS))
-            ))
-            work = bool(
-                not distraction and not aux and (
-                    custom_app_role == "work" or host or app_type in WORK_APPS
-                    or (browser and WEB_WORK.search(title))
-                )
+            aux = not browser and not distraction and (app_type in AUX_APPS or app.casefold() in AUX_APPS)
+            work = not distraction and not aux and bool(
+                host or app_type in WORK_APPS or (browser and WEB_WORK.search(title))
             )
             if host and work:
                 ai_task = ("ai", host, task or host)
@@ -1100,10 +1022,9 @@ def active_windows(events, start, end, pauses, distractions, web_events=(),
                 ai_task = ("work", app, task or app)
             else:
                 ai_task = None
-            rule_target = None if browser or app_type in FLOW_HELPERS else ("app", app_type)
             append_window(Window(
                 piece_left, piece_right, app, title, raw_title, work, distraction, ai_task,
-                aux=aux, rule_target=rule_target,
+                aux=aux,
             ))
 
     pause_ends = [right for _, right in pauses]
@@ -1147,6 +1068,10 @@ def collect_feeds(buckets):
                 if key in seen:
                     continue
                 seen.add(key)
+                if data.get("timeline_only") is True:
+                    # Supplemental desktop hooks must not change focus or waiting statistics.
+                    feeds[host]["display_agent"].append((left, left + duration, data))
+                    continue
             if kind == "web":
                 feeds[host]["web"].append((left, left + duration, data, browser_tag))
             else:
@@ -1160,24 +1085,9 @@ def collect_feeds(buckets):
             if orphan in feeds and orphan != primary and not feeds[orphan]["window"]:
                 orphan_feed = feeds.pop(orphan)
                 feeds[primary]["agent"].extend(orphan_feed["agent"])
+                feeds[primary]["display_agent"].extend(orphan_feed["display_agent"])
                 feeds[primary]["web"].extend(orphan_feed["web"])
     return feeds
-
-
-def day_annotations(rows, day, start, end):
-    annotations = []
-    for row in rows:
-        if not isinstance(row, dict) or row.get("date") != day:
-            continue
-        try:
-            left, right = timestamp(row["start"]), timestamp(row["end"])
-            identifier, note = str(row["id"]), str(row["note"])
-        except (KeyError, TypeError, ValueError, OverflowError, OSError):
-            continue
-        if start <= left < right <= end:
-            annotations.append(dict(id=identifier, date=day, start=left, end=right, note=note,
-                                    start_label=label(left, False), end_label=label(right, False)))
-    return sorted(annotations, key=lambda row: row["start"])
 
 
 def topic_terms(text):
@@ -1244,32 +1154,32 @@ def task_evidence(window):
 def task_relation(left, right, recent=False):
     if left['ids'] and right['ids']:
         if left['ids'].isdisjoint(right['ids']):
-            return 'different', '业务编号不同'
+            return 'different'
         if left['ids'] != right['ids']:
-            return 'possible', '多个业务编号仅部分匹配'
-        return 'same', '业务编号一致'
+            return 'possible'
+        return 'same'
     if left['project'] and right['project'] and left['project'] != right['project']:
-        return 'different', '项目或工作区不同'
+        return 'different'
     if left['files'] & right['files']:
-        return 'same', '文件名一致'
+        return 'same'
     if left['domain'] and left['domain'] == right['domain'] and left['text'] == right['text']:
-        return 'possible', '同站页面标题相同，未核实业务对象'
+        return 'possible'
     if left['ai'] and right['ai']:
-        return 'possible' if recent else 'unknown', '跨 AI 对话，主题未确认'
+        return 'possible' if recent else 'unknown'
     for source, target in ((left, right), (right, left)):
         project = source['project']
         if project and (project == target['project'] or project in target['domain'] or
                         re.search(r'(?<![\w-])' + re.escape(project) + r'(?![\w-])', target['text'])):
-            return 'same', '项目名与工作区或页面匹配'
+            return 'same'
         if source['terms'] & target['domain']:
-            return 'same' if recent else 'possible', '主题词与域名匹配'
+            return 'same' if recent else 'possible'
     words = left['terms'] & right['terms']
     phrases = left['chinese'] & right['chinese']
     if len(words) >= 2 or len(phrases) >= 3 or (words and phrases):
-        return 'same', '多个中英文主题词匹配'
+        return 'same'
     if words or phrases:
-        return 'same' if recent else 'possible', '标题有共同关键词'
-    return 'unknown', '缺少共同业务标识'
+        return 'same' if recent else 'possible'
+    return 'unknown'
 
 
 def work_chat_windows(windows, starts):
@@ -1288,13 +1198,13 @@ def work_chat_windows(windows, starts):
     return chat
 
 
-def task_routes(windows, feed_name, barriers, agent_events, thread_index, reviews, chat):
+def task_routes(windows, barriers, agent_events, thread_index, chat):
     completed = defaultdict(list)
     for at, _, event in agent_events:
         if event.get('thread_key') and event.get('event') == 'Stop':
             completed[event['thread_key']].append(at)
     facts = [task_evidence(window) for window in windows]
-    routes, joined, changed = [], set(), set()
+    routes, joined, changed, returns = [], set(), set(), set()
     candidates, seen, boundaries = [], {}, set()
     barrier_ends = [right for _, right in barriers]
     for index, window in enumerate(windows):
@@ -1307,14 +1217,13 @@ def task_routes(windows, feed_name, barriers, agent_events, thread_index, review
         prior = seen.get(window.context)
         if prior is not None and index > prior + 1 and window.start - windows[prior].end <= 900:
             origin = windows[prior]
-            key = fingerprint(f'{feed_name}:{origin.app}:{origin.title.casefold()}:{origin.start}:{window.start}')
             threads = thread_index.get(fingerprint(origin.title.casefold()), set()) if origin.app == 'T3 Code' else set()
             replied = len(threads) == 1 and any(0 <= origin.end - at <= 120 for at in completed[next(iter(threads))])
-            candidates.append((key not in reviews, index - prior - int(replied), prior, index))
+            candidates.append((index - prior - int(replied), prior, index))
         seen[window.context] = index
 
     next_visit, occupied = {}, set()
-    for _, _, start, end in sorted(candidates):
+    for _, start, end in sorted(candidates):
         edges = range(start + 1, end + 1)
         if occupied.isdisjoint(edges):
             next_visit[start] = end
@@ -1330,74 +1239,49 @@ def task_routes(windows, feed_name, barriers, agent_events, thread_index, review
         ids = thread_index.get(fingerprint(title), set()) if origin.app == 'T3 Code' else set()
         unique = len(ids) == 1
         recent = unique and any(0 <= origin.end - at <= 120 for at in completed[next(iter(ids))])
-        reasons = ['项目和标题唯一匹配 T3 会话'] if unique else []
-        if recent:
-            reasons.append('该会话在切出前 2 分钟内完成回复')
         returning = first in next_visit
         last = next_visit.get(first, first + 1)
-        if returning:
-            reasons.append('返回原窗口或标签页')
-        else:
+        if not returning:
             while last + 1 < len(windows) and last + 1 not in boundaries and last not in next_visit:
                 if windows[last + 1].start - origin.start > 1800:
                     break
                 if any(windows[pos].distraction and pos not in chat for pos in (first, last, last + 1)):
                     break
-                if (task_relation(facts[first], facts[last], recent)[0] != 'same' or
-                        task_relation(facts[first], facts[last + 1], recent)[0] != 'same'):
+                if (task_relation(facts[first], facts[last], recent) != 'same' or
+                        task_relation(facts[first], facts[last + 1], recent) != 'same'):
                     break
                 last += 1
         kind = 'return' if returning else ('chain' if last > first + 1 else 'pair')
         middle = range(first + 1, last if returning else last + 1)
         relations = [task_relation(facts[first], facts[pos], recent) for pos in middle]
-        reasons.extend(dict.fromkeys(reason for _, reason in relations))
         indices = range(first, last + 1)
-        if any(pos in chat for pos in indices):
-            reasons.append('微信工作沟通时段')
         if any(windows[pos].distraction and pos not in chat for pos in indices):
             status = 'interrupted'
-            reasons.append('有疑似干扰，未自动合并')
-        elif any(state == 'different' for state, _ in relations):
+        elif 'different' in relations:
             status = 'different'
         elif len(ids) > 1:
             status = 'unknown'
-            reasons.append('存在多个同名会话')
         elif returning and not origin.aux and all(windows[pos].aux for pos in middle) and windows[last].start - origin.end <= 15:
             status = 'same'
-            reasons = [reason for reason in reasons if reason != '缺少共同业务标识']
-            reasons.append('短暂使用辅助工具后返回')
-        elif all(state == 'same' for state, _ in relations):
+        elif all(state == 'same' for state in relations):
             status = 'same'
-        elif recent or any(pos in chat for pos in indices) or any(state != 'unknown' for state, _ in relations):
+        elif recent or any(pos in chat for pos in indices) or any(state != 'unknown' for state in relations):
             status = 'possible'
         else:
             status = 'unknown'
-        key = fingerprint(f'{feed_name}:{origin.app}:{title}:{origin.start}:{windows[last].start}')
-        pages = []
-        manual = key in reviews
-        for pos in range(first + 1, last + 1):
-            page = windows[pos]
-            step = fingerprint(f'{feed_name}:step:{windows[pos - 1].start:.6f}:{page.start:.6f}')
-            decision = reviews.get(step, reviews.get(key, status))
-            manual |= step in reviews
-            if decision == 'same':
-                joined.add(pos)
-            elif decision == 'different':
-                if step in reviews or key in reviews or task_relation(facts[pos - 1], facts[pos])[0] == 'different':
-                    changed.add(pos)
-            pages.append(dict(id=step, app=page.app, title=page.title, seconds=round(page.duration, 1),
-                              time=label(page.start), status=decision, manual=step in reviews))
-        states = {page['status'] for page in pages}
-        result = next(iter(states)) if len(states) == 1 else 'mixed'
-        finish = windows[last].start if returning else windows[last].end
-        begin = origin.end if returning else origin.start
-        routes.append(dict(id=key, kind=kind, status=result, manual=manual, reasons=reasons,
-                           start=begin, end=finish, start_label=label(begin), end_label=label(finish),
-                           app=origin.app, title=origin.title, origin_seconds=round(origin.duration, 1),
-                           seconds=round(sum(windows[pos].duration for pos in (middle if returning else indices)), 1),
-                           linked_seconds=sum(windows[pos].duration for pos in middle if pos in joined), pages=pages))
+        edges = range(first + 1, last + 1)
+        if status == 'same':
+            joined.update(edges)
+            if returning:
+                returns.update(edges)
+        elif status == 'different':
+            changed.update(pos for pos in edges if task_relation(facts[pos - 1], facts[pos]) == 'different')
+        routes.append(dict(kind=kind, status=status, steps=len(edges),
+                           start=origin.end if returning else origin.start,
+                           end=windows[last].start if returning else windows[last].end,
+                           linked_seconds=sum(windows[pos].duration for pos in middle if pos in joined)))
         first = last
-    return routes, joined, changed
+    return routes, joined, changed, returns
 
 
 def review_topic(window):
@@ -1781,9 +1665,9 @@ def traffic(windows, pauses):
     return switches, flashes, opens, escapes, bursts, co_work
 
 
-def segment(start, end, kind, app, title, switches=0, annotation_id=None, _work=False, _aux=False):
+def segment(start, end, kind, app, title, switches=0, *, _work=False, _aux=False):
     row = dict(start=start, end=end, kind=kind, app=app, title=title,
-               switches=switches, annotation_id=annotation_id)
+               switches=switches)
     if _work:
         row["_work"] = True
     if _aux:
@@ -1799,12 +1683,11 @@ def stitch_focus_segments(segments, gaps, gap_ends):
         current = dict(segments[index])
         grace_used = 0.0
         grace_count = 0
-        while (current.get("_work") and current.get("annotation_id") is None
+        while (current.get("_work")
                and index + 2 < len(segments) and grace_count < 2):
             bridge = segments[index + 1]
             nxt = segments[index + 2]
-            if (bridge.get("annotation_id") is not None or nxt.get("annotation_id") is not None
-                    or not nxt.get("_work")):
+            if not nxt.get("_work"):
                 break
             if (current["app"], current["title"]) != (nxt["app"], nxt["title"]):
                 break
@@ -1836,60 +1719,43 @@ def stitch_focus_segments(segments, gaps, gap_ends):
     return stitched
 
 
-def work_segments(windows, switches, bursts, annotated, pauses, co_work=frozenset()):
+def work_segments(windows, switches, bursts, pauses, co_work=frozenset()):
     output = []
-    annotation_ends = [right for _, right in annotated]
-    gaps = union([*pauses, *annotated])
-    gap_ends = [right for _, right in gaps]
+    gap_ends = [right for _, right in pauses]
     for index, window in enumerate(windows):
-        for left, right in subtract(window.start, window.end, annotated, annotation_ends):
-            if window.distraction:
-                kind = "distraction_glance"
-            elif index in bursts:
-                kind = "thrashing_burst"
-            elif index in co_work and right - left < 120:
-                kind = "co_work"
-            elif window.work and right - left >= 1200:
-                kind = "deep_focus"
-            elif window.work and right - left >= 120:
-                kind = "focused_work"
-            else:
-                kind = "normal_work"
-            switched = int(index in switches and left == window.start)
-            app, title = window.app, window.title
-            if kind == "thrashing_burst":
-                app, title = "Multiple apps", "Rapid context switches"
-            elif kind == "co_work":
-                app, title = "联调工作集", f"{window.app} · 跨窗口协作联调"
-            previous = output[-1] if output else None
-            if previous and previous["kind"] == kind:
-                gap = bisect_right(gap_ends, previous["end"])
-                clear = gap == len(gaps) or gaps[gap][0] >= left
-                same_context = (previous["app"], previous["title"]) == (app, title)
-                distance = left - previous["end"]
-                merge = (0 <= distance <= SWITCH_GAP if kind in {"thrashing_burst", "co_work"} else
-                         0 <= distance <= 1 and kind not in {"deep_focus", "focused_work"} and same_context)
-                if clear and merge:
-                    previous["end"] = right
-                    previous["switches"] += switched
-                    continue
-            output.append(segment(left, right, kind, app, title, switched, _work=window.work, _aux=window.aux))
-    return stitch_focus_segments(output, gaps, gap_ends)
-
-
-def annotation_segments(annotations, windows):
-    used = []
-    for row in annotations:
-        end_times = [right for _, right in used]
-        for left, right in subtract(row["start"], row["end"], used, end_times):
-            context = Counter()
-            for window in windows:
-                overlap = min(window.end, right) - max(window.start, left)
-                if overlap > 0:
-                    context[(window.app, window.title)] += overlap
-            app, title = context.most_common(1)[0][0] if context else ("Offline", row["note"])
-            yield segment(left, right, "offline_meeting", app, title, annotation_id=row["id"])
-        used = union([*used, (row["start"], row["end"])])
+        left, right = window.start, window.end
+        if window.distraction:
+            kind = "distraction_glance"
+        elif index in bursts:
+            kind = "thrashing_burst"
+        elif index in co_work and right - left < 120:
+            kind = "co_work"
+        elif window.work and right - left >= 1200:
+            kind = "deep_focus"
+        elif window.work and right - left >= 120:
+            kind = "focused_work"
+        else:
+            kind = "normal_work"
+        switched = int(index in switches)
+        app, title = window.app, window.title
+        if kind == "thrashing_burst":
+            app, title = "Multiple apps", "Rapid context switches"
+        elif kind == "co_work":
+            app, title = "联调工作集", f"{window.app} · 跨窗口协作联调"
+        previous = output[-1] if output else None
+        if previous and previous["kind"] == kind:
+            gap = bisect_right(gap_ends, previous["end"])
+            clear = gap == len(pauses) or pauses[gap][0] >= left
+            same_context = (previous["app"], previous["title"]) == (app, title)
+            distance = left - previous["end"]
+            merge = (0 <= distance <= SWITCH_GAP if kind in {"thrashing_burst", "co_work"} else
+                     0 <= distance <= 1 and kind not in {"deep_focus", "focused_work"} and same_context)
+            if clear and merge:
+                previous["end"] = right
+                previous["switches"] += switched
+                continue
+        output.append(segment(left, right, kind, app, title, switched, _work=window.work, _aux=window.aux))
+    return stitch_focus_segments(output, pauses, gap_ends)
 
 
 def lifecycle(events, start, end):
@@ -1913,7 +1779,7 @@ def lifecycle(events, start, end):
         yield pin
 
 
-def idle_lags(pins, windows, pauses, annotated, switches):
+def idle_lags(pins, windows, pauses, switches):
     starts = [window.start for window in windows]
     work_starts = sorted({window.start for window in windows if window.work and window.opening})
     for pin in pins:
@@ -1929,9 +1795,8 @@ def idle_lags(pins, windows, pauses, annotated, switches):
         current_index = bisect_right(starts, at) - 1
         current = windows[current_index] if current_index >= 0 else None
         in_window = current is not None and current.end > at
-        manual = covers(annotated, at, returned) > 0
         afk = covers(pauses, at, returned)
-        if not manual and ((in_window and current.work) or (not in_window and not afk)):
+        if (in_window and current.work) or (not in_window and not afk):
             continue
         stop = bisect_left(starts, returned)
         indexes = range(max(current_index, 0), stop)
@@ -1940,7 +1805,7 @@ def idle_lags(pins, windows, pauses, annotated, switches):
                        for index in indexes if not windows[index].work and not windows[index].distraction)
         span_switches = sum(index in switches and starts[index] >= at for index in indexes)
         wall_seconds = returned - at
-        offline = manual or (non_work + afk >= 300 and non_work > 0 and afk > 0 and not distracted
+        offline = (non_work + afk >= 300 and non_work > 0 and afk > 0 and not distracted
                              and span_switches <= max(2, wall_seconds / 120))
         if not offline and not in_window:
             continue
@@ -2015,44 +1880,21 @@ class Analyzer:
             feed["window_starts"] = [row[0] for row in feed["window"]]
             feed["prepared_tabs"] = prepare_web_tabs(feed["web"]) if feed["web"] else {}
             feed["agent"] = sorted(feed["agent"], key=lambda row: row[0])
-        self.annotations = dataset.get("annotations", [])
         self.thread_index = dataset.get('thread_index', {})
         self.t3_objectives = dataset.get('t3_objectives')
-        self.task_reviews = dataset.get('task_reviews', [])
         self.guard_events = dataset.get("guard_events", [])
-        raw_rules = dataset.get("domain_rules") or {}
-        self.domain_rules = {
-            "domains": dict(raw_rules.get("domains") or {}) if isinstance(raw_rules, dict) else {},
-            "apps": dict(raw_rules.get("apps") or {}) if isinstance(raw_rules, dict) else {},
-        }
         apps = os.environ.get("AW_FOCUS_DISTRACTIONS", DEFAULT_DISTRACTIONS)
         self.distractions = {app.strip().casefold() for app in apps.split(",") if app.strip()}
-        env_work, env_dist = parse_domain_overrides()
-        rule_work = {d for d, r in self.domain_rules["domains"].items() if r == "work"}
-        rule_aux = {d for d, r in self.domain_rules["domains"].items() if r == "aux"}
-        rule_dist = {d: d for d, r in self.domain_rules["domains"].items() if r == "distraction"}
-        self.web_work_domains = env_work | rule_work
-        self.web_aux_domains = rule_aux
-        self.web_distraction_domains = {**rule_dist, **env_dist}
-        self.app_rules = self.domain_rules["apps"]
 
     def day(self, day, attribution=None):
         start, end = day_bounds(parse_date(day))
         hourly = [dict(hour=f"{hour:02d}", switches=0, flashes=0, distraction_opens=0,
                        deep_minutes=0.0, oom_warning=False) for hour in range(24)]
-        annotations = day_annotations(self.annotations, day, start, end)
-        annotated = union((row["start"], row["end"]) for row in annotations)
         segments, pins, glances, escapes, lag_episodes, active = [], [], [], [], [], []
-        offline_lags, distraction_lags, annotation_windows = [], [], []
+        offline_lags, distraction_lags = [], []
         triggers, task_durations = defaultdict(list), defaultdict(list)
         task_titles = defaultdict(Counter)
-        rule_candidates_dur = Counter()
-        rule_candidates_cnt = Counter()
-        rule_candidates_titles = defaultdict(Counter)
         distraction_seconds = 0.0
-        reviews = {row['id']: row['decision'] for row in self.task_reviews
-                   if isinstance(row, dict) and row.get('date') == day and isinstance(row.get('id'), str)
-                   and row.get('decision') in ('same', 'different')}
         routes, blocks, return_times, waiting_escapes = [], [], [], []
         review_openings, ai_visits, waits = [], defaultdict(list), []
         chat_starts = []
@@ -2073,21 +1915,15 @@ class Analyzer:
         for feed_name, feed in self.feeds.items():
             pauses = union((max(left, start), min(right, end)) for left, right, data in feed["afk"]
                            if data.get("status") == "afk" and max(left, start) < min(right, end))
-            window_args = (
-                feed["window"], start, end, pauses, self.distractions,
-                feed["web"], self.web_work_domains, self.web_distraction_domains,
-                self.web_aux_domains, self.app_rules,
-            )
+            window_args = (feed["window"], start, end, pauses, self.distractions, feed["web"])
             window_kw = dict(prepared_tabs=feed["prepared_tabs"], window_starts=feed["window_starts"])
             windows = list(active_windows(*window_args, **window_kw))
             if attribution is not None:
                 windows = clean_windows(windows)
-            if annotations:
-                annotation_windows.extend(windows)
             local_pins = list(lifecycle(feed["agent"], start, end))
             prompts = [pin["timestamp"] for pin in local_pins if pin["phase"] == "thinking_start"]
             switched, flashed, opened, departures, bursts, co_work = traffic(windows, pauses)
-            barriers = union([*pauses, *annotated])
+            barriers = pauses
             detailed = active_windows(*window_args, split_tabs=True, **window_kw) if feed['web'] else windows
             steps = [step for step in detailed if step.duration > 0]
             if attribution is not None and feed["web"]:
@@ -2096,14 +1932,14 @@ class Analyzer:
                 from aw_agent_focus.text.work import prepare
                 steps = prepare(attribution, steps, barriers)
             chat = work_chat_windows(steps, chat_starts)
-            local_routes, links, changes = task_routes(steps, feed_name, barriers, feed['agent'], self.thread_index, reviews, chat)
-            routes.extend(local_routes)
+            local_routes, links, changes, returns = task_routes(steps, barriers, feed['agent'], self.thread_index, chat)
             if attribution is None:
+                routes.extend(local_routes)
                 blocks.extend(task_blocks(steps, links, barriers))
                 linked_times = {steps[pos].start for pos in links}
                 task_changes += len(changes)
             else:
-                operations = attribution.assign(feed_name, steps, links, changes, chat, barriers, local_routes)
+                operations = attribution.assign(feed_name, steps, links, changes, chat, barriers, returns)
                 transitions = {steps[i].start for i in changes}
                 linked_times = {steps[pos].start for pos in links}
                 groups = attribution.focus_groups(operations, steps)
@@ -2133,10 +1969,9 @@ class Analyzer:
             return_times.extend(row['end'] - row['start'] for row in local_routes
                                 if row['kind'] == 'return' and row['status'] == 'interrupted')
             interruptions = [windows[index].start for index, _ in opened if index not in joined
-                             and windows[index].start not in chat_times
-                             and not covers(annotated, windows[index].start, windows[index].end)]
+                             and windows[index].start not in chat_times]
             if attribution is not None:
-                attribution.collect(operations, interruptions, feed['agent'], pauses, annotated)
+                attribution.collect(operations, interruptions, feed['agent'], pauses)
                 for at in interruptions:
                     hourly[datetime.fromtimestamp(at).hour]['task_interruptions'] += 1
                 # Include tab-level goal changes even when the browser stays in front.
@@ -2167,14 +2002,14 @@ class Analyzer:
                 review_openings.append((window.start, window.app, seconds, source))
             for index, window in enumerate(windows):
                 if (window.ai_task and window.ai_task[0] == 'ai' and window.opening and index not in joined
-                        and 1 <= window.duration < 15 and not covers(annotated, window.start, window.end)):
+                        and 1 <= window.duration < 15):
                     project = window.title.partition(' / ')[0] if window.app == 'T3 Code' and ' / ' in window.title else ''
                     ai_visits[feed_name, int(window.start // 600)].append((window.context, window.app, project))
             for at in prompts:
                 position = bisect_left(interruptions, at)
                 if position < len(interruptions) and interruptions[position] - at <= 60:
                     waiting_escapes.append(interruptions[position] - at)
-            segments.extend(work_segments(windows, switched, bursts, annotated, pauses, co_work))
+            segments.extend(work_segments(windows, switched, bursts, pauses, co_work))
             pins.extend(local_pins)
             opening_indices = {index for index, _ in opened}
             rolling = deque()
@@ -2186,16 +2021,6 @@ class Analyzer:
                 active.append((window.start, window.end))
                 if window.distraction:
                     distraction_seconds += window.duration
-                if window.rule_target:
-                    rk, rt = window.rule_target
-                    configured = (self.domain_rules["domains"].get(rt) if rk == "domain"
-                                  else self.domain_rules["apps"].get(rt))
-                    is_unclassified = not window.work and not window.distraction and not window.aux
-                    if is_unclassified or configured:
-                        rule_candidates_dur[(rk, rt)] += window.duration
-                        rule_candidates_cnt[(rk, rt)] += 1
-                        sample = window.title or window.app or rt
-                        rule_candidates_titles[(rk, rt)][sample] += max(0.1, window.duration)
                 if window.ai_task:
                     if window.opening or task_session != window.ai_task:
                         task_durations[window.ai_task].append(0.0)
@@ -2246,22 +2071,19 @@ class Analyzer:
                 index = bisect_left(departures, at)
                 if index < len(departures) and departures[index] - at <= 60:
                     escapes.append(departures[index] - at)
-            for episode, left, right, offline in idle_lags(local_pins, windows, pauses, annotated, switched):
+            for episode, left, right, offline in idle_lags(local_pins, windows, pauses, switched):
                 lag_episodes.append((left, episode))
                 if offline:
                     offline_lags.append((left, right))
                 else:
                     distraction_lags.extend(subtract(left, right, pauses, pause_ends))
 
-        segments.extend(annotation_segments(annotations, annotation_windows))
         segments.sort(key=lambda row: (row["start"], row["end"]))
         for row in segments:
             row.update(duration_seconds=round(row["end"] - row["start"], 1),
                        start_label=label(row["start"]), end_label=label(row["end"]))
         if attribution is not None:
-            events.extend(row for row in segments if row.get("annotation_id") is not None)
             events.sort(key=lambda row: row["start"])
-            task_segments.extend(row for row in segments if row.get('annotation_id') is not None)
             task_segments.sort(key=lambda row: row['start'])
             for block in blocks:
                 if not block['topic'] or block['seconds'] < 1200:
@@ -2273,6 +2095,8 @@ class Analyzer:
                         stop = min(op['end'], at + 3600 - (at-start)%3600)
                         hourly[datetime.fromtimestamp(at).hour]['task_deep_minutes'] += (stop-at)/60
                         at = stop
+        if attribution is not None and self.t3_objectives:
+            self.t3_objectives.attribute_rounds(attribution.rounds, attribution.rows, goal_groups)
         deep = [row for row in segments if row["kind"] == "deep_focus"]
         focused = [row for row in segments if row["kind"] == "focused_work"]
         cowork_segs = [row for row in segments if row["kind"] == "co_work"]
@@ -2364,41 +2188,14 @@ class Analyzer:
             category, host, label_key = key
             best_label = task_titles[key].most_common(1)[0][0] if key in task_titles else label_key
             resolved_tasks[(category, host, best_label)].extend(values)
-        unclassified_items = []
-        seen_rules = set()
-        for (rk, rt), sec in rule_candidates_dur.most_common():
-            role = (self.domain_rules["domains"].get(rt) if rk == "domain"
-                    else self.domain_rules["apps"].get(rt))
-            if sec < 10.0 and not role:
-                continue
-            seen_rules.add((rk, rt))
-            sample_title = rule_candidates_titles[(rk, rt)].most_common(1)[0][0]
-            display_target = FLOW_APP_NAMES.get(rt, rt) if rk == "app" else rt
-            unclassified_items.append(dict(
-                kind=rk, target=rt, display_target=display_target,
-                sample_title=sample_title, active_minutes=minutes(sec),
-                segments=rule_candidates_cnt[(rk, rt)], role=role or "unclassified",
-            ))
-            if len(unclassified_items) >= 25:
-                break
-        for section, rk in (("domains", "domain"), ("apps", "app")):
-            for rt, role in sorted(self.domain_rules[section].items()):
-                if (rk, rt) not in seen_rules:
-                    display_target = FLOW_APP_NAMES.get(rt, rt) if rk == "app" else rt
-                    unclassified_items.append(dict(
-                        kind=rk, target=rt, display_target=display_target,
-                        sample_title="已保存的自定义归类规则", active_minutes=0.0,
-                        segments=0, role=role,
-                    ))
-        visible = [*active, *annotated]
         return dict(
             date=day, mode=self.mode, web_watcher=self.web_watcher, t3_probe=self.t3_probe,
             diagnosis=diagnosis, kpis=kpis, review=review,
-            task_flow=dict(routes=sorted(routes, key=lambda row: row['start'], reverse=True), longest=longest),
+            task_flow=dict(longest=longest) if attribution is not None else dict(longest=longest, routes=routes),
             sankey=sankey_data(triggers, len(glances)),
             timeline=dict(day_start_epoch=start, day_end_epoch=end,
-                          active_span_start=min((left for left, _ in visible), default=start),
-                          active_span_end=max((right for _, right in visible), default=start),
+                          active_span_start=min((left for left, _ in active), default=start),
+                          active_span_end=max((right for _, right in active), default=start),
                           events=events if attribution is not None else None,
                           goal_groups=goal_groups,
                           focus_blocks=[dict(start=b["start"], end=b["end"], seconds=round(b["seconds"], 3),
@@ -2406,18 +2203,14 @@ class Analyzer:
                                         for b in sorted(blocks, key=lambda row: row["start"])
                                         if attribution is not None and b["topic"] and (b["switches"] or b["seconds"] >= 1200)],
                           window_switch_times=sorted(window_switch_times),
-                          segments=segments, task_segments=task_segments if attribution is not None else None, agent_pins=sorted(pins, key=lambda pin: pin["timestamp"]),
-                          annotations=annotations),
+                          segments=segments, task_segments=task_segments if attribution is not None else None, agent_pins=sorted(pins, key=lambda pin: pin["timestamp"])),
             ai_sessions=ai_sessions(resolved_tasks),
-            unclassified_items=unclassified_items,
             lag_episodes=[episode for _, episode in sorted(lag_episodes, key=lambda item: item[0])],
             hourly=hourly,
         )
 
     def has_day_activity(self, day):
         start, end = day_bounds(parse_date(day))
-        if day_annotations(self.annotations, day, start, end):
-            return True
         for row in self.guard_events:
             try:
                 at = timestamp(row["timestamp"])

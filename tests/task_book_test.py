@@ -5,7 +5,6 @@ import unittest
 from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aw_agent_focus.analyzer import Analyzer, day_bounds
@@ -43,18 +42,9 @@ class TestBook(unittest.TestCase):
         report = Analyzer(dataset).day(str(day), session)
         return session.finish(report), report
 
-    def change(self, data, action, **kwargs):
-        payload = dict(
-            date=str(DAY), revision=data["revision"], request=str(uuid4()), action=action, **kwargs
-        )
-        self.book.change(payload)
-        self.book.change(payload)
-
     def test_no_review_required_for_daily_or_weekly_scores(self):
         dashboard = Dashboard(demo=True)
         self.addCleanup(dashboard.book.db.close)
-        # Existing installations may have no active flag and zero human checks.
-        dashboard.book.db.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT)")
         for _ in range(2):
             dates, _ = dashboard.week()
             summary = dates["days"][-1]
@@ -66,32 +56,26 @@ class TestBook(unittest.TestCase):
             for key, value in book["metrics"].items():
                 self.assertEqual(report["kpis"][key], value)
                 self.assertEqual(summary[key], value)
-            self.assertEqual(dashboard.book.db.execute("SELECT count(*) FROM checks").fetchone()[0], 0)
-            with self.assertRaises(ValueError):
-                dashboard.book.change(
-                    dict(
-                        date=summary["date"],
-                        action="preview",
-                        request=str(uuid4()),
-                        revision=book["revision"],
-                    )
-                )
+            self.assertFalse(hasattr(dashboard.book, "change"))
+            self.assertNotIn("routes", report["task_flow"])
+            self.assertNotIn("conflicts", book)
+            self.assertTrue(all("manual" not in task for task in book["tasks"]))
 
-    def test_split_undo_reload_and_retention(self):
+    def test_ignore_old_edits_on_reload_and_keep_retention(self):
         steps = [(0, 40, "Code", "DEV-101"), (42, 5, "Obsidian", "DEV-101")]
         original, r = self.run_day(steps)
         self.assertEqual(original["tasks"][0]["seconds"], 45)
         oid = original["ops"][1]["id"]
-        self.change(original, "new", name="验证操作", project="测试", ids=[oid])
+        # Simulate a pre-upgrade database. No edit table is required for new installs.
+        self.book.db.execute("CREATE TABLE changes(seq INTEGER PRIMARY KEY,day TEXT,op TEXT,task TEXT)")
+        self.book.db.execute("INSERT INTO changes(day,op,task) VALUES (?,?,?)", (str(DAY), oid, "legacy-task"))
+        self.book.db.commit()
         self.book.db.close()
         self.open_book()
-        changed, r = self.run_day(steps)
-        self.assertEqual([t["seconds"] for t in changed["tasks"]], [40, 5])
-        self.assertEqual(changed["revision"], self.run_day(steps)[0]["revision"])
-        self.change(changed, "undo", ids=[oid])
-        self.assertEqual(len(self.run_day(steps)[0]["tasks"]), 1)
-        self.change(self.run_day(steps)[0], "new", name="验证操作", project="测试", ids=[oid])
-        changed, r = self.run_day(steps)
+        changed, _ = self.run_day(steps)
+        self.assertEqual(changed["tasks"], original["tasks"])
+        self.assertEqual(changed["revision"], original["revision"])
+        self.assertEqual(self.book.db.execute("SELECT count(*) FROM changes").fetchone()[0], 1)
         self.today = DAY + timedelta(days=89)
         self.book.prune()
         self.assertEqual(len(self.book.read(str(DAY))["ops"]), 2)
@@ -100,7 +84,6 @@ class TestBook(unittest.TestCase):
         old = self.book.present(str(DAY))
         self.assertEqual(old["ops"], [])
         self.assertEqual(old["tasks"], changed["tasks"])
-        self.assertEqual(self.book.db.execute("SELECT count(*) FROM changes").fetchone()[0], 0)
 
     def test_unseen_window_with_no_informative_caption(self):
         from types import SimpleNamespace
@@ -191,14 +174,10 @@ class TestBook(unittest.TestCase):
         self.assertAlmostEqual(report["hourly"][10]["task_deep_minutes"] * 60, 621)
         self.assertEqual(report["review"]["topics"][0]["seconds"], 1220)
 
-        # A long detour, a gap or a manual split must break an otherwise deep run.
+        # A long detour, a gap or a separate task must break an otherwise deep run.
         for middle in ([(3802, 29, "WeChat", "private")], [], [(3802, 30, "T3 Code", "workbench / 账号管理")]):
             _, split = self.run_day(steps[:2] + middle + [(3832, *steps[3][1:])])
             self.assertEqual(split["kpis"]["task_deep_minutes"], 0)
-        data, _ = self.run_day(steps)
-        self.change(data, "new", name="具身智能 · 另一项工作", project="workbench", ids=[data["ops"][1]["id"]])
-        _, edited = self.run_day(steps)
-        self.assertEqual(edited["kpis"]["task_deep_blocks"], 0)
 
     def test_objective_does_not_follow_alternation_or_shared_workspace(self):
         steps = [
@@ -259,14 +238,11 @@ class TestBook(unittest.TestCase):
         a, r = self.run_day(steps, events=events)
         self.assertEqual(r["kpis"]["task_interruptions"], 1)
         self.assertNotIn("test-secret-private", str(a))
-        self.change(a, "move", ids=[a["ops"][1]["id"]], target=a["tasks"][0]["id"])
-        b, r = self.run_day(steps, events=events)
-        self.assertEqual(b["tasks"][0]["seconds"], 1250)
+        self.assertEqual(a["tasks"][0]["seconds"], 1000)
         self.assertEqual(r["kpis"]["raw_switches"], 2)
-        self.assertEqual(r["kpis"]["task_deep_blocks"], 1)
-        self.assertEqual(r["kpis"]["task_interruptions"], 0)
-        self.assertEqual(r["kpis"]["task_distraction_rate_60s"], 0)
-        self.assertGreater(b["score"], a["score"])
+        self.assertEqual(r["kpis"]["task_deep_blocks"], 0)
+        self.assertEqual(r["kpis"]["task_distraction_rate_60s"], 100)
+        self.assertEqual(a["score"], score(dict(r["kpis"], oom_hours=sum(h["oom_warning"] for h in r["hourly"]))))
 
     def test_goal_replay_and_offline_cache(self):
         from types import SimpleNamespace
@@ -410,14 +386,13 @@ class TestBook(unittest.TestCase):
             domain = "reference" if page == "对照文档" else "workshop"
             w = dict(timestamp=pos, duration=sec, data=dict(app="Chrome", title=title))
             windows.append(w)
-            web.append(dict(w, data=dict(url=f"https://{domain}.example/{page}", title=title)))
+            web.append(dict(w, data=dict(url=f"https://{domain}.test/{page}", title=title)))
             pos += sec + 1
         dataset = dict(
             buckets={
                 "aw-watcher-window_box": dict(events=windows),
                 "aw-watcher-web-chrome_box": dict(events=web),
             },
-            domain_rules={"domains": {"workshop.example": "work", "reference.example": "work"}},
         )
         session = self.book.session(str(DAY))
         report = Analyzer(dataset).day(str(DAY), session)
@@ -522,7 +497,6 @@ class TestBook(unittest.TestCase):
                 rows,
                 windows,
                 [(19, 20)] if blocked else [],
-                set(),
                 [],
                 {},
                 None,
@@ -551,12 +525,14 @@ class TestBook(unittest.TestCase):
         self.assertEqual(sum(t["interruptions"] for t in data["rounds"]), 1)
         self.assertEqual(data["rounds"][0]["activity"]["parallel"], 240)
 
-    def test_manual_different(self):
+    def test_legacy_step_decision_does_not_split_an_automatic_task(self):
+        from aw_agent_focus.analyzer import fingerprint
+
         steps = [(0, 120, "Code", "DEV-201"), (120, 120, "Obsidian", "DEV-201")]
-        data, r = self.run_day(steps)
-        route = r["task_flow"]["routes"][0]
-        fixed, _ = self.run_day(steps, reviews=[dict(date=str(DAY), id=route["id"], decision="different")])
-        self.assertEqual(len(fixed["tasks"]), 2)
+        edge = fingerprint(f"box:step:{START:.6f}:{START + 120:.6f}")
+        fixed, _ = self.run_day(steps, reviews=[dict(date=str(DAY), id=edge, decision="different")])
+        self.assertEqual(len(fixed["tasks"]), 1)
+        self.assertEqual(fixed["tasks"][0]["seconds"], 240)
 
     def test_expired_cannot_be_restored_by_late_data(self):
         steps = [(0, 45, "Code", "DEV-100")]
@@ -568,16 +544,12 @@ class TestBook(unittest.TestCase):
         self.assertEqual(data["tasks"][0]["seconds"], 45)
         self.assertFalse(data["ops"])
 
-    def test_stale_correction_rejected_and_distinct_goal_kept(self):
+    def test_distinct_goals_kept_on_replay(self):
         steps = [(0, 100, "Code", "DEV-100"), (100, 101, "Code", "DEV-101")]
         data, _ = self.run_day(steps)
         self.assertEqual(len(data["tasks"]), 2)
-        op = data["ops"][0]["id"]
-        self.change(data, "new", ids=[op], name="单独核查", project="示例")
-        with self.assertRaises(ValueError):
-            self.change(data, "undo", ids=[op])
         current, _ = self.run_day(steps)
-        self.assertEqual(current["ops"][0]["via"], "人工纠正")
+        self.assertEqual(current["tasks"], data["tasks"])
 
     def test_one_interruption_during_parallel_runs(self):
         events = [
@@ -598,14 +570,10 @@ class TestBook(unittest.TestCase):
         self.assertEqual(data["metrics"]["task_interruptions"], 1)
         self.assertEqual(data["metrics"]["task_distraction_rate_60s"], 0)
 
-    def test_rename_does_not_duplicate_time(self):
+    def test_automatic_replay_does_not_duplicate_time(self):
         steps = [(0, 50, "Code", "TASK-302")]
-        a, _ = self.run_day(steps)
-        self.change(
-            a, "rename", target=a["tasks"][0]["id"], name="归类", project="甲", related=["甲", "乙", "乙"]
-        )
-        t = self.run_day(steps)[0]["tasks"][0]
-        self.assertEqual((t["project"], t["related"], t["total"]), ("甲", ["乙"], 50))
+        self.run_day(steps)
+        self.assertEqual(self.run_day(steps)[0]["tasks"][0]["total"], 50)
 
 
 if __name__ == "__main__":

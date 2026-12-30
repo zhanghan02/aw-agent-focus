@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  A local-first dashboard that pairs ActivityWatch window history with Claude Code and Codex events.
+  After setup, the dashboard automatically tracks foreground activity and AI turns, groups tasks and prepares a daily review on your machine. Open it whenever you like. No logging, labeling or corrections required.
 </p>
 
 <p align="center">

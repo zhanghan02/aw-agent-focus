@@ -4,6 +4,10 @@
 
 Start with `python server.py --demo` and open [the dashboard](http://127.0.0.1:8765/). Python 3.11+ is enough. The demo uses synthetic data, so you can reproduce a switch or share a screenshot without exposing your activity history.
 
+## Product goal
+
+Once connected, collection, classification, scoring and daily review run without user input, even when the dashboard is closed. Inference can be wrong. Leave uncertain activity unidentified and keep inspection read-only. A score must never depend on filling out a queue, adding a note or correcting a task. The optional chat guard and focus lock are independent controls.
+
 ## Where to make a change
 
 | Area | Start here |

@@ -11,6 +11,7 @@ from threading import RLock
 from aw_agent_focus.analyzer import (
     PHASES,
     SWITCH_GAP,
+    agent_round_id,
     covers,
     day_bounds,
     fingerprint,
@@ -36,12 +37,6 @@ SECRET = re.compile(
 
 def safe(text):
     return isinstance(text, str) and 0 < len(text.strip()) <= 80 and not SECRET.search(text)
-
-
-def caption(text):
-    if not safe(text):
-        raise ValueError("请使用简短的脱敏名称，不含链接、密钥或路径")
-    return " ".join(text.split())
 
 
 def pack(data):
@@ -70,8 +65,7 @@ def focus_groups(ops, meta, steps):
     """Find named objectives without merging task IDs, edits or window records."""
     # Require a subject boundary in at least one title. A workspace, a shared
     # application or repeated round trips alone say nothing about the objective.
-    excluded = {o["task"] for o in ops if o.get("boundary") or o["via"] == "人工纠正"
-                or o["evidence"].get("contested")}
+    excluded = {o["task"] for o in ops if o.get("boundary") or o["evidence"].get("contested")}
     names = {}
     for o in ops:
         tid = o["task"]
@@ -142,7 +136,7 @@ def intervals(events, start, end):
             return
         result.append(
             dict(
-                id=fingerprint(str((identity, left))),
+                id=agent_round_id(identity, left),
                 agent=identity[0][:26],
                 start=max(start, left),
                 end=min(end, right) if status != "missing" else None,
@@ -188,7 +182,6 @@ class Book:
         self.today = today
         self.mc = companion
         self.text = text
-        self.revision_seq = 0
         self._last_pruned_cutoff = None
         self._day_priors = {}
         self._day_totals = {}
@@ -203,9 +196,6 @@ class Book:
           PRAGMA secure_delete=ON;
           CREATE TABLE IF NOT EXISTS days(day TEXT PRIMARY KEY, summary TEXT, detail TEXT, version TEXT);
           CREATE TABLE IF NOT EXISTS catalog(id TEXT PRIMARY KEY,name TEXT,project TEXT,related TEXT);
-          CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,day TEXT,op TEXT,task TEXT);
-          CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,day TEXT);
-          CREATE TABLE IF NOT EXISTS checks(day TEXT,id TEXT,body TEXT,PRIMARY KEY(day,id));
         """)
         self.prune()
 
@@ -219,8 +209,6 @@ class Book:
                 "UPDATE days SET detail=NULL WHERE day<? AND detail IS NOT NULL",
                 (cutoff,),
             )
-            for table in ("requests", "changes", "checks"):
-                self.db.execute(f"DELETE FROM {table} WHERE day<?", (cutoff,))
             for cache in (self._day_priors, self._day_totals):
                 for stale in [k for k in cache if k < cutoff]:
                     cache.pop(stale, None)
@@ -232,7 +220,8 @@ class Book:
 
     def history(self):
         return {
-            r["id"]: dict(name=r["name"], project=r["project"], related=json.loads(r["related"]))
+            r["id"]: dict(name=r["name"].replace(" · 待识别", " · 未识别"),
+                          project=r["project"], related=json.loads(r["related"]))
             for r in self.db.execute("SELECT * FROM catalog")
         }
 
@@ -292,60 +281,6 @@ class Book:
                 history.append(dict(**task, day=row["day"], ops=ops, expired=not row["detail"]))
         return dict(**meta, days=history)
 
-    def change(self, p):
-        with self.lock, self.db:
-            self.prune()
-            day = parse_date(p["date"]).isoformat()
-            req = p.get("request", "")
-            if not isinstance(req, str) or not re.fullmatch(r"[0-9a-f-]{16,48}", req):
-                raise ValueError("无效请求编号")
-            if self.db.execute("SELECT 1 FROM requests WHERE id=?", (req,)).fetchone():
-                return {"ok": True}
-            report = self.read(day)
-            if not report or day < self.cutoff() or p.get("revision") != report["revision"]:
-                raise ValueError("数据已更新或过期，请刷新")
-            action = p["action"]
-            if action not in ("move", "new", "rename", "undo"):
-                raise ValueError("不支持的操作")
-            tid = p.get("target")
-            if action == "new":
-                tid = fingerprint("user:" + req)
-                self.db.execute(
-                    "INSERT INTO catalog VALUES(?,?,?,?)",
-                    (tid, caption(p["name"]), caption(p["project"]), "[]"),
-                )
-            if action != "undo" and tid not in self.history():
-                raise ValueError("目标任务不存在")
-            if action == "rename":
-                project = caption(p["project"])
-                related = list(
-                    dict.fromkeys(caption(n) for n in p["related"] if n.strip() and n.strip() != project)
-                )
-                self.db.execute(
-                    "UPDATE catalog SET name=?,project=?,related=? WHERE id=?",
-                    (caption(p["name"]), project, pack(related), tid),
-                )
-                self.db.execute("UPDATE days SET version=lower(hex(randomblob(12)))")
-            else:
-                valid = {op["id"] for op in report["ops"]}
-                if not p["ids"] or not set(p["ids"]) <= valid:
-                    raise ValueError("操作记录已改变")
-                for oid in set(p["ids"]):
-                    if action == "undo":
-                        self.db.execute(
-                            "DELETE FROM changes WHERE seq=(SELECT max(seq) FROM changes WHERE day=? AND op=?)",
-                            (day, oid),
-                        )
-                    else:
-                        self.db.execute(
-                            "INSERT INTO changes(day,op,task) VALUES(?,?,?)",
-                            (day, oid, tid),
-                        )
-            self.db.execute("INSERT INTO requests VALUES(?,?)", (req, day))
-            self.db.execute("UPDATE days SET version=lower(hex(randomblob(12))) WHERE day=?", (day,))
-            self.revision_seq += 1
-            return {"ok": True}
-
     def session(self, day):
         return Attribution(self, day)
 
@@ -353,11 +288,9 @@ class Book:
 class Attribution:
     def __init__(self, book, day):
         self.book, self.day = book, day
-        self.fix = dict(book.db.execute("SELECT op,task FROM changes WHERE day=? ORDER BY seq", (day,)))
         self.meta = book.history()
         self.rows = []
         self.rounds = []
-        self.orphans = set(self.fix)
         self.interruptions = set()
         self.used = []
         self.mc = book.mc
@@ -367,14 +300,15 @@ class Attribution:
         self.previous = {}
         previous = book.read(day)
         if previous and not book.text:
-            self.previous = {r["id"]: r for r in previous["ops"] if r.get("topics")}
+            # Do not learn from edited records saved by older versions.
+            self.previous = {r["id"]: r for r in previous["ops"] if r.get("topics") and not r.get("boundary")}
         self.groups = getattr(self.mc, "groups", {}).get(day, [])
         self.times = [r["at"] for r in self.evidence]
         self.start, self.end = day_bounds(parse_date(day))
         self.prior = {}
         self.lookup = defaultdict(set)
         for key, meta in self.meta.items():
-            if "待识别" not in meta["name"] and meta["name"] != "沟通片段":
+            if "未识别" not in meta["name"] and meta["name"] != "沟通片段":
                 self.lookup[meta["name"].casefold()].add(key)
         for r_day, r_ver in book.db.execute(
             "SELECT day, version FROM days WHERE day<? AND detail IS NOT NULL ORDER BY day DESC LIMIT 14",
@@ -386,6 +320,8 @@ class Attribution:
                 day_items = {}
                 if d_row and d_row[0]:
                     for item in reversed(json.loads(d_row[0])["ops"]):
+                        if item.get("boundary"):
+                            continue
                         if item.get("evidence") and item.get("topics") and item["task"] not in day_items:
                             day_items[item["task"]] = item
                 cached = (r_ver, tuple(day_items.items()))
@@ -486,7 +422,7 @@ class Attribution:
                     goal = None
         project = project or "未识别项目"
         if not goal:
-            name = "沟通片段" if comm else w.app[:32] + " · 待识别"
+            name = "沟通片段" if comm else w.app[:32] + " · 未识别"
             return (
                 self.register("temporary:" + self.day + ":" + w.app + ":" + project, name, project),
                 "临时归类",
@@ -526,26 +462,10 @@ class Attribution:
         related_projects = [p for p in point.get("projects", []) if use_signal and safe(p) and p != project]
         return self.register(key, goal, project, related_projects), via, True
 
-    def assign(self, feed, steps, links, changes, chat, barriers, routes):
+    def assign(self, feed, steps, links, changes, chat, barriers, returns):
         bounds = [b for _, b in barriers]
         local = []
         previous = None
-        # Preserve an existing round trip when the only difference is the
-        # generated name of the intermediate operation (e.g. IDE → terminal).
-        returns = {
-            step["id"]
-            for route in routes
-            if route["kind"] == "return"
-            for step in route["pages"]
-            if step["status"] == "same"
-        }
-        manual = {
-            p["id"]: p["status"]
-            for route in routes
-            if route["manual"]
-            for p in route["pages"]
-            if p["manual"] or route["status"] in ("same", "different")
-        }
         suggestions = goals_for_steps(
             steps,
             self.groups,
@@ -558,7 +478,6 @@ class Attribution:
                 or (not (w.rule_target and w.rule_target[0] == "domain") and SECRET.search(w.title))
             ),
         )
-        reviewed_starts = set()
         for i, w in enumerate(steps):
             title = "" if CHAT.search(w.app) or CHAT.search(w.title) or w.generic_title else w.title
             point = self.point(w.start, w.end, title) if not w.distraction or CHAT.search(w.app) else {}
@@ -569,9 +488,7 @@ class Attribution:
             left = pieces[0][0]
             oid = fingerprint(f"{feed}:{self.day}:{w.app}:{left:.6f}:{w.context}")
             suggestion = suggestions.get(i)
-            if oid in self.fix:
-                tid, via, known = self.fix[oid], "人工纠正", True
-            elif w.start in self.labels:
+            if w.start in self.labels:
                 topic, hits = self.labels[w.start]
                 tid = self.register("document:" + w.app.casefold() + ":" + normalize(topic),
                                     topic, "未识别项目")
@@ -618,7 +535,6 @@ class Attribution:
                         or (point.get("merged") and cached and cached.get("evidence", {}).get("direct"))
                     )
                     and cached
-                    and cached["via"] != "人工纠正"
                     and cached.get("evidence")
                     and (cached["evidence"].get("direct") or (self.mc and self.day not in self.mc.days))
                 ):
@@ -632,9 +548,6 @@ class Attribution:
                     tid, via, known = cached["task"], cached["via"], cached["known"]
                 else:
                     tid, via, known = self.identify(w, point, oid)
-            edge = fingerprint(f"{feed}:step:{steps[i - 1].start:.6f}:{w.start:.6f}") if i else ""
-            if edge in manual:
-                reviewed_starts.add(left)
             contiguous = (
                 previous
                 and 0 <= w.start - previous["end"] <= (SWITCH_GAP if known and tid == previous["task"] else 5)
@@ -646,7 +559,6 @@ class Attribution:
                 or i in chat
                 or i in links
                 or i + 1 in links
-                or oid in self.fix
             )
             if (
                 not work
@@ -667,32 +579,15 @@ class Attribution:
                 work = True
                 chat.add(i)
             if contiguous and work and previous["work"]:
-                force = manual.get(edge)
-                if force == "different" or (i in changes and not force and tid != previous["task"]):
+                if i in changes and tid != previous["task"]:
                     links.discard(i)
-                    if tid == previous["task"] and oid not in self.fix:
-                        tid = self.register(
-                            "split:" + oid,
-                            self.meta[tid]["name"] + " · 独立",
-                            self.meta[tid]["project"],
-                        )
-                elif (
-                    i in links
-                    and oid not in self.fix
-                    and (
-                        force == "same"
-                        or not known
-                        or not previous["known"]
-                        or tid == previous["task"]
-                        or (
-                            edge in returns
-                            and not point
-                            and not previous["topics"]
-                            and previous["id"] not in self.fix
-                        )
-                    )
+                elif i in links and (
+                    not known
+                    or not previous["known"]
+                    or tid == previous["task"]
+                    or (i in returns and not point and not previous["topics"])
                 ):
-                    if known and not previous["known"] and previous["id"] not in self.fix:
+                    if known and not previous["known"]:
                         previous.update(task=tid, known=True, via="相邻操作")
                     else:
                         tid, known, via = (
@@ -702,7 +597,6 @@ class Attribution:
                         )
                 if (
                     tid == previous["task"]
-                    and force != "different"
                     and (known or i in links or w.context == steps[i - 1].context)
                 ):
                     links.add(i)
@@ -717,18 +611,17 @@ class Attribution:
                 chat.add(i)
             for index, (a, b) in enumerate(pieces):
                 op = oid if not index else fingerprint(oid + str(a))
-                current = self.fix.get(op, tid)
                 row = dict(
                     id=op,
                     start=a,
                     end=b,
                     seconds=round(b - a, 3),
                     app=w.app[:45],
-                    task=current,
-                    work=work or op in self.fix,
-                    known=known or op in self.fix,
-                    via="人工纠正" if op in self.fix else via,
-                    kind="work" if work or op in self.fix else "distraction" if w.distraction else "other",
+                    task=tid,
+                    work=work,
+                    known=known,
+                    via=via,
+                    kind="work" if work else "distraction" if w.distraction else "other",
                     linked=bool(i in links and not index),
                     evidence=point.get("cached")
                     or (
@@ -744,17 +637,14 @@ class Attribution:
                     topics=point.get("topics", []),
                     context=point.get("context"),
                 )
-                if a in reviewed_starts or op in self.fix:
-                    row["boundary"] = True
                 local.append(row)
                 previous = row
-                if point and known and work and via != "人工纠正" and not point.get("contested"):
-                    self.prior[current] = row
+                if point and known and work and not point.get("contested"):
+                    self.prior[tid] = row
         refine_operations(
             local,
             steps,
             barriers,
-            reviewed_starts,
             self.groups,
             self.meta,
             self.register,
@@ -764,9 +654,9 @@ class Attribution:
         )
         if self.book.text:
             from aw_agent_focus.text.work import correlate
-            correlate(self, local, steps, barriers, reviewed_starts, links, changes)
+            correlate(self, local, steps, barriers, links, changes)
         # A generic AI/terminal step bracketed by the same identified task is a
-        # useful local fallback. Do not bridge breaks or manual boundaries.
+        # useful local fallback. Do not bridge a break.
         for j in range(1, len(local) - 1):
             prev, row, nxt = local[j - 1 : j + 2]
             if (
@@ -780,8 +670,6 @@ class Attribution:
                 and row["seconds"] <= 15
                 and not (prev["via"] == "关联资料" and row["app"] == prev["app"])
                 and not covers(barriers, prev["end"], nxt["start"])
-                and row["start"] not in reviewed_starts
-                and nxt["start"] not in reviewed_starts
                 and max(row["start"] - prev["end"], nxt["start"] - row["end"]) <= 5
             ):
                 row.update(task=prev["task"], via="前后同一任务", known=True, linked=True)
@@ -790,13 +678,12 @@ class Attribution:
                         links.add(n)
                         changes.discard(n)
                 nxt["linked"] = True
-        # Route heuristics predate goal assignment. Discard obsolete
-        # boundaries and keep explicit historical decisions.
+        # Discard provisional boundaries invalidated by automatic goal assignment.
         by_start = {row["start"]: row for row in local}
         for i in tuple(changes):
             current = by_start.get(steps[i].start)
             prev = by_start.get(steps[i - 1].start) if i else None
-            if steps[i].start not in reviewed_starts and (
+            if (
                 not prev
                 or not current
                 or not all(x["known"] and x["work"] for x in (prev, current))
@@ -835,11 +722,10 @@ class Attribution:
     def focus_groups(self, ops, steps):
         return focus_groups(ops, self.meta, steps)
 
-    def collect(self, local, interruptions, events, pauses, offline):
+    def collect(self, local, interruptions, events, pauses):
         self.rounds.extend(intervals(events, self.start, self.end))
         self.interruptions.update(interruptions)
-        for a, b in pauses + offline:
-            self.used.append((a, b))
+        self.used.extend(pauses)
         self.rows.extend(local)
 
     def finish(self, report, *, include_present=True):
@@ -855,11 +741,10 @@ class Attribution:
             ops.append(row)
         day = self.day
         db = self.book.db
-        self.orphans.difference_update(op["id"] for op in ops)
         if day < self.book.cutoff():
             return self.book.present(day)
         old = self.book.read(day)
-        if not ops and old and old["ops"] and not any(report["timeline"]["annotations"]):
+        if not ops and old and old["ops"]:
             result = self.book.present(day)
             result["stale"] = True
             return result
@@ -878,13 +763,10 @@ class Attribution:
                         longest=0,
                         unknown=0,
                         apps=[],
-                        manual=0,
                     ),
                 )
                 t["seconds"] += op["seconds"]
                 t["segments"] += 1
-                if op["via"] == "人工纠正":
-                    t["manual"] += 1
                 if not op["known"]:
                     t["unknown"] += op["seconds"]
                 if op["app"] not in t["apps"]:
@@ -933,7 +815,9 @@ class Attribution:
             origin = ops[idx] if idx < len(ops) and ops[idx]["start"] <= a and ops[idx]["work"] else None
             target = origin["task"] if origin and origin["known"] and not turn["continued"] else None
             objective = goal_id(origin) if target else None
-            if turn["continued"]:
+            if turn.get("is_subagent") or turn.get("goal_source") == "session":
+                target, objective = turn["task"], turn["goal"]
+            elif turn["continued"]:
                 target, objective = carry.get(turn["id"], (None, None))
             elif target is None and idx and (not origin or not origin["known"]):
                 prior_op = ops[idx - 1]
@@ -969,7 +853,6 @@ class Attribution:
         k = report["kpis"]
         summary = dict(
             tasks=tasks,
-            conflicts=len(self.orphans),
             unattributed=unattributed,
             runtime=round(runtime, 2),
             coverage=round(coverage, 2),
@@ -994,7 +877,7 @@ class Attribution:
                 )
             raw = pack(summary)
             body = pack(detail)
-            version = fingerprint(raw + body + pack(self.fix) + pack([self.meta[t["id"]] for t in tasks]))
+            version = fingerprint(raw + body + pack([self.meta[t["id"]] for t in tasks]))
             if not old or old["revision"] != version:
                 db.execute(
                     "INSERT OR REPLACE INTO days VALUES(?,?,?,?)",

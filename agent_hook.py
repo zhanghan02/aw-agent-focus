@@ -19,9 +19,14 @@ from urllib.parse import quote, urlsplit
 DEFAULT_AW_URL = "http://127.0.0.1:5600"
 DATA_DIR = Path(os.environ.get("AW_FOCUS_DATA_DIR") or (Path.home() / ".aw-agent-focus"))
 CLIENT = "aw-watcher-agent"
+AGENTS = ("claude", "codex", "gemini", "antigravity", "dsh")
 PHASES = {
     "UserPromptSubmit": "thinking_start",
     "beforeSubmitPrompt": "thinking_start",
+    "BeforeAgent": "thinking_start",
+    "BeforeModel": "model",
+    "AfterAgent": "turn_end",
+    "PreInvocation": "thinking_start",
     "Stop": "turn_end",
     "stop": "turn_end",
     "StopFailure": "turn_end",
@@ -207,6 +212,22 @@ def replay_spool(url, spool):
 
 def event_from_payload(payload, agent, override):
     event = str(override or payload.get("hook_event_name") or payload.get("event") or payload.get("hookEventName") or "unknown")
+    session = payload.get("session_id") or payload.get("thread_id")
+    model_id = payload.get("model")
+    google = agent in ("gemini", "antigravity")
+    if agent == "antigravity":
+        session = payload.get("conversationId")
+        model_id = payload.get("modelName")
+        if event == "PreInvocation" and payload.get("invocationNum") != 0:
+            return None  # One agent turn may call the model many times.
+        if event == "Stop":
+            event = {"ERROR": "StopFailure", "USER_CANCELED": "Interrupt"}.get(
+                payload.get("terminationReason"), event
+            )
+    elif agent == "gemini" and event == "BeforeModel":
+        model_id = (payload.get("llm_request") or {}).get("model")
+    if google and not session:
+        return None
     raw_cwd = payload.get("cwd")
     if not raw_cwd and isinstance(payload.get("workspace_roots"), list) and payload["workspace_roots"]:
         raw_cwd = payload["workspace_roots"][0]
@@ -214,7 +235,10 @@ def event_from_payload(payload, agent, override):
         return None
     cwd = os.path.normpath(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else ""
     project = ""
-    if cwd:
+    if cwd and google and PHASES[event] == "thinking_start":
+        from aw_agent_focus.integrations.agent_rounds import workspace_name
+        project = workspace_name(cwd)
+    elif cwd and not google:
         path = Path(cwd)
         project = path.name
         if path.is_dir():
@@ -223,14 +247,22 @@ def event_from_payload(payload, agent, override):
                     project = candidate.name
                     break
     prompt = payload.get("prompt")
+    model = ""
+    if model_id:
+        from aw_agent_focus.integrations.agent_rounds import model_name
+        model = model_name(model_id)
+    if event == "BeforeModel" and not model:
+        return None
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "duration": 0.0,
         "data": {
             "agent": agent,
+            **({"timeline_only": True} if google else {}),
+            **({"model": model} if model else {}),
             "event": event,
             "phase": PHASES[event],
-            "session_id": str(payload.get("session_id") or payload.get("thread_id") or ""),
+            "session_id": str(session or ""),
             "project": project,
             "prompt_chars": len(prompt) if isinstance(prompt, str) else 0,
         },
@@ -243,15 +275,17 @@ def main():
             raise ValueError(message)
 
     parser = SilentParser(description=__doc__, add_help=False)
-    parser.add_argument("--agent", choices=("claude", "codex"))
+    parser.add_argument("--agent", choices=AGENTS)
     parser.add_argument("--event")
     parser.add_argument("--aw-url", default=os.environ.get("AW_BASE_URL", DEFAULT_AW_URL))
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--spool-path", type=Path)
     parser.add_argument("--replay-only", action="store_true")
     parser.add_argument("--verbose", action="store_true")
+    agent = None
     try:
         args, unknown = parser.parse_known_args()
+        agent = args.agent
         if args.verbose and unknown == ["--help"]:
             sys.stdout.reconfigure(encoding="utf-8")
             parser.print_help()
@@ -267,8 +301,8 @@ def main():
         payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
         if not isinstance(payload, dict):
             return
-        agent = args.agent or payload.get("agent")
-        if agent not in ("claude", "codex"):
+        agent = agent or payload.get("agent")
+        if agent not in AGENTS:
             agent = "codex" if payload.get("thread_id") else None
         if agent is None:
             return
@@ -284,6 +318,10 @@ def main():
     except (Exception, SystemExit, KeyboardInterrupt) as error:
         if "--verbose" in sys.argv:
             print(f"ActivityWatch hook skipped operation ({type(error).__name__}).", file=sys.stderr)
+    finally:
+        # Both Google clients expect a JSON response. Never block or alter the turn.
+        if agent in ("gemini", "antigravity"):
+            print("{}")
 
 
 if __name__ == "__main__":

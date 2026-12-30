@@ -20,6 +20,8 @@
 
 看板优先读取 ActivityWatch 本机接口。接口不可用时，会尝试只读访问本地 SQLite 数据库。要继续记录新活动，仍需运行采集器。
 
+在 Windows 上，单独运行的实时看板使用默认本机接口时，会监测运行中的窗口采集器。确认崩溃后，先等 15 秒让 ActivityWatch 自行恢复。原服务仍在且没有新采集器时，看板才在后台补启动。如需同时保护看板、微信防护和窗口采集器，可启用下方的独立守护进程。采集中断期间的前台时间保留为空白。
+
 需要区分浏览器里的不同站点时，可安装 [aw-watcher-web 扩展](https://github.com/ActivityWatch/aw-watcher-web)。未安装时使用窗口标题。想记录快速切换，可执行 `python setup_hooks.py configure-aw --poll-time 1 --start`，把采样间隔设为 1 秒，并在需要时启动 ActivityWatch。已经运行的采集器需重启才能应用新间隔。
 
 ## 接入编程助手
@@ -33,9 +35,21 @@ python setup_hooks.py status
 
 默认写入 `~/.claude/settings.json` 和 `~/.codex/hooks.json`。设过 `CODEX_HOME` 时会使用该目录下的 `hooks.json`。修改已有配置前，脚本会把原 Hooks 部分备份到[数据目录](privacy.md)的 `backups/`。用 `status` 核对注册路径后，再提交一次新任务，在「AI 执行」一行确认有新标记。
 
-要移除本项目的 Hooks，运行 `python setup_hooks.py uninstall-hooks`。如果要移动整个仓库，先在旧目录卸载，到新目录后再安装。正常更新代码时，四个根目录脚本的路径保持不变。
+要单独接入 [Gemini CLI](https://geminicli.com/docs/hooks/reference/) 和 [Antigravity](https://antigravity.google/docs/hooks/)，运行以下命令。只使用其中一个时，保留对应的 `--agent` 参数即可。脚本分别更新 `~/.gemini/settings.json` 和 `~/.gemini/config/hooks.json`，先在原文件旁备份，再追加回调。已有的其他回调继续保留。
 
-看板还会自动读取兼容的 T3 Code 本机元数据。在启动看板前把环境变量 `AW_FOCUS_T3_DB` 设为 `off`，可关闭这项读取。
+```sh
+python setup_hooks.py install-hooks --agent gemini --agent antigravity
+```
+
+Gemini CLI 记录提交、模型和结束。Antigravity 按首次模型调用到执行停止计时，回合内多次调用只画一条。新配置用于后续事件。普通网页聊天不在采集范围内。
+
+移除时将对应命令中的 `install-hooks` 换成 `uninstall-hooks`，保留原来的客户端选择。移动仓库前先在旧目录卸载，到新目录后再安装。
+
+看板还会自动读取兼容的 T3 Code 本机元数据。「AI 执行」优先显示提交时的会话标题。历史标题缺失或触发隐私过滤时，尝试使用当前标题，再沿用已识别的前台任务名。仅有受过滤标题时显示「会话标题已隐藏」。重新查看历史日期也会匹配标题，回合标题只用于本机显示，不增加前台时长。在启动看板前把环境变量 `AW_FOCUS_T3_DB` 设为 `off`，可关闭这项读取。
+
+「AI 执行」按助手着色。Codex 为绿色，Claude 为橙色，Gemini 为蓝色，DSH 为紫色。悬停查看任务，点选查看入口和模型。T3 优先使用实际模型，缺失时标出提交模型。Codex 桌面版提供的是会话模型。同一回合由多个入口记录时，只要标识和时间能对应，时间轴就只显示一次。补充的回合不参与专注评分。
+
+实时看板会查找 `~/.codex`、`~/.claude/projects` 和 `~/.dsh/sessions`，也支持 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 和 `DSH_HOME`。独立 Claude Code 和 Claude 桌面版的本地 Code 会话可在明细保留期内补回。没有会话标题时可显示工作目录简称。读取 DSH 压缩日志需要 Python 内置的 `compression.zstd` 或当前环境中的 `zstandard` 包。
 
 ## Windows 切换防护
 
@@ -55,7 +69,11 @@ python setup_hooks.py status
 
 ### 可选的 Windows 开机启动
 
-执行 `python setup_hooks.py configure-aw --poll-time 1 --autostart --autostart-services --start`，会设置 1 秒采样并在需要时启动 ActivityWatch，同时把 ActivityWatch、看板和防护加入当前用户的登录启动项。看板和防护会在下次登录时启动。
+执行 `python setup_hooks.py configure-aw --poll-time 1 --autostart --autostart-services --start`，会设置 1 秒采样并在需要时启动 ActivityWatch。下次登录时，ActivityWatch 按原有方式启动，独立守护进程接替旧的看板和防护启动项。它会接管已有实例，缺少看板或防护时再启动。需要自定义数据目录或端口时，配置和手动启动都带上相同的 `--data-dir` 和 `--port`。
+
+守护进程在看板或防护异常退出后等 5 秒再启动。已运行的窗口采集器异常退出后，先等 20 秒，只有原 ActivityWatch 服务还在、采集器仍缺失才补启动。退出码为 1 时即使没有崩溃日志也会重试。系统剩余可提交内存低于 512 MiB 时暂缓启动，连续失败时重试间隔逐步加倍，最长 5 分钟。仅仅没有新的窗口记录不会触发重启。
+
+运行 `python setup_hooks.py status` 可查看守护进程是否运行。正常退出、按 **Ctrl+C** 或执行 `python wechat_guard.py --stop` 后，相应服务保持停止。强制结束进程可能被当作崩溃。维护前可先执行 `python setup_hooks.py supervise --stop`，仅停止守护，保留正在运行的服务。执行 `python setup_hooks.py supervise` 可在当前终端重新启用守护。
 
 执行 `python setup_hooks.py configure-aw --poll-time 1 --no-autostart --no-autostart-services` 取消脚本管理的启动项，采样间隔仍为 1 秒。单独创建的启动快捷方式不受影响。
 

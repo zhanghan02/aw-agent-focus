@@ -60,9 +60,7 @@ class TextWork(unittest.TestCase):
                 ]
             )
         se = self.book.session(str(self.day))
-        report = Analyzer(
-            dict(buckets=data, domain_rules={"domains": {"portal.example": "work"}})
-        ).day(str(self.day), se)
+        report = Analyzer(dict(buckets=data)).day(str(self.day), se)
         return se.finish(report), report
 
     def test_same_caption_switches_and_returns(self):
@@ -165,7 +163,7 @@ class TextWork(unittest.TestCase):
                 (19, 8, "chrome.exe", "portal"),
                 (28, 18, "ChatGPT.exe", "ChatGPT"),
             ]
-            pages = [(19, 8, "https://portal.example/one", "账号管理 - AppService")]
+            pages = [(19, 8, "https://portal.test/one", "账号管理 - AppService")]
             if repeat:
                 items.extend(
                     [
@@ -174,7 +172,7 @@ class TextWork(unittest.TestCase):
                     ]
                 )
                 pages.append(
-                    (47, 8, "https://portal.example/one", "账号管理 - AppService")
+                    (47, 8, "https://portal.test/one", "账号管理 - AppService")
                 )
             self.samples = [
                 (self.start + t + j, "chatgpt", "订阅恢复工作")

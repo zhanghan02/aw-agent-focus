@@ -33,7 +33,7 @@ def build_demo_dataset(anchor_date: str | None = None):
     anchor = date.fromisoformat(anchor_date) if anchor_date else date.today()
     rng = Random(2468)
     feeds = {kind: [] for kind in ("window", "afk", "agent", "web-chrome")}
-    guards, annotations, dates = [], [], []
+    guards, dates = [], []
 
     def stamp(at):
         return datetime.fromtimestamp(at, timezone.utc).isoformat()
@@ -161,9 +161,6 @@ def build_demo_dataset(anchor_date: str | None = None):
             agent(meeting + 38, "Stop", 1)
             add("afk", meeting + 180, 540, status="afk")
             work(300)
-            if day == anchor:
-                annotations.append(dict(id="demo-architecture-review", date=day.isoformat(),
-                                        start=meeting, end=meeting + 900, note="线下架构讨论"))
             pause(1200)
             finish_hour(13)
             focus(blocks[1])
@@ -221,6 +218,5 @@ def build_demo_dataset(anchor_date: str | None = None):
             for kind, events in feeds.items()
         },
         "guard_events": guards,
-        "annotations": annotations,
         "dates": dates,
     }

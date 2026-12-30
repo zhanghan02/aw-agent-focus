@@ -14,6 +14,7 @@ import tempfile
 from threading import Thread
 import time
 import unittest
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
@@ -35,7 +36,7 @@ def http_json(url: str, payload: dict | None = None) -> dict:
 
 
 class AwAgentFocusSmokeSuite(unittest.TestCase):
-    def test_demo_server_end_to_end_and_annotations(self):
+    def test_demo_server_automatic_reports_and_focus_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             sock = socket.socket()
             sock.bind(("127.0.0.1", 0))
@@ -98,54 +99,16 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                 self.assertEqual(last_day['baseline']['days'], 6)
                 self.assertTrue(day['review']['topics'])
                 self.assertLessEqual(len(day['review']['topics']), 4)
-                route = next(row for row in day['task_flow']['routes'] if row['status'] == 'same' and len(row['pages']) >= 2)
-                review = dict(date=day['date'], id=route['id'])
-                step = route['pages'][0]['id']
-                for decision in ('different', 'same', 'reset'):
-                    http_json(f'{base}/api/task-review', dict(review, step=step, decision=decision))
-                    updated = http_json(f"{base}/api/day?date={day['date']}")
-                    result = next(row for row in updated['task_flow']['routes'] if row['id'] == route['id'])
-                    self.assertEqual(result['status'], 'mixed' if decision == 'different' else 'same')
-                    self.assertEqual(result['pages'][0]['manual'], decision != 'reset')
-                    self.assertEqual(result['pages'][1]['status'], 'same')
-                    self.assertEqual(result['pages'][1]['manual'], False)
-                    self.assertEqual(updated['kpis']['task_switches'], day['kpis']['task_switches'] + int(decision == 'different'))
-                for decision in ('different', 'same', 'reset'):
-                    http_json(f'{base}/api/task-review', dict(review, decision=decision))
-                    updated = http_json(f"{base}/api/day?date={day['date']}")
-                    result = next(row for row in updated['task_flow']['routes'] if row['id'] == route['id'])
-                    self.assertEqual(result['manual'], decision != 'reset')
-                    self.assertEqual(result['status'], 'different' if decision == 'different' else 'same')
-                    self.assertEqual(updated['timeline']['segments'], day['timeline']['segments'])
-                    self.assertEqual(updated['kpis']['raw_switches'], day['kpis']['raw_switches'])
-                    self.assertEqual(updated['kpis']['linked_switches'] < day['kpis']['linked_switches'], decision == 'different')
-
-                # Test interactive offline annotation creation and deletion
-                seg = day["timeline"]["segments"][0]
-                created = http_json(f"{base}/api/annotations", {
-                    "date": last_day["date"],
-                    "start": seg["start"],
-                    "end": seg["end"],
-                    "note": "Offline team review",
-                })
-                self.assertTrue(created.get("ok"))
-                ann_id = created["annotation"]["id"]
-
-                updated_day = http_json(f"{base}/api/day?date={last_day['date']}")
-                ann_ids = {a["id"] for a in updated_day["timeline"]["annotations"]}
-                self.assertIn(ann_id, ann_ids)
-
-                deleted = http_json(f"{base}/api/annotations/delete", {"id": ann_id})
-                self.assertTrue(deleted.get("ok"))
-
-                # Test interactive domain/app classification rules and focus lock endpoints
-                rule_res = http_json(f"{base}/api/rules", {
-                    "kind": "domain",
-                    "target": "otp-portal.example.org",
-                    "role": "aux",
-                })
-                self.assertTrue(rule_res.get("ok"))
-                self.assertEqual(rule_res["rules"]["domains"].get("otp-portal.example.org"), "aux")
+                self.assertIn("longest", day["task_flow"])
+                self.assertNotIn("routes", day["task_flow"])
+                self.assertNotIn("annotations", day["timeline"])
+                self.assertNotIn("unclassified_items", day)
+                self.assertTrue(any(event["ids"] for event in day["timeline"]["events"]))
+                for path in ("task-review", "task-assignments", "annotations", "annotations/delete", "rules"):
+                    for payload in (None, {}):
+                        with self.assertRaises(HTTPError) as error:
+                            http_json(f"{base}/api/{path}", payload)
+                        self.assertEqual(error.exception.code, 404)
 
                 lock_on = http_json(f"{base}/api/focus-lock", {"minutes": 25})
                 self.assertTrue(lock_on.get("ok"))
@@ -424,10 +387,10 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertEqual(report['kpis']['task_linked_minutes'], 5.5)
         self.assertEqual(report['kpis']['unlinked_switches_per_hour'], 0)
         self.assertEqual(report['kpis']['deep_focus_blocks'], 0)
-        for options in ({'pause': True}, {'meeting': True}):
-            separated = analyze(steps[:4], **options)['task_flow']
-            self.assertFalse(any(row['start'] < start + 521 < row['end'] for row in separated['routes']))
-            self.assertLess(separated['longest']['seconds'], 1200)
+        separated = analyze(steps[:4], pause=True)['task_flow']
+        self.assertFalse(any(row['start'] < start + 521 < row['end'] for row in separated['routes']))
+        self.assertLess(separated['longest']['seconds'], 1200)
+        self.assertEqual(analyze(steps, meeting=True), report)
         self.assertEqual(analyze(steps, duplicate=True)['kpis']['linked_switches'], 0)
         for trip in ([anchor, browser, ('T3 Code', 'other / test', 45)], [anchor, ('Chrome', task, 901), anchor]):
             self.assertFalse(any(row['kind'] == 'return' for row in analyze(trip)['task_flow']['routes']))
@@ -443,10 +406,8 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
             self.assertEqual(route['status'], expected)
             self.assertEqual(original['kpis']['task_deep_blocks'], 0)
             self.assertEqual(original['kpis']['task_distraction_rate_60s'], 100 if app == 'WeChat' else 0)
-            fixed = analyze(trip, reviews=[dict(id=route['id'], date=day, decision='same')])
-            self.assertEqual(fixed['kpis']['task_deep_blocks'], 1)
-            self.assertEqual(fixed['kpis']['task_distraction_rate_60s'], 0)
-            self.assertEqual(fixed['kpis']['raw_switches'], 2)
+            legacy = dict(id="legacy", date=day, decision="same")
+            self.assertEqual(analyze(trip, reviews=[legacy]), original)
 
     def test_review_groups_work_and_separates_missing_titles(self):
 
@@ -474,7 +435,7 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         dataset['guard_events'] = [dict(timestamp=start + 164, event='allowed', detail='allowed_work_chat')]
         self.assertIsNone(analyzer.Analyzer(dataset).day(date)['review']['frequent'])
         dataset['annotations'] = [dict(id='offline', date=date, start=start, end=start+160, note='meeting')]
-        self.assertEqual(analyzer.Analyzer(dataset).day(date)['review']['named_seconds'], 60)
+        self.assertEqual(analyzer.Analyzer(dataset).day(date)['review']['named_seconds'], 220)
         blank = analyzer.Analyzer({}).day(date)
         self.assertIsNone(blank['kpis']['interruptions_per_hour'])
         self.assertEqual(blank['review']['topics'], [])
@@ -573,7 +534,7 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
         self.assertNotIn('orders/12345', json.dumps(conflict))
         nested = analyze([('Extra', 'Other'), *steps[:2], steps[0], ('Extra', 'Other')])
         self.assertEqual(nested['kpis']['linked_switches'], 2)
-        self.assertEqual(sum(len(row['pages']) for row in nested['task_flow']['routes']), 4)
+        self.assertEqual(sum(row['steps'] for row in nested['task_flow']['routes']), 4)
         chat = [('WeChat', 'NI-20266'), steps[1], ('WeChat', 'NI-20266')]
         self.assertEqual(analyze(chat, guard=True)['kpis']['task_interruptions'], 1)
         self.assertEqual(analyze(chat, guard=True)['task_flow']['routes'][0]['status'], 'interrupted')
@@ -700,8 +661,40 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
             self.assertIn("deep_focus", seg_kinds)
             self.assertIn("co_work", seg_kinds)
             self.assertNotIn("thrashing_burst", seg_kinds)
-            unclassified_targets = {item["target"] for item in report["unclassified_items"]}
-            self.assertIn("customtool", unclassified_targets)
+            self.assertNotIn("unclassified_items", report)
+
+    def test_live_analysis_ignores_old_rules_notes_and_reviews(self):
+        from unittest.mock import patch
+
+        day = "2026-12-09"
+        start, end = analyzer.day_bounds(analyzer.parse_date(day))
+        buckets = {
+            "aw-watcher-window_box": {"events": [
+                dict(timestamp=start, duration=40, data=dict(app="Code.exe", title="DEV-901")),
+                dict(timestamp=start + 40, duration=30, data=dict(app="Chrome.exe", title="Video")),
+            ]},
+            "aw-watcher-web-chrome_box": {"events": [
+                dict(timestamp=start + 40, duration=30, data=dict(url="https://youtube.com/watch", title="Video")),
+            ]},
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(analyzer, "read_api", return_value=buckets), \
+                patch.object(analyzer, "read_t3_lifecycle", return_value=[]):
+            directory = Path(tmp)
+            originals = {
+                "domain_rules.json": {"domains": {"youtube.com": "work"}, "apps": {"code": "distraction"}},
+                "task_reviews.json": [{"date": day, "decision": "same", "id": "legacy"}],
+                "annotations.json": [{"id": "old", "date": day, "start": start, "end": start + 70, "note": "private"}],
+            }
+            for name, value in originals.items():
+                (directory / name).write_text(json.dumps(value), encoding="utf8")
+            dataset = analyzer.load_live_dataset(start, end, data_dir=directory)
+            self.assertFalse({"domain_rules", "task_reviews", "annotations"} & dataset.keys())
+            report = analyzer.Analyzer(dataset).day(day)
+            self.assertEqual([s["app"] for s in report["timeline"]["segments"]], ["VS Code", "YouTube"])
+            self.assertEqual(report["kpis"]["distraction_opens"], 1)
+            self.assertNotIn("private", json.dumps(report))
+            for name, value in originals.items():
+                self.assertEqual((directory / name).read_text(encoding="utf8"), json.dumps(value))
 
     def test_bundled_overview_gzip_and_live_cache_invalidation(self):
         from datetime import date, timedelta
@@ -736,12 +729,15 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
             self.assertNotIn("查看评分和详细指标", html)
             self.assertIn('class="card heatmap-card"', html)
             self.assertIn('class="card spectrum-card"', html)
-            self.assertIn('class="card task-flow"', html)
+            for removed in ("task-details", "task-edit", "brief-events", "track-note",
+                            "待归类/规则", "排查任务判别", "查看工作阶段明细"):
+                self.assertNotIn(removed, html)
+            self.assertIn('id="track-pick"', html)
         finally:
             httpd.shutdown()
             httpd.server_close()
 
-        # 2) Verify live Dashboard caches historical days across refreshes and invalidates on mutations
+        # 2) Check historical cache reuse across refreshes and restarts
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             today_dt = date.today()
@@ -770,9 +766,6 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                     "buckets": {"aw-watcher-window_box": {"hostname": "box", "events": win_events}},
                     "guard_events": [],
                     "thread_index": {},
-                    "task_reviews": analyzer.read_annotations(tmp_dir / "task_reviews.json"),
-                    "annotations": analyzer.read_annotations(tmp_dir / "annotations.json"),
-                    "domain_rules": analyzer.read_domain_rules(tmp_dir / "domain_rules.json"),
                     "t3_probe": True,
                     "aw_url": "http://127.0.0.1:5600",
                     "aw_healthy": True,
@@ -800,16 +793,13 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                     self.assertEqual(refreshed["days"][-2]["date"], yesterday_iso)
                     self.assertGreaterEqual(refreshed["days"][-2]["deep_focus_minutes"], 24.0)
 
-                    # Adding an annotation on today invalidates today immediately without re-querying 15 days
-                    live_dash.change_annotation({
-                        "date": today_iso,
-                        "start": t_start,
-                        "end": t_start + 300.0,
-                        "note": "Standup sync",
-                    })
-                    after_ann = live_dash.overview(include_day=True)
-                    self.assertEqual(len(calls), 3)
-                    self.assertEqual(len(after_ann["day_report"]["timeline"]["annotations"]), 1)
+                    # Retired inputs must not invalidate a report or affect its next calculation.
+                    (tmp_dir / "domain_rules.json").write_text('{"apps":{"customapp":"distraction"}}')
+                    (tmp_dir / "annotations.json").write_text("[]")
+                    (tmp_dir / "task_reviews.json").write_text("[]")
+                    replay = live_dash.overview(include_day=True)
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(replay["day_report"]["kpis"], first["day_report"]["kpis"])
 
                     # Restarting Dashboard reuses persisted week_cache.json so cold restart only fetches <=3 days!
                 finally:
@@ -824,7 +814,7 @@ class AwAgentFocusSmokeSuite(unittest.TestCase):
                     self.assertEqual(len(calls), 1)
                     restart_span_days = (calls[0][1] - calls[0][0]) / 86400.0
                     self.assertLessEqual(restart_span_days, 3.5)
-                    self.assertEqual(len(warm_boot["day_report"]["timeline"]["annotations"]), 1)
+                    self.assertEqual(warm_boot["day_report"]["kpis"], first["day_report"]["kpis"])
                 finally:
                     if restarted.book.text:
                         restarted.book.text.db.close()

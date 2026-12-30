@@ -13,17 +13,18 @@ from tempfile import NamedTemporaryFile
 from threading import RLock, Thread
 import time
 from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
 
 from aw_agent_focus.analyzer import (
-    Analyzer, DEFAULT_AW_URL, VALID_RULE_ROLES, day_bounds, fingerprint,
+    Analyzer, DEFAULT_AW_URL, day_bounds, fingerprint,
     heatmap_dates_for, load_live_dataset, normalize_aw_url,
-    normalize_rule_target, parse_date, read_annotations, read_domain_rules,
+    parse_date,
     state_paths, timestamp,
 )
 from aw_agent_focus.demo import build_demo_dataset
+from aw_agent_focus.integrations.desktop_rounds import desktop_rounds
 from aw_agent_focus.integrations.minecontext import Companion
-from aw_agent_focus.tasks.task_book import Book
+from aw_agent_focus.integrations.window_watcher import monitor_window_watcher
+from aw_agent_focus.tasks.task_book import Book, intervals
 from aw_agent_focus.text.work import TextAnalysis
 from wechat_guard import read_focus_lock, write_focus_lock
 
@@ -37,7 +38,7 @@ STATIC_FILES = {
     "/app.js": ("app.js", "text/javascript"),
 }
 MAX_BODY = 16_384
-WEEK_CACHE_SCHEMA = 6
+WEEK_CACHE_SCHEMA = 7
 TODAY_CACHE_TTL = 30.0
 TODAY_SWR_SECONDS = 4.0
 MAX_CACHED_DAY_REPORTS = 10
@@ -95,7 +96,7 @@ def compare_seconds(primary, alternate, catalog=None):
             if elapsed and catalog is not None:
                 name = catalog.get(q["task"], {}).get("name") if q["known"] and q["work"] else None
                 group = labels.setdefault(p["id"], {})
-                title = name or ("疑似干扰" if q["kind"] == "distraction" else "待识别")
+                title = name or ("疑似干扰" if q["kind"] == "distraction" else "未识别")
                 group[title] = group.get(title, 0) + elapsed
             total += elapsed
             first += elapsed if p["known"] and p["work"] else 0
@@ -115,9 +116,6 @@ class Dashboard:
         primary, state_dirs = state_paths(data_dir, extra_state_dir)
         self.primary_dir = primary
         self._state_dirs = state_dirs
-        self.annotations_path = primary / "annotations.json"
-        self.reviews_path = primary / 'task_reviews.json'
-        self.rules_path = primary / "domain_rules.json"
         self.week_cache_path = primary / "week_cache.json"
         self.demo = build_demo_dataset() if demo else None
         self.lock = RLock()
@@ -127,11 +125,9 @@ class Dashboard:
         self._slim_cache = {}
         self._day_cache = {}
         self._live_meta = None
-        self._ann_index_cache = (None, {})
-        self._rev_index_cache = (None, {})
         self._spool_index_cache = {}
         self._guard_index_cache = {}
-        self._book_sig_cache = (-1, "", frozenset())
+        self._book_days = None
         self._bg_refreshing = False
         self.book = None
         self.comparison = None
@@ -206,28 +202,6 @@ class Dashboard:
         except OSError:
             pass
 
-    def _day_file_index(self, path, attr):
-        st = _file_stat(path)
-        if st is None:
-            return {}
-        cached_st, cached_map = getattr(self, attr)
-        if st == cached_st:
-            return cached_map
-        grouped = defaultdict(list)
-        try:
-            rows = read_annotations(path)
-        except (OSError, ValueError):
-            rows = []
-        for row in rows:
-            if isinstance(row, dict) and isinstance(row.get("date"), str):
-                grouped[row["date"]].append(row)
-        by_day = {
-            d: fingerprint(json.dumps(items, sort_keys=True, ensure_ascii=False))
-            for d, items in grouped.items()
-        }
-        setattr(self, attr, (st, by_day))
-        return by_day
-
     def _day_jsonl_index(self, filename, cache_dict, is_spool=False):
         merged = defaultdict(list)
         for directory in self._state_dirs:
@@ -271,49 +245,29 @@ class Dashboard:
         return {d: ":".join(hashes) for d, hashes in merged.items()}
 
     def _cache_context(self):
-        ann_map = self._day_file_index(self.annotations_path, "_ann_index_cache")
-        rev_map = self._day_file_index(self.reviews_path, "_rev_index_cache")
         spool_map = self._day_jsonl_index("spool.jsonl", self._spool_index_cache, is_spool=True)
         guard_map = self._day_jsonl_index("guard_events.jsonl", self._guard_index_cache, is_spool=False)
-        rules_stat = _file_stat(self.rules_path)
-        env_sig = [
-            os.environ.get("AW_FOCUS_DISTRACTIONS", ""),
-            os.environ.get("AW_FOCUS_WEB_WORK", ""),
-            os.environ.get("AW_FOCUS_WEB_DISTRACTIONS", ""),
-        ]
-        book_rev = self.book.revision_seq if self.book else 0
-        db_hash = ""
-        book_days = frozenset()
-        if self.book:
-            cached_rev, db_hash, book_days = self._book_sig_cache
-            if cached_rev != book_rev:
-                with self.book.lock:
-                    book_days = frozenset(r[0] for r in self.book.db.execute("SELECT day FROM days"))
-                    changes = [tuple(r) for r in self.book.db.execute("SELECT seq, day, op, task FROM changes ORDER BY seq")]
-                    requests = [tuple(r) for r in self.book.db.execute("SELECT id, day FROM requests ORDER BY id")]
-                db_hash = fingerprint(json.dumps([changes, requests], ensure_ascii=False))
-                self._book_sig_cache = (book_rev, db_hash, book_days)
+        if self.book and self._book_days is None:
+            with self.book.lock:
+                self._book_days = frozenset(r[0] for r in self.book.db.execute("SELECT day FROM days"))
         text_gen = self.book.text.model.generation if (self.book and self.book.text) else 0
         yesterday_iso = (date.today() - timedelta(days=1)).isoformat()
         mc = self.comparison.mc if self.comparison else (self.book.mc if self.book else None)
         mc_gen = (len(mc.answers), tuple(sorted(mc.stamp.items()))) if mc else ()
-        base_sig = fingerprint(
-            json.dumps(
-                [WEEK_CACHE_SCHEMA, self.aw_url, rules_stat, env_sig, db_hash],
-                ensure_ascii=False,
-            )
-        )
+        base_sig = fingerprint(json.dumps(
+            [WEEK_CACHE_SCHEMA, self.aw_url, os.environ.get("AW_FOCUS_DISTRACTIONS", "")]
+        ))
 
         def sigs_for(day):
             t_part = text_gen if day >= yesterday_iso else 0
             p_sig = fingerprint(
-                f"{base_sig}:{t_part}:{ann_map.get(day, '')}:{rev_map.get(day, '')}:"
+                f"{base_sig}:{t_part}:"
                 f"{spool_map.get(day, '')}:{guard_map.get(day, '')}"
             )
-            m_sig = (p_sig, self._mutation_seq, book_rev, mc_gen if day >= yesterday_iso else ())
+            m_sig = (p_sig, self._mutation_seq, mc_gen if day >= yesterday_iso else ())
             return p_sig, m_sig
 
-        return sigs_for, book_days, mc_gen
+        return sigs_for, self._book_days or frozenset(), mc_gen
 
     def _record_cache(self, day, report, analyzer, sigs_for, has_detail, *, zero_fast=False):
         today_iso = date.today().isoformat()
@@ -349,10 +303,8 @@ class Dashboard:
                 "web_buckets": list(analyzer.web_buckets),
                 "t3_probe": analyzer.t3_probe,
             }
-            if self.book and not zero_fast:
-                c_rev, c_hash, c_days = self._book_sig_cache
-                if c_rev >= 0 and day not in c_days:
-                    self._book_sig_cache = (c_rev, c_hash, c_days | {day})
+            if not zero_fast and self._book_days is not None and day not in self._book_days:
+                self._book_days = self._book_days | {day}
 
     def _trigger_background_refresh(self):
         if self.demo is not None:
@@ -417,6 +369,23 @@ class Dashboard:
             result = analyzer.day(day, session)
             data = session.finish(result, include_present=detail)
             if detail:
+                # Local display only. A run title is not evidence of foreground work.
+                if analyzer.t3_objectives:
+                    titles = analyzer.t3_objectives.round_titles
+                    for turn in data["rounds"]:
+                        if title := titles.get(turn["id"]):
+                            turn["title"] = title
+                        elif turn["id"] in titles and not turn.get("task"):
+                            turn["title"] = "会话标题已隐藏"
+                    executions = analyzer.t3_objectives.executions
+                    extra = desktop_rounds(session.start, session.end, executions.claude_origins) if self.demo is None else ()
+                    for feed in analyzer.feeds.values():
+                        data["rounds"].extend(intervals(feed.get("display_agent", ()), session.start, session.end))
+                    data["rounds"] = executions.display(data["rounds"], analyzer.feeds, extra)
+                    timeline = result["timeline"]
+                    timeline["display_groups"] = analyzer.t3_objectives.display_groups(
+                        parse_date(day), data, timeline["goal_groups"]
+                    )
                 if self.comparison:
                     with self.comparison.lock:
                         alt = self.comparison.read(day)
@@ -522,75 +491,9 @@ class Dashboard:
             state = write_focus_lock(minutes, self.primary_dir)
         return {"ok": True, "focus_lock": state}
 
-    def change_rule(self, payload):
-        kind = str(payload.get("kind") or "").strip().casefold()
-        role = str(payload.get("role") or "").strip().casefold()
-        target = normalize_rule_target(kind, payload.get("target"))
-        if kind not in {"domain", "app"} or not target or len(target) > 120:
-            raise ValueError("valid kind ('domain' or 'app') and target are required")
-        if role not in (*VALID_RULE_ROLES, "reset", "unclassified"):
-            raise ValueError("role must be 'work', 'aux', 'distraction', or 'reset'")
-        section = "domains" if kind == "domain" else "apps"
-        with self.lock:
-            if self.demo is not None:
-                rules = self.demo.setdefault("domain_rules", {"domains": {}, "apps": {}})
-                rules = {"domains": dict(rules.get("domains") or {}), "apps": dict(rules.get("apps") or {})}
-            else:
-                rules = read_domain_rules(self.rules_path)
-            if role in {"reset", "unclassified"}:
-                rules[section].pop(target, None)
-            else:
-                rules[section][target] = role
-            if self.demo is not None:
-                self.demo["domain_rules"] = rules
-            else:
-                self._atomic_save(self.rules_path, rules)
-            with self._cache_lock:
-                self._mutation_seq += 1
-        return {"ok": True, "rules": rules}
-
-    def review_task(self, payload):
-        day, key, decision = payload.get('date'), payload.get('id'), payload.get('decision')
-        if not isinstance(day, str) or not isinstance(key, str) or len(key) != 24:
-            raise ValueError('A date and route id are required')
-        parse_date(day)
-        if decision not in ('same', 'different', 'reset'):
-            raise ValueError('Invalid task decision')
-        with self.lock:
-            report = self.analyze([day]).day(day)
-            route = next((row for row in report['task_flow']['routes'] if row['id'] == key), None)
-            if route is None:
-                raise ValueError('该段记录已变化，请刷新后重试')
-            step = payload.get('step')
-            targets = {page['id'] for page in route['pages']}
-            if step is not None:
-                if not isinstance(step, str) or step not in targets:
-                    raise ValueError('该步骤已变化，请刷新后重试')
-                targets = {step}
-            rows = (self.demo.get('task_reviews', []) if self.demo is not None
-                    else read_annotations(self.reviews_path))
-            replaced = targets if step else targets | {key}
-            updated = [row for row in rows if row.get('id') not in replaced or row.get('date') != day]
-            if decision != 'reset':
-                updated.extend(dict(date=day, id=target, decision=decision) for target in sorted(targets))
-            if self.demo is not None:
-                self.demo['task_reviews'] = updated
-            else:
-                self._atomic_save(self.reviews_path, updated)
-            with self._cache_lock:
-                self._mutation_seq += 1
-        return {'ok': True}
-
     def analyze(self, dates):
         if self.demo is not None:
-            with self.lock:
-                raw_rules = self.demo.get("domain_rules") or {"domains": {}, "apps": {}}
-                dataset = dict(
-                    self.demo,
-                    annotations=list(self.demo["annotations"]),
-                    domain_rules={"domains": dict(raw_rules.get("domains") or {}),
-                                  "apps": dict(raw_rules.get("apps") or {})},
-                )
+            dataset = self.demo
         else:
             start, _ = day_bounds(parse_date(min(dates)))
             _, end = day_bounds(parse_date(max(dates)))
@@ -722,38 +625,6 @@ class Dashboard:
         day_rep["focus_lock"] = lock_state
         return dict(summary, day_report=day_rep)
 
-    def change_annotation(self, payload, delete=False):
-        if delete:
-            identifier = payload.get("id")
-            if not isinstance(identifier, str) or not identifier.strip():
-                raise ValueError("id is required")
-        else:
-            day = payload.get("date")
-            start, end = payload.get("start"), payload.get("end")
-            note = payload.get("note")
-            if not isinstance(day, str) or not isinstance(note, str) or not note.strip():
-                raise ValueError("date and note are required")
-            if type(start) not in (int, float) or type(end) not in (int, float):
-                raise ValueError("start and end must be numeric epoch seconds")
-            lower, upper = day_bounds(parse_date(day))
-            start, end = timestamp(start), timestamp(end)
-            if not lower <= start < end <= upper:
-                raise ValueError("annotation must fit inside the selected date")
-            annotation = dict(id=uuid4().hex, date=day, start=start, end=end, note=note.strip())
-        with self.lock:
-            rows = list(self.demo["annotations"]) if self.demo is not None else read_annotations(self.annotations_path)
-            if delete:
-                updated = [row for row in rows if not isinstance(row, dict) or row.get("id") != identifier]
-            else:
-                updated = [*rows, annotation]
-            if self.demo is not None:
-                self.demo["annotations"] = updated
-            elif updated != rows:
-                self._atomic_save(self.annotations_path, updated)
-            with self._cache_lock:
-                self._mutation_seq += 1
-        return {"ok": True} if delete else {"ok": True, "annotation": annotation}
-
 
 class DashboardServer(ThreadingHTTPServer):
     def __init__(self, address, dashboard):
@@ -841,12 +712,6 @@ class Handler(BaseHTTPRequestHandler):
                         self.json_response({"error": "Not found"}, HTTPStatus.NOT_FOUND)
                     else:
                         self.json_response(book.task(key))
-            elif route.path == "/api/rules":
-                with self.server.dashboard.lock:
-                    rules = (self.server.dashboard.demo.get("domain_rules") or {"domains": {}, "apps": {}}
-                             if self.server.dashboard.demo is not None
-                             else read_domain_rules(self.server.dashboard.rules_path))
-                self.json_response({"ok": True, "rules": rules})
             elif route.path == "/api/focus-lock":
                 self.json_response({"ok": True, "focus_lock": self.server.dashboard.focus_lock_state()})
             else:
@@ -866,7 +731,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_host() or (origin and origin.casefold() != f"http://{authority}"):
             self.json_response({"error": "Invalid request origin"}, HTTPStatus.FORBIDDEN)
             return
-        if self.path not in ("/api/annotations", "/api/annotations/delete", "/api/rules", "/api/focus-lock", "/api/task-review", "/api/task-assignments"):
+        if self.path != "/api/focus-lock":
             self.json_response({"error": "Not found"}, HTTPStatus.NOT_FOUND)
             return
         if self.headers.get_content_type() != "application/json":
@@ -882,24 +747,12 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
-            if self.path == "/api/task-assignments" and self.server.dashboard.book:
-                try:
-                    self.json_response(self.server.dashboard.book.change(payload))
-                except (KeyError, AttributeError, TypeError):
-                    raise ValueError('无效的任务修改')
-            elif self.path == "/api/rules":
-                self.json_response(self.server.dashboard.change_rule(payload))
-            elif self.path == '/api/task-review':
-                self.json_response(self.server.dashboard.review_task(payload))
-            elif self.path == "/api/focus-lock":
-                self.json_response(self.server.dashboard.change_focus_lock(payload))
-            else:
-                self.json_response(self.server.dashboard.change_annotation(payload, self.path.endswith("/delete")))
+            self.json_response(self.server.dashboard.change_focus_lock(payload))
         except (OverflowError, UnicodeError, ValueError) as error:
             message = error.msg if isinstance(error, json.JSONDecodeError) else str(error)
             self.json_response({"error": message}, HTTPStatus.BAD_REQUEST)
         except OSError:
-            self.json_response({"error": "The annotation could not be saved"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            self.json_response({"error": "The focus lock could not be updated"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
 def main():
@@ -925,6 +778,8 @@ def main():
         if dashboard.book and not args.demo:
             dashboard.book.text.start()
             Thread(target=dashboard.maintain, daemon=True).start()
+            if os.name == "nt" and dashboard.aw_url == DEFAULT_AW_URL:
+                Thread(target=monitor_window_watcher, daemon=True).start()
         print(f"Dashboard ({dashboard.mode}) at http://{args.host}:{server.server_port}", flush=True)
         try:
             server.serve_forever()

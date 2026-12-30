@@ -45,7 +45,7 @@ def portal_page(w):
     return w.rule_target[1], product, label, module[1] if module else ""
 
 
-def refine_operations(rows, steps, barriers, protected, groups, meta, register, links, changes, excluded):
+def refine_operations(rows, steps, barriers, groups, meta, register, links, changes, excluded):
     """Only repair boundaries touching a reassigned operation."""
     if not rows:
         return
@@ -57,8 +57,6 @@ def refine_operations(rows, steps, barriers, protected, groups, meta, register, 
         w = windows[i]
         return (
             w
-            and rows[i]["start"] not in protected
-            and rows[i]["via"] != "人工纠正"
             and not w.distraction
             and not w.aux
             and not excluded(w)
@@ -70,7 +68,6 @@ def refine_operations(rows, steps, barriers, protected, groups, meta, register, 
         a, b = rows[i], rows[j]
         return (
             0 <= b["start"] - a["end"] <= gap
-            and b["start"] not in protected
             and not covers(barriers, a["end"], b["start"])
         )
 
@@ -198,7 +195,7 @@ def refine_operations(rows, steps, barriers, protected, groups, meta, register, 
 
     for i in range(1, len(rows)):
         prev, cur = rows[i - 1], rows[i]
-        if not {i - 1, i}.intersection(changed) or cur["start"] in protected or cur["start"] not in indexed:
+        if not {i - 1, i}.intersection(changed) or cur["start"] not in indexed:
             continue
         n = indexed[cur["start"]]
         same = prev["task"] == cur["task"]

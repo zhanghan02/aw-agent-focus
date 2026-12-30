@@ -11,47 +11,95 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="masthead">
-    <div class="shell masthead-inner">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" fill="none">
-            <path d="M3 17h7l3-8 5 15 3-12 3 5h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </div>
-        <div>
-          <h1>AW Agent Focus</h1>
-          <p class="brand-subtitle">AGENT-ERA ATTENTION APM</p>
-        </div>
+  <header class="top">
+    <div class="shell top-inner">
+      <div class="identity">
+        <svg class="signal" width="39" height="32" viewBox="0 0 44 36" aria-hidden="true">
+          <defs>
+            <linearGradient id="signature">
+              <stop stop-color="#56c8f4" />
+              <stop offset=".43" stop-color="#a99bf7" />
+              <stop offset=".76" stop-color="#ee91c3" />
+              <stop offset="1" stop-color="#ffb17f" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M3 20l2-5m4 13 7-21m-1 25L25 3m-1 24 7-19m0 17 5-13m1 9 2-6"
+            style="stroke: url(#signature); stroke-width: 4; stroke-linecap: round"
+          />
+        </svg>
+        <h1>
+          AW
+          <span>Agent Focus</span>
+        </h1>
+        <span id="mode" class="mode" role="status">连接中</span>
       </div>
-      <div class="actions">
-        <button id="focus-lock" class="focus-lock-btn" type="button" title="开启 25 分钟深水区硬锁：锁定期间打开微信自动拦截退回">🔒 25m 深水区锁</button>
-        <button id="compare" class="compare" type="button" hidden>⚡ 对比防抖前 / 后</button>
-        <span class="keyboard"><kbd>←</kbd><kbd>→</kbd> 切日</span>
-        <span class="mode" id="mode" role="status">连接中</span>
-        <button id="theme" type="button">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
-          <span id="theme-label">浅色</span>
+      <div class="daynav" role="group" aria-label="统计日期">
+        <button id="day-prev" disabled aria-label="前一天" title="前一天 · ←">
+          <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true"><path d="M15 5l-7 7 7 7" /></svg>
         </button>
-        <button id="refresh" type="button">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5m4.8-.3a8 8 0 1 0 .2 5.3"/></svg>
-          <span>刷新</span>
+        <button id="choose" disabled aria-controls="calendar" aria-expanded="false" title="注意力日历">
+          <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true">
+            <path
+              d="M3 8h18M8 3v4m8-4v4M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 12h1m3 0h1m3 0h1M7 16h1m3 0h1"
+            />
+          </svg>
+          <time id="hero-date"></time>
+          <svg viewBox="0 0 24 24" width="15" height="15" class="ui" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+        </button>
+        <button id="day-next" disabled aria-label="后一天" title="后一天 · →">
+          <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true"><path d="M9 5l7 7-7 7" /></svg>
+        </button>
+        <button id="recent" hidden>回到最新</button>
+      </div>
+      <div class="top-tools">
+        <button
+          id="focus-lock"
+          type="button"
+          disabled
+          aria-pressed="false"
+          title="开启 25 分钟专注锁，锁定期间打开微信会自动退回"
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true">
+            <path
+              d="M6 10h12a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 0V7a4 4 0 1 1 8 0v3m-4 4v3"
+            />
+          </svg>
+          <span id="lock-label">专注锁 · 25 分</span>
+        </button>
+        <button id="theme" aria-label="切换主题">
+          <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true">
+            <path
+              d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.5 1.5m11.2 11.2 1.5 1.5m0-14.2-1.5 1.5M6.4 17.6l-1.5 1.5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0Z"
+            /></svg
+          ><svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true">
+            <path d="M20.7 14A9 9 0 0 1 10 3.3 9 9 0 1 0 20.7 14Z" />
+          </svg>
+          <span id="theme-label" hidden></span>
+        </button>
+        <button id="refresh" type="button" title="刷新" aria-label="刷新">
+          <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true">
+            <path d="M4 11A8 8 0 1 1 6 17M4 4v7h7" />
+          </svg>
         </button>
       </div>
     </div>
   </header>
-
   <main class="shell">
-    <p id="feedback" role="status" class="feedback" hidden></p>
-    <section class="card heatmap-card" aria-labelledby="date-heading">
+    <p id="feedback" role="status" class="feedback">正在读取注意力数据…</p>
+    <section class="card heatmap-card" id="calendar" hidden aria-labelledby="date-heading">
       <div class="card-head heatmap-head">
         <div class="heatmap-title">
-          <h2 id="date-heading">注意力贡献热力图</h2>
+          <h2 id="date-heading">注意力日历</h2>
           <span class="card-meta" id="heatmap-range"></span>
         </div>
         <div class="heatmap-tools">
+          <button id="compare" hidden>对比防抖前后</button>
           <div class="heatmap-legend" aria-label="注意力稳态指数图例">
-            <span class="hm-empty-note"><i class="hm-swatch hm-level-0"></i>未采集</span>
+            <span class="hm-empty-note">
+              <i class="hm-swatch hm-level-0"></i>
+              未采集
+            </span>
             <span>稳态低</span>
             <i class="hm-swatch hm-level-1" title="稳态指数 &lt; 38（高频过载）"></i>
             <i class="hm-swatch hm-level-2" title="稳态指数 38–49（分心偏多）"></i>
@@ -59,7 +107,10 @@
             <i class="hm-swatch hm-level-4" title="稳态指数 65–79（稳健推进）"></i>
             <i class="hm-swatch hm-level-5" title="稳态指数 ≥ 80（深水区心流）"></i>
             <span>稳态高</span>
-            <span class="hm-shield-note"><i class="hm-shield-dot"></i>护盾挽回</span>
+            <span class="hm-shield-note">
+              <i class="hm-shield-dot"></i>
+              护盾挽回
+            </span>
           </div>
         </div>
       </div>
@@ -69,7 +120,13 @@
             <div class="heatmap-months" id="heatmap-months" aria-hidden="true"></div>
             <div class="heatmap-matrix">
               <div class="heatmap-weekdays" aria-hidden="true">
-                <span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span>
+                <span>一</span>
+                <span></span>
+                <span>三</span>
+                <span></span>
+                <span>五</span>
+                <span></span>
+                <span>日</span>
               </div>
               <nav id="dates" class="heatmap-grid" aria-label="选择统计日期"></nav>
             </div>
@@ -79,30 +136,403 @@
       </div>
     </section>
 
-    <div class="hero-grid">
-      <section class="card hero" aria-labelledby="hero-heading">
-        <div class="card-head">
-          <h2 id="hero-heading">注意力稳态指数</h2>
-          <time class="card-meta" id="hero-date"></time>
-        </div>
-        <div class="hero-body">
-          <div id="gauge" class="gauge"></div>
-          <div class="hero-detail">
-            <div class="score-status" id="score-status">正在读取</div>
-            <span class="badge" id="score-delta" hidden></span>
-            <p id="diagnosis" aria-live="polite">正在读取注意力数据…</p>
-            <div class="recovery" id="recovery" hidden></div>
-          </div>
-        </div>
-      </section>
+    <div id="overview" hidden>
+      <button
+        id="score-toggle"
+        disabled
+        title="查看注意力稳态指数和当日指标明细"
+        aria-controls="score-notes"
+        aria-expanded="false"
+      >
+        <span id="gauge" class="gauge"></span>
+        <span class="score-cap">
+          <span>
+            注意力稳态
+            <svg viewBox="0 0 24 24" width="15" height="15" class="ui" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+          </span>
+          <strong id="score-status" class="score-status">正在读取</strong>
+        </span>
+      </button>
       <section id="kpis" aria-label="当日关键指标" class="kpi-grid"></section>
+      <div id="score-notes" hidden>
+        <div class="diagnosis">
+          <span class="badge" id="score-delta" hidden></span>
+          <p id="diagnosis"></p>
+          <div class="recovery" id="recovery" hidden></div>
+        </div>
+        <div id="notes"></div>
+      </div>
     </div>
+    <div id="full-day" hidden>
+      <section class="card spectrum-card" aria-label="全天工作轨迹">
+        <div id="timeline" tabindex="-1">
+          <header>
+            <div class="track-brand group">
+              <h2>全天工作轨迹</h2>
+              <span id="range"></span>
+            </div>
+            <div id="views" role="group" aria-label="轨迹展开方式">
+              <button data-view="overview" type="button">
+                <svg viewBox="0 0 18 18"><path d="M2 5h14M2 9h8m3 0h3M2 13h14" /></svg>
+                总览
+              </button>
+              <button data-view="apps" id="spread" type="button">
+                <svg viewBox="0 0 18 18">
+                  <rect x="2" y="2" width="5" height="5" rx="1" />
+                  <rect x="11" y="2" width="5" height="5" rx="1" />
+                  <rect x="2" y="11" width="5" height="5" rx="1" />
+                  <rect x="11" y="11" width="5" height="5" rx="1" />
+                </svg>
+                按应用
+              </button>
+              <button data-view="goals" type="button">
+                <svg viewBox="0 0 18 18">
+                  <path d="M3 3h12M3 3v10q0 2 2 2h10M3 7q0 2 2 2h6" />
+                  <circle cx="13" cy="9" r="2" />
+                </svg>
+                按目标
+              </button>
+            </div>
 
-    <div class="grid analysis">
+            <div class="controls group">
+              <div class="scale" role="group" aria-label="时间范围">
+                <button data-size="0">全天</button>
+                <button data-size="3600">1 小时</button>
+                <button data-size="900">15 分钟</button>
+                <button data-size="240">4 分钟</button>
+              </div>
+              <button id="cue-open" aria-expanded="false" aria-controls="drawer">
+                <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true">
+                  <path
+                    d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm9 0v16m3-12h1m-1 4h1"
+                  />
+                </svg>
+                AI 事件
+              </button>
+            </div>
+          </header>
+          <div class="deck">
+            <article>
+              <div class="toolbar">
+                <div id="timeline-mode" role="group" aria-label="轨迹指标">
+                  <button type="button" data-mode="focus">目标集中度</button>
+                  <button type="button" data-mode="goals">目标切换</button>
+                  <button type="button" data-mode="windows">窗口切换</button>
+                </div>
+                <nav aria-label="定位时段">
+                  <button id="peak">
+                    <svg viewBox="0 0 20 20"><path d="M1 11h4l2-7 4 13 3-10 1.5 4H19" /></svg>
+                    切换最密
+                  </button>
+                  <button id="parallel">
+                    <svg viewBox="0 0 20 20">
+                      <path d="M2 5h10m-6 5h12M3 15h12" />
+                      <circle cx="14" cy="5" r="1.5" />
+                      <circle cx="4" cy="10" r="1.5" />
+                      <circle cx="16.5" cy="15" r="1.5" />
+                    </svg>
+                    AI 并行
+                  </button>
+                  <button id="latest">
+                    <svg viewBox="0 0 20 20">
+                      <circle cx="10" cy="10" r="7.5" />
+                      <path d="M10 5v5l3 2" />
+                    </svg>
+                    最近 30 分钟
+                  </button>
+                </nav>
+              </div>
+              <div id="trail" aria-label="放大记录"></div>
+              <div id="story" hidden>
+                <div id="story-label"></div>
+                <button id="replay-event">重播</button>
+                <button id="leave-event" aria-label="退出事件回放">
+                  <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true">
+                    <path d="M6 6l12 12M18 6 6 18" />
+                  </svg>
+                </button>
+              </div>
+              <div class="track-empty" id="track-empty" hidden>当天暂无活跃时段</div>
+              <div id="stage">
+                <canvas
+                  id="plot"
+                  tabindex="0"
+                  aria-label="工作轨迹。拖选查看时段内的主要目标和投入占比，切换总览、按应用或按目标。通过目标行展开会话，点会话定位。点选 AI 回合查看任务，方向键逐条查看，Esc 返回。"
+                ></canvas>
+                <div id="row-hits"></div>
+                <div id="tip" role="tooltip"></div>
+              </div>
+              <div class="transport">
+                <div class="group step">
+                  <button id="prev" aria-label="上条前台记录">
+                    <svg viewBox="0 0 18 18"><path d="m11 3-6 6 6 6" /></svg>
+                  </button>
+                  <button type="button" aria-label="回放选中时段" id="play">
+                    <svg viewBox="0 0 18 18"><path d="M5 3.5L14 9 5 14.5Z" /></svg>
+                  </button>
+                  <button id="next" aria-label="下条前台记录">
+                    <svg viewBox="0 0 18 18"><path d="m7 3 6 6-6 6" /></svg>
+                  </button>
+                </div>
+                <time id="clock"></time>
+                <input id="scrub" type="range" step="any" min="0" max="1" value="0" aria-label="拖动回放位置" />
+                <select id="speed" title="回放速度，相对于自动速度" aria-label="回放速度">
+                  <option value="1">自动速度</option>
+                  <option value=".25">¼ 速</option>
+                  <option value=".5">半速</option>
+                  <option value="2">2 倍速</option>
+                  <option value="4">4 倍速</option>
+                  <option value="real">实时</option>
+                </select>
+              </div>
+              <div id="organize" hidden>
+                <button id="catalog-toggle" aria-expanded="false" aria-controls="catalog-panel">
+                  <svg viewBox="0 0 20 20"><path d="M3 5h1m4 0h9M3 10h1m4 0h9M3 15h1m4 0h9" /></svg>
+                  <span id="more-count"></span>
+                </button>
+                <button id="isolate-goal" type="button" hidden></button>
+                <span id="rank-hint">按前台投入排序</span>
+                <button id="loose-toggle" aria-expanded="false" aria-controls="catalog-panel"></button>
+                <button id="unowned-toggle" aria-expanded="false" aria-controls="catalog-panel"></button>
+              </div>
+              <section id="catalog-panel" hidden aria-labelledby="catalog-title">
+                <div class="catalog-head">
+                  <h3 id="catalog-title"></h3>
+                  <span id="catalog-stats"></span>
+                  <input
+                    id="find-goal"
+                    type="search"
+                    placeholder="查找目标或应用"
+                    aria-label="查找目标或应用"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <button id="catalog-close" aria-label="收起轨迹明细">
+                    <svg viewBox="0 0 20 20"><path d="M5 5l10 10M15 5 5 15" /></svg>
+                  </button>
+                </div>
+                <div id="catalog-items" role="group" aria-label="查看轨迹中的记录"></div>
+              </section>
+              <div class="row">
+                <div id="railsKey">
+                  <span>
+                    <i class="person"></i>
+                    我的操作
+                  </span>
+                  <span>
+                    <i class="mainAI"></i>
+                    主代理
+                  </span>
+                  <span>
+                    <i class="worker"></i>
+                    子代理
+                  </span>
+                  <span class="hint">点目标展开会话</span>
+                </div>
+                <div class="legend">
+                  <button data-cat="work">
+                    <i class="work-multi-swatch"></i>
+                    工作
+                  </button>
+                  <button data-cat="distraction">
+                    <i style="background: #ed755b"></i>
+                    疑似干扰
+                  </button>
+                  <button data-cat="other">
+                    <i style="background: #99a9b2"></i>
+                    其他
+                  </button>
+                  <span id="agent-key" aria-label="AI 助手图例"></span>
+                  <span class="symbols">
+                    <b>▲</b>
+                    提交
+                    <b>●</b>
+                    结束
+                    <b>◆</b>
+                    阻塞
+                  </span>
+                </div>
+                <div class="small-tools">
+                  <button id="track-pick" aria-haspopup="dialog" aria-controls="stage-detail">查看阶段</button>
+                  <button id="delegated" hidden>定位子代理</button>
+                  <button id="info" title="数据与操作说明" aria-label="数据与操作说明">
+                    <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true">
+                      <path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11v5m0-9v.4" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <div class="read">
+                <div class="col first">
+                  <div id="point-time"></div>
+                  <div id="density" class="sub"></div>
+                </div>
+                <div class="col middle">
+                  <div id="task"></div>
+                  <div id="record" class="sub"></div>
+                </div>
+                <div class="col last">
+                  <button type="button" id="cycle" hidden title="依次查看这一刻的并行回合"></button>
+                  <div id="aiTitle"></div>
+                  <div id="agent" class="sub"></div>
+                </div>
+              </div>
+              <section id="family" hidden aria-label="选中回合的委派关系">
+                <div class="family-head">
+                  <strong id="owner"></strong>
+                  <div id="relative" class="group"></div>
+                  <div id="traverse">
+                    <button id="older" aria-label="上一回合" title="同一目标的上一回合">‹</button>
+                    <span id="turnnum"></span>
+                    <button id="newer" aria-label="下一回合" title="同一目标的下一回合">›</button>
+                  </div>
+                </div>
+                <div id="facts"></div>
+              </section>
+              <div class="section">
+                <div class="numbers group">
+                  <div id="objective-summary" hidden>
+                    <span id="scope-label">主要目标</span>
+                    <strong id="objective-name"></strong>
+                    <span id="objective-share"></span>
+                    <small id="objective-time"></small>
+                    <button id="subtasks-toggle" type="button" aria-expanded="false" aria-controls="subtasks" hidden>
+                      查看构成
+                    </button>
+                  </div>
+                  <div class="num">
+                    <span id="switches">0</span>
+                    <small>次窗口切换</small>
+                  </div>
+                  <div class="num aiNum">
+                    <span id="aiCount">0</span>
+                    <small>个 AI 回合</small>
+                    <small id="childCount" title="子代理已包含在 AI 回合总数内"></small>
+                  </div>
+                </div>
+              </div>
+              <div id="subtasks" hidden>
+                <table aria-label="所选时段的目标构成">
+                  <thead>
+                    <tr>
+                      <th>子任务</th>
+                      <th>前台窗口</th>
+                      <th>归组依据</th>
+                      <th>实际投入</th>
+                    </tr>
+                  </thead>
+                  <tbody id="subtask-list"></tbody>
+                </table>
+                <p id="subtask-unconfirmed" hidden></p>
+              </div>
+            </article>
+            <aside id="drawer" aria-label="全天 AI 事件" hidden>
+              <header>
+                <h3>
+                  AI 事件
+                  <small>全天</small>
+                </h3>
+                <button id="cue-close" aria-label="关闭 AI 事件">
+                  <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true">
+                    <path d="M6 6l12 12M18 6 6 18" />
+                  </svg>
+                </button>
+              </header>
+              <div id="cue-tabs" role="group" aria-label="事件类型">
+                <button data-key="lag">返回记录</button>
+                <button data-key="all">全部回合</button>
+                <button data-key="child">子代理</button>
+              </div>
+              <div id="queue" role="group" aria-label="事件列表"></div>
+              <div id="cue-summary"></div>
+            </aside>
+          </div>
+          <dialog id="stage-detail" aria-labelledby="stage-title">
+            <div class="stage-heading">
+              <div>
+                <div id="stage-time"></div>
+                <h2 id="stage-title"></h2>
+              </div>
+              <button id="stage-close" type="button" autofocus>关闭</button>
+            </div>
+            <p id="stage-duration"></p>
+            <p id="stage-compare" hidden></p>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="当前阶段的前台记录">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">开始</th>
+                    <th scope="col">应用</th>
+                    <th scope="col">操作</th>
+                    <th scope="col">归类依据</th>
+                    <th scope="col">时长</th>
+                  </tr>
+                </thead>
+                <tbody id="stage-steps"></tbody>
+              </table>
+            </div>
+          </dialog>
+          <dialog id="help">
+            <button id="close">关闭</button>
+            <h2>数据说明</h2>
+            <p id="coverage"></p>
+            <p>
+              图中拖选放大，拖动播放条定位。空格暂停或播放，左右键逐条查看，Esc 返回。双击 AI 回合回放，或在「AI
+              事件」里选中记录后点播放。渐变按一天内的时间着色，曲线纵轴表示当前选择的指标。
+            </p>
+            <p>
+              返回记录表示结束或请求授权后回到工作应用的间隔，普通切屏记录扣除离席时间。按目标查看的切回表示该目标再次出现在前台。
+            </p>
+            <p>
+              总览、按应用和按目标共用时间轴，切换时保留所选时刻和范围。按目标展开时，实色表示前台操作，斜纹表示主代理，虚线表示子代理。每个回合只计一次，后台执行不增加前台投入。
+            </p>
+            <p>
+              点回合查看发起目标和委派关系。点击时间可以定位到结束或切回目标的时刻。切回只表示前台再次出现该目标。同一行内重叠的时段合并绘制，重复点选可以切换回合。
+            </p>
+            <p>
+              按目标先展示选段内实际前台投入较多的工作。点行首展开会话，再点会话查看回合。使用「全部目标」定位其余目标。没有可靠目标的
+              AI 与未识别工作分开查阅。
+            </p>
+            <p>
+              时间轴把有明确接续关系的分叉、与同一产出匹配的会话及唯一对应的同任务记录归为一个展示目标。会话明细保留各自来源。前台按实际记录计时一次，回合数包含子代理。曲线、专注时长、切换次数和稳态分数沿用原始统计。
+            </p>
+            <p>
+              看板根据前台活动自动识别任务。无法判断的记录显示为“未识别”，无需补录或确认。选中时间轴上的记录后，点“查看阶段”可核对这段时间的构成。
+            </p>
+            <p>
+              目标集中度按最近 4 分钟内，投入最多的单一目标占有效前台时间的比例绘制。高处表示工作集中在同一目标。采样不足
+              2 分钟或记录中断时留白。轨迹汇总按所选时段计算，点图例可看指定目标、应用或类别的占比。
+            </p>
+            <p>
+              点「查看构成」核对所选时段内的子任务和窗口。T3
+              会话改名后沿用原身份。计算连续专注时，分叉还需要共同文件或配套文档等证据。仅凭同名
+              README、同一工作区或频繁往返不会合并。
+            </p>
+            <p>
+              同一目标的子任务可以跨应用连续计时。15 秒内返回可接续，每段累计最多容许 60
+              秒短暂离开。仅累计该目标的实际前台时间，满 20
+              分钟计入深度专注。离席和采样中断会截断。红线表示疑似干扰，不代表一定分心。
+            </p>
+            <p>
+              目标切换只计识别到的目标变化，窗口切换保留原始操作。
+              <span id="switch-estimate"></span>
+              切换曲线在全天统计近 4 分钟，30 分钟内看近 30 秒，90 秒内看近 5 秒。选择图例后，浅灰线保留整体作为对照。
+            </p>
+            <p>
+              总览中的色带显示工作跨度，展开后可查逐条记录。极短片段在全天视图按像素合并。总览和按应用视图中的 AI
+              回合按时间重叠分行，空心三角为结束未知。点一个回合，查看提交前后和结束后的前台活动。按应用展开时，标签旁的时间为可见范围内的前台累计。s
+              为秒，m 为分钟。最近 30 分钟以最后一条前台记录为终点。
+            </p>
+          </dialog>
+        </div>
+        <div class="key" id="goal-key" hidden></div>
+      </section>
+
+    <div class="grid analysis" id="analysis">
       <section class="ferry-card" aria-labelledby="flow-heading">
         <header>
           <span class="ferry-title">夜渡</span>
-          <h2 id="flow-heading">从哪些应用切到了干扰应用</h2>
+          <h2 id="flow-heading">干扰流向</h2>
           <span class="ferry-caption" id="ferry-caption"></span>
           <span id="flow-total"></span>
         </header>
@@ -123,127 +553,7 @@
         <dl id="trend-summary" class="trend-summary" aria-label="7 日汇总"></dl>
       </section>
     </div>
-
-    <section class="card spectrum-card" aria-label="全天工作轨迹">
-      <div id="timeline" tabindex="-1">
-        <header>
-        <div class="track-brand group"><svg viewBox="0 0 36 36" aria-hidden="true"><g stroke-width="3" stroke-linecap="round"><path stroke="#156fa2" d="M3 19V23 M9 11V28 M15 5V24"/><path stroke="#129b92" d="M21 13V31 M27 9V25 M33 15V19"/></g></svg><h1>全天工作轨迹</h1><time id="track-date"></time></div>
-        <nav><button id="peak"><svg viewBox="0 0 20 20"><path d="M1 11h4l2-7 4 13 3-10 1.5 4H19"/></svg>切换最密</button><button id="parallel"><svg viewBox="0 0 20 20"><path d="M2 5h10m-6 5h12M3 15h12"/><circle cx="14" cy="5" r="1.5"/><circle cx="4" cy="10" r="1.5"/><circle cx="16.5" cy="15" r="1.5"/></svg>AI 并行</button><button id="latest"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="M10 5v5l3 2"/></svg>最近 30 分钟</button></nav>
-        </header>
-        <article>
-        <div class="section">
-         <div class="numbers group"><div id="objective-summary" hidden><strong id="objective-name"></strong><span id="objective-share"></span><small id="objective-time"></small><button id="subtasks-toggle" type="button" aria-expanded="false" aria-controls="subtasks" hidden>查看构成</button></div><div class="num"><span id="switches">0</span><small>次窗口切换</small></div><div class="num aiNum"><span id="aiCount">0</span><small>个 AI 回合</small></div></div>
-         <div id="trail"></div><div class="controls group"><span id="range"></span><div class="scale" role="group" aria-label="时间范围"><button data-size="0">全天</button><button data-size="3600">1 小时</button><button data-size="900">15 分钟</button><button data-size="240">4 分钟</button></div></div>
-        </div>
-        <div id="subtasks" hidden>
-          <table aria-label="所选时段的目标构成">
-            <thead><tr><th>子任务</th><th>前台窗口</th><th>归组依据</th><th>实际投入</th></tr></thead>
-            <tbody id="subtask-list"></tbody>
-          </table>
-          <p id="subtask-unconfirmed" hidden></p>
-        </div>
-        <div class="track-empty" id="track-empty" hidden>当天暂无活跃时段</div>
-        <div id="stage"><canvas id="plot" tabindex="0" aria-label="工作轨迹。拖选查看时段内的主要目标和投入占比，点击色带展开。方向键逐条查看，Esc 返回。"></canvas><div id="tip" role="tooltip"></div></div>
-        <div class="row"><div class="legend"><button data-cat="work"><i class="work-multi-swatch"></i>工作</button><button data-cat="distraction"><i style="background:#ed755b"></i>疑似干扰</button><button data-cat="other"><i style="background:#99a9b2"></i>其他</button>
-        <span class="symbols"><b>▲</b> 提交　 <b>●</b> 完成　 <b>◆</b> 阻塞</span></div>
-        <div class="group track-tools"><div id="timeline-mode" role="group" aria-label="轨迹指标"><button type="button" data-mode="focus">目标集中度</button><button type="button" data-mode="goals">目标切换</button><button type="button" data-mode="windows">窗口切换</button></div><button id="spread"><svg viewBox="0 0 18 18"><path d="M2 4h8m-4 5h10M2 14h5m4 0h5"/></svg><span>按应用展开</span></button></div></div>
-        <div class="read">
-        <div class="col first"><div id="clock"></div><div id="density" class="sub"></div></div>
-        <div class="col middle"><div id="task"></div><div id="record" class="sub"></div></div>
-        <div class="col last"><div id="aiTitle"></div><div id="agent" class="sub"></div></div>
-        <div class="group step"><button id="prev" aria-label="上条前台记录"><svg viewBox="0 0 18 18"><path d="m11 3-6 6 6 6"/></svg></button><button id="next" aria-label="下条前台记录"><svg viewBox="0 0 18 18"><path d="m7 3 6 6-6 6"/></svg></button></div>
-        </div></article>
-        <footer><div class="hints"><button id="track-pick" aria-expanded="false" type="button">查看阶段</button><button id="track-note" aria-expanded="false" type="button">线下标记</button><span>拖选时段查看投入 · 点色带展开</span><span>点图例或应用名聚焦</span><span><kbd>Esc</kbd> 逐级返回</span></div><button id="info">数据说明 <svg viewBox="0 0 18 18"><circle cx="9" cy="9" r="7"/><path d="M9 8v4M9 5.3v.4"/></svg></button></footer>
-
-        <dialog id="help"><button id="close">关闭</button><h2>数据说明</h2>
-        <p>目标集中度按最近 4 分钟内，投入最多的单一目标占有效前台时间的比例绘制。高处表示工作集中在同一目标。采样不足 2 分钟或记录中断时留白。上方汇总按所选时段计算，点图例可看指定目标、应用或类别的占比。</p>
-        <p>点「查看构成」核对所选时段内的子任务和窗口。T3 会话改名后沿用原身份。分叉还要有共同文件或配套文档等证据才归入同一目标。仅凭同名 README、同一工作区或频繁往返不会合并。</p>
-        <p>同一目标的子任务可以跨应用连续计时。15 秒内返回可接续，每段累计最多容许 60 秒短暂离开。仅累计该目标的实际前台时间，满 20 分钟计入深度专注。离席、线下标记和人工拆分会截断。红线表示疑似干扰，不代表一定分心。</p>
-        <p>目标切换只计识别到的目标变化，窗口切换保留原始操作。<span id="switch-estimate"></span>切换曲线在全天统计近 4 分钟，30 分钟内看近 30 秒，90 秒内看近 5 秒。选择图例后，浅灰线保留整体作为对照。</p>
-        <p>色带显示工作跨度，展开后可查逐条记录。极短片段在全天视图按像素合并。AI 回合按时间重叠分行，空心三角为结束未知。点一个回合，查看提交前后和结束后的前台活动。按应用展开时，标签旁的时间为可见范围内的前台累计。s 为秒，m 为分钟。最近 30 分钟以最后一条前台记录为终点。</p>
-        </dialog>
-      </div>
-      <div class="key" id="goal-key" hidden></div>
-      <div id="segment-popover" class="popover" hidden></div>
-      <div id="annotations" class="annotations" aria-label="线下标记" hidden></div>
-      <details id="event-panel" class="event-drawer" hidden aria-label="阶段明细">
-        <summary>查看工作阶段明细 <span id="event-count" class="card-meta"></span></summary>
-        <div class="event-head"><span>按实际前台时间累计，斜纹部分另计</span>
-          <label><input id="brief-events" type="checkbox"> 包含不足 10 秒的片段</label>
-        </div>
-        <div id="event-list"></div>
-      </details>
-    </section>
-
-    <div class="grid details">
-      <section class="card session-card">
-        <div class="card-head">
-          <h2>专注任务与多 AI 会话雷达</h2>
-          <span class="card-meta" id="session-total"></span>
-        </div>
-        <div id="session-filters" class="session-filters" role="group" aria-label="筛选专注任务与 AI 会话" hidden></div>
-        <div class="table-scroll" id="session-table" tabindex="0" role="region" aria-label="专注任务与 AI 会话明细">
-          <table>
-            <thead id="session-thead"><tr><th scope="col">宿主</th><th scope="col">项目 / 任务</th><th scope="col">活跃时长</th><th scope="col">访问段</th><th scope="col">状态 / 驻留</th></tr></thead>
-            <tbody id="sessions"></tbody>
-          </table>
-        </div>
-        <footer class="session-footer" id="session-footer" hidden><button id="session-toggle" type="button" aria-controls="session-table" aria-expanded="false"></button></footer>
-      </section>
-      <section class="card rhythm">
-        <div class="card-head">
-          <h2>24 小时节律热力矩阵</h2>
-          <div class="key"><span><i class="dot focus"></i>专注</span><span><i class="dot amber"></i>目标闪切</span><span class="oom-key">⚠ 过载</span></div>
-        </div>
-        <div id="hourly"></div>
-        <div class="shield-panel" id="shield"></div>
-        <div class="card-head lag-head"><h2>Agent 返回延迟归因</h2><span class="card-meta" id="lag-count"></span></div>
-        <div id="lag" tabindex="0" role="region" aria-label="Agent 返回延迟明细"></div>
-      </section>
     </div>
-    <details id="task-details" class="card task-flow">
-      <summary id="task-toggle">排查任务判别 · 原始路径与历史修正</summary>
-      <p id="task-summary"></p>
-      <p id="task-longest"></p>
-      <div class="task-toolbar">
-        <label>查看路径 <select id="task-filter" aria-label="查看路径">
-          <option value="paths">往返与连续操作</option><option value="return">返回原窗口</option>
-          <option value="chain">连续操作</option><option value="pair">相邻两步</option>
-          <option value="all">全部</option><option value="review">疑似关联与未知</option>
-          <option value="same">同一任务</option><option value="different">不同任务</option>
-          <option value="interrupted">疑似干扰</option><option value="manual">手动修正</option>
-        </select></label>
-        <label><input id="task-edit" type="checkbox"> 修正这一天的判别</label>
-        <span>修正只影响选中记录，不会改变软件规则。</span>
-      </div>
-      <div id="task-routes" tabindex="-1"></div>
-      <button id="task-more" type="button" class="rule-btn" hidden>查看更多</button>
-      <div id="task-message" role="status"></div>
-    </details>
-
-    <section class="card day-review" aria-labelledby="review-heading">
-      <div class="card-head">
-        <h2 id="review-heading">当日复盘</h2>
-        <span class="card-meta" id="review-coverage"></span>
-      </div>
-      <p id="review-lead" aria-live="polite">正在整理工作主题和切换记录…</p>
-      <p id="review-baseline"></p>
-      <div class="review-columns" id="review-columns" hidden>
-        <section>
-          <h3>主要工作线索</h3>
-          <ol id="review-topics"></ol>
-          <p id="review-unknown"></p>
-        </section>
-        <section>
-          <h3>反复出现的行为</h3>
-          <dl id="review-patterns"></dl>
-        </section>
-      </div>
-      <section id="review-advice" hidden>
-        <h3>下次可以试试</h3>
-        <ul id="review-actions"></ul>
-      </section>
-    </section>
   </main>
   <div class="tooltip" id="tooltip" role="tooltip" aria-hidden="true"></div>
 </body>

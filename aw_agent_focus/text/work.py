@@ -73,7 +73,7 @@ def prepare(session, steps, barriers):
     return steps
 
 
-def correlate(session, rows, steps, barriers, protected, links, changes):
+def correlate(session, rows, steps, barriers, links, changes):
     index = {w.start: i for i, w in enumerate(steps)}
     windows = {
         i: steps[index[r["start"]]] for i, r in enumerate(rows) if r["start"] in index
@@ -81,9 +81,7 @@ def correlate(session, rows, steps, barriers, protected, links, changes):
     valid = {
         i
         for i, w in windows.items()
-        if rows[i]["via"] != "人工纠正"
-        and w.start not in protected
-        and not w.aux
+        if not w.aux
         and not w.distraction
         and not CHAT.search(w.app)
         and not CHAT.search(w.title)
@@ -274,12 +272,7 @@ def correlate(session, rows, steps, barriers, protected, links, changes):
                 assign(i, task, "文本推断 · 资料往返")
 
     for i in sorted(changed | {i + 1 for i in changed}):
-        if (
-            i == 0
-            or i not in windows
-            or i - 1 not in windows
-            or rows[i]["start"] in protected
-        ):
+        if i == 0 or i not in windows or i - 1 not in windows:
             continue
         n = index[rows[i]["start"]]
         prev, cur = rows[i - 1 : i + 1]

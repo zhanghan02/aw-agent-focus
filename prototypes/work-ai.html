@@ -1,0 +1,677 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>工作主线与 AI 协作 · AW Agent Focus 交互原型</title>
+<style>
+:root {
+  --paper:var(--background,#fff);
+  --ink:var(--foreground,#142c44);
+  --quiet:color-mix(in srgb,var(--ink) 68%,var(--paper));
+  --soft:color-mix(in srgb,var(--ink) 55%,var(--paper));
+  --rule:color-mix(in srgb,var(--ink) 13%,var(--paper));
+  --line:color-mix(in srgb,var(--ink) 8%,var(--paper));
+  --tint:color-mix(in srgb,var(--ink) 4.5%,var(--paper));
+  --sea:color-mix(in srgb,#008777 86%,var(--ink));
+  --navy:color-mix(in srgb,#193959 85%,var(--ink));
+  --radius-ui:var(--radius,11px);
+  --goal:clamp(195px,16vw,247px);
+  --numbers:clamp(204px,16vw,252px);
+  --rail:74px;
+  --axis:34px;
+  --gutter:15px;
+}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.5 "Segoe UI Variable","Segoe UI","Microsoft YaHei UI","PingFang SC",var(--font-sans,sans-serif);font-variant-numeric:tabular-nums}
+main{margin:auto;max-width:1620px;min-width:0}
+html.local{color-scheme:light}
+.local body{margin:clamp(12px,3vw,48px) auto;max-width:min(94%,1620px)}
+h1,p{margin:0}
+button{color:inherit;border:0;cursor:pointer;font:inherit;padding:0;background:transparent;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap;touch-action:manipulation}
+button:not(:disabled):hover{background:var(--tint);color:var(--ink)}
+button:focus-visible,#graph:focus-visible{outline:2px solid var(--ring,#287dda);outline-offset:2px}
+button:active:not(:disabled){transform:translateY(1px)}
+button:disabled{opacity:.36;cursor:default}
+svg{display:block;flex-shrink:0}
+.ico{width:17px;height:17px;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
+[hidden]{display:none!important}
+.flex,.headline,header,.tools,.keys,.playback,.scope,.stepper,.now,.round-head,.flow,.summary,.agentNames{display:flex;align-items:center}
+header,.tools,.round-head{justify-content:space-between;gap:12px}
+header{padding-block:5px 2px}
+.headline{gap:9px;min-width:0}
+.mark{width:28px;height:28px}
+h1{font-size:21px;line-height:1.3;letter-spacing:.012em;font-weight:700;white-space:nowrap}
+.date{font-size:13px;color:var(--quiet);padding-left:13px;margin-left:5px;border-left:1px solid var(--rule);white-space:nowrap}
+.demo{color:var(--quiet);font-size:11.5px;background:var(--tint);border-radius:5px;padding:3px 7px;white-space:nowrap}
+.scope{background:var(--tint);border:1px solid var(--line);padding:2px;gap:2px;border-radius:9px}
+.scope button{height:29px;padding-inline:15px;color:var(--quiet);font-size:13px}
+.scope button[aria-pressed=true]{background:var(--paper);box-shadow:0 1px 4px #07214420,inset 0 0 0 1px var(--line);color:var(--ink);font-weight:650;border-radius:6px}
+.tools{padding:16px 0 11px}
+.keys{gap:19px;color:var(--quiet);font-size:12.5px}
+.keys span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.swatch{height:11px;width:24px;border-radius:3px;display:inline-block;background:#3475e0}
+.hatch{background:repeating-linear-gradient(-52deg,#3775dc14 0 3px,#3775dca1 3px 4.5px);border:1px solid #3775dcaa}
+.end{width:9px;height:9px;border-radius:50%;display:inline-block;background:#3775dc;outline:1px solid #3775dc;outline-offset:1px;margin:0 2px}
+.bend{width:23px;height:15px;stroke:var(--soft);stroke-width:1.45;fill:none}
+#overlap{color:var(--sea);font-size:13px;font-weight:600;padding:5px 8px;gap:6px}
+#overlap:hover{background:color-mix(in srgb,var(--sea) 8%,transparent);color:var(--sea)}
+#overlap .ico{width:16px}
+.board{position:relative;isolation:isolate;border-block:1px solid var(--rule)}
+.grid{display:grid;grid-template-columns:var(--goal) minmax(0,1fr) var(--numbers);align-items:center}
+.head{height:var(--axis);font-size:12px;color:var(--quiet);font-weight:500;background:var(--tint)}
+.head>span{padding-left:6px}
+.metrics{display:grid;grid-template-columns:1fr 1fr .83fr;align-items:baseline;text-align:right;margin-left:10px;padding-right:8px;gap:7px}
+.metrics b{font-size:16px;letter-spacing:-.025em;font-weight:610}
+.metrics i{font-size:11px;font-weight:400;color:var(--quiet);font-style:normal;margin-left:3px}
+.metrics span{white-space:nowrap}
+.metrics .minor b{font-size:14px;font-weight:530;color:var(--quiet)}
+.compact{display:none}
+.goal{height:var(--rail);border-top:1px solid var(--line);background:transparent}
+.goal.chosen{background:color-mix(in srgb,var(--c) 4%,transparent)}
+.goalname{height:calc(var(--rail) - 9px);gap:12px;min-width:0;padding:4px 6px;justify-content:flex-start;text-align:left;line-height:1.45}
+.goalname:hover{background:color-mix(in srgb,var(--c) 9%,transparent)!important}
+.glyph{flex-shrink:0;display:inline-grid;place-items:center;width:34px;height:34px;border-radius:10px;background:color-mix(in srgb,var(--c) 10%,var(--paper));color:var(--c)}
+.glyph .ico{width:20px;height:20px}
+.label{display:block;min-width:0}
+.label strong,.label small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.label strong{font-size:14px;font-weight:630;line-height:1.55}
+.label small{color:var(--quiet);font-size:12px;margin-top:2px}
+.short,.mobileInfo{display:none}
+#graph{position:absolute;top:0;left:var(--goal);right:var(--numbers);bottom:0;cursor:crosshair;user-select:none;touch-action:pan-y;outline-offset:1px;z-index:2}
+#graph>svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+#graph text{font-variant-numeric:tabular-nums}
+#drawing [data-id]{cursor:pointer}
+#drawing [data-id]:hover .aiBar{stroke-width:2}
+#drawing [data-human]:hover{filter:brightness(.92)}
+#cursor{pointer-events:none}
+#tip{position:absolute;z-index:10;pointer-events:none;padding:8px 12px;color:#f6fbff;background:#132c43f5;font-size:12px;line-height:1.75;border-radius:9px;max-width:min(290px,95%);box-shadow:0 5px 20px #132c431c}
+#tip b{font-size:13px;display:block}
+#tip span{color:#d7e6f4}
+.playback{gap:15px;padding:13px 4px;min-height:63px;line-height:1.45}
+.player{display:flex;align-items:center;gap:3px}
+.player button,.stepper button{width:30px;height:30px;color:var(--quiet)}
+#play{width:34px;height:34px;border-radius:50%;background:var(--navy);color:white;box-shadow:0 2px 5px #1f3b601a}
+#play:hover{background:#255b8e;color:white}
+#play .ico{fill:currentColor;width:16px;height:16px}
+#clock{font:650 20px/1.1 "Segoe UI Variable","Segoe UI",sans-serif;letter-spacing:-.025em;white-space:nowrap;font-variant-numeric:tabular-nums}
+.now{flex:1;min-width:0;gap:10px;border-left:1px solid var(--rule);padding-inline-start:16px;font-size:13px;container-type:inline-size}
+.now b{font-weight:610}
+#doing,#concurrent{display:flex;align-items:center;gap:7px;white-space:nowrap}
+#concurrent{margin-left:auto;justify-content:flex-end;font-size:12.5px}
+#concurrent button{padding:3px 6px;display:inline-flex;gap:5px}
+.dim{color:var(--quiet);font-weight:400}
+.itemdot{display:inline-block;width:9px;height:9px;border-radius:3px;flex:none;background:var(--c)}
+.stack{display:flex;align-items:center;padding-left:3px}
+.stack i{width:12px;height:12px;border-radius:50%;box-shadow:0 0 0 2px var(--paper);margin-left:-3px;background:var(--c)}
+#concurrent .stack{display:none}
+.detail{padding:16px 19px 15px;background:color-mix(in srgb,var(--c) 4%,var(--paper));border-radius:var(--radius-ui);border:1px solid color-mix(in srgb,var(--c) 18%,var(--paper))}
+.round-head{gap:12px}
+.summary{gap:9px;min-width:0;flex-wrap:wrap}
+.summary strong{font-size:15px;font-weight:650}
+.summary .glyph{width:28px;height:28px;border-radius:8px}
+.summary .glyph .ico{width:17px;height:17px}
+#action{font-size:13px;color:var(--quiet)}
+.stepper{gap:6px;white-space:nowrap;font-size:12px;flex-shrink:0;color:var(--quiet)}
+.stepper button{width:26px;height:26px;background:var(--paper);border:1px solid var(--rule)}
+.stepper .ico{width:15px;height:15px}
+#count{min-width:73px;text-align:center}
+#note{margin-top:6px;font-size:13px;color:var(--quiet);line-height:1.7}
+#note b{color:var(--ink);font-weight:640}
+.flow{margin-top:10px;justify-content:space-between;align-items:stretch;position:relative;gap:0}
+.step{position:relative;flex:1;flex-direction:column;line-height:1.3;gap:6px;font-size:13px;isolation:isolate;min-width:0;padding:5px 0;color:var(--ink)}
+.step time{font-weight:600;font-size:12px;color:var(--quiet)}
+.step:after,.step:before{content:"";height:2px;background:color-mix(in srgb,var(--c) 34%,var(--paper));position:absolute;top:31px;z-index:-1;width:50%;left:0}
+.step:after{left:50%}
+.step:first-child:before,.step:last-child:after{content:none}
+.step.wait:after,.step.back:before{background:repeating-linear-gradient(90deg,var(--soft) 0 3px,transparent 3px 7px);height:1px;top:32px}
+.step .node{background:var(--point);box-shadow:0 0 0 2.5px var(--paper);width:11px;height:11px;border-radius:50%;flex:none}
+.step.hollow .node,.step.back .node{background:var(--paper);border:2px solid var(--point)}
+.step.current .node{outline:1.7px solid var(--point);outline-offset:2px}
+.step.current{font-weight:640}
+.step .stepname{overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.step:hover{background:color-mix(in srgb,var(--c) 8%,transparent)!important}
+footer{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px;color:var(--quiet);padding:12px 1px 5px}
+footer span{display:flex;align-items:center;gap:6px}
+footer .ico{width:15px;height:15px}
+footer button{color:var(--sea);padding:3px 6px}
+@media(max-width:1100px){
+  :root{--goal:182px;--numbers:168px;--rail:67px;--gutter:13px}
+  .metrics{margin-left:6px;gap:4px;padding-right:5px}
+  .metrics i{font-size:10.5px;margin-left:2px}
+  .metrics b{font-size:15px}
+  .goalname{gap:8px}
+  .glyph{width:28px;height:28px;border-radius:8px}
+  .glyph .ico{width:17px;height:17px}
+}
+@container (max-width:595px){
+  #concurrent button{font-size:12px;padding-inline:4px}
+  #concurrent.four .agentNames{display:none}
+  #concurrent.four .stack{display:flex}
+}
+@container (max-width:470px){
+  #concurrent .agentNames{display:none}
+  #concurrent .stack{display:flex}
+}
+@media(max-width:900px){
+  :root{--goal:160px;--numbers:77px;--rail:63px;--axis:32px;--gutter:13px}
+  h1{font-size:18px}
+  .mark{width:24px;height:24px}
+  .headline{gap:7px}
+  .date{font-size:12px;margin-left:1px;padding-left:9px}
+  .scope button{padding-inline:11px;height:27px;font-size:12px}
+  .tools{padding:10px 0}
+  .keys{font-size:12px;gap:14px}
+  .goalname{gap:7px;padding-left:3px}
+  .label strong{font-size:13px}
+  .label small{font-size:11px}
+  .metrics{display:flex;flex-direction:column;align-items:flex-end;font-size:11.5px;line-height:1.4;gap:1px}
+  .metrics .longest,.fullhead{display:none}
+  .compact{display:block}
+  .metrics .minor b,.metrics .minor i{font-size:11px}
+  .playback{gap:11px;padding:11px 0;min-height:55px}
+  .now{font-size:12.5px;padding-inline-start:11px;gap:6px}
+  .detail{padding:14px 13px 12px}
+  .step{font-size:12px}
+  .summary{gap:7px}
+  .summary strong{font-size:14px}
+  .stepper{gap:4px}
+  #action,#note{font-size:12.5px}
+}
+@media(max-width:680px){
+  :root{--goal:133px;--numbers:64px;--gutter:10px;--rail:58px}
+  .date{display:none}
+  h1{font-size:16px}
+  .mark{width:21px}
+  .headline{gap:5px}
+  .keys{gap:10px;font-size:11px}
+  .swatch{width:18px;height:9px}
+  .keys span{gap:4px}
+  .goalname .glyph{width:22px;height:25px;border-radius:6px}
+  .goalname .ico{width:15px;height:15px}
+  .goalname{gap:5px;padding-left:0}
+  .label strong{font-size:12px}
+  .label small{font-size:10.5px}
+  .scope button{padding-inline:7px}
+  .summary .glyph{display:none}
+  .stepper button{width:24px}
+  #count{min-width:60px}
+  .summary{gap:3px 7px}
+  #action{font-size:11.5px}
+  .player button{width:23px}
+  #play{width:30px;height:30px}
+  #clock{font-size:17px}
+  #doing .prefix{display:none}
+  .playback{gap:7px}
+  .now{padding-inline-start:7px}
+  #concurrent{font-size:11.5px;gap:5px}
+  .step{font-size:11px}
+  footer{font-size:11px}
+}
+@media(max-width:540px){
+  :root{--goal:98px;--numbers:4px;--rail:56px;--axis:29px;--gutter:10px}
+  header{flex-wrap:wrap;gap:11px 5px}
+  .headline{width:100%}
+  .date{display:inline-flex;margin-left:auto;border:0;font-size:11px}
+  .demo{font-size:10px;padding:2px 5px}
+  .scope button{font-size:12px;height:26px;padding-inline:11px}
+  .tools{padding:9px 0;gap:5px}
+  #overlap{font-size:12px;padding:5px 4px;position:absolute;right:0;top:44px}
+  main{position:relative}
+  .keys{justify-content:space-between;gap:4px;width:100%}
+  .keys span{font-size:10.5px}
+  .metrics,.label small,.goalname .glyph,.wide{display:none}
+  .short,.mobileInfo{display:block}
+  .mobileInfo{font-size:10.5px;color:var(--quiet);margin-top:3px}
+  .goalname{border-left:3px solid var(--c);padding-left:6px;height:36px;border-radius:0}
+  .head{font-size:11px}
+  .player{gap:1px}
+  #clock{font-size:15px}
+  .now{gap:3px 10px;line-height:1.4;flex-wrap:wrap}
+  #doing,#concurrent{font-size:11.5px}
+  #concurrent{margin:0}
+  #concurrent .stack i{height:9px;width:9px}
+  .detail{padding:12px 10px}
+  .summary strong{font-size:13px}
+  .summary{flex-direction:column;align-items:flex-start;gap:1px}
+  .round-head{gap:6px}
+  #note{font-size:12px}
+  .stepper{font-size:11px;gap:2px}
+  .stepper button{width:25px}
+  .flow{display:grid;grid-template-columns:1fr 1fr;grid-auto-flow:column;gap:0 10px;margin-top:8px}
+  .step{flex-direction:row;justify-content:flex-start;padding:6px 1px;gap:6px;font-size:11.5px}
+  .step .node{order:-1;width:8px;height:8px;margin-left:3px}
+  .step time{font-size:11px}
+  .step:before,.step:after{display:none}
+  footer{align-items:flex-start;gap:4px}
+  footer .ico{display:none}
+  footer button{padding:0 1px}
+}
+@media(max-width:360px){.date,.mark{display:none}.headline .demo{margin-left:auto}.step{gap:4px}.flow{gap:0 4px}.stepper{gap:0}.stepper button{width:22px}.keys span:last-child{display:none}}
+@media(prefers-reduced-motion:no-preference){button{transition:background-color .14s,color .14s}.goal{transition:background-color .16s}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="headline">
+    <svg viewBox="0 0 28 28" class="mark" aria-hidden="true"><g fill="none" stroke-linecap="round"><path d="M3 6h9M16 22h9" stroke="#3071db" stroke-width="4.2"/><path d="M3 14h5m12 0h5" stroke="#02967f" stroke-width="4.2"/><path d="M12 6c5 0-1 16 5 16" stroke="#3071db" stroke-width="2.5"/></g></svg>
+    <h1>工作主线与 AI 协作</h1>
+    <span class="date">12 月 29 日</span><span class="demo">模拟数据</span>
+  </div>
+  <div class="scope" role="group" aria-label="时间范围"><button data-range="480" aria-pressed="true">全天</button><button data-range="60" aria-pressed="false">1 小时</button><button data-range="15" aria-pressed="false">15 分钟</button></div>
+</header>
+<div class="tools">
+  <div class="keys">
+    <span><i class="swatch"></i>我在操作</span>
+    <span><i class="swatch hatch"></i>AI 执行</span>
+    <span><i class="end"></i>AI 回复</span>
+    <span><svg class="bend" viewBox="0 0 23 15" aria-hidden="true"><path d="M0 2H5C14 2 8 13 18 13H23"/></svg>切换目标</span>
+  </div>
+  <button id="overlap" title="依次定位多个 AI 同时执行的时段"><svg viewBox="0 0 24 24" class="ico"><path d="M3 5h11M10 12h11M3 19h11M18 5h3M3 12h3M18 19h3" stroke-width="2.4"/></svg>定位 AI 并行</button>
+</div>
+<section class="board" aria-label="五个工作目标共用一条时间轴">
+  <div class="grid head"><span>工作目标</span><div></div><div class="metrics"><span class="fullhead">我的投入</span><span class="fullhead">最长连续</span><span class="fullhead">AI 回合</span><span class="compact">投入 / AI</span></div></div>
+  <div id="rows"></div>
+  <div id="graph" role="slider" tabindex="0" aria-label="查看任一时刻的操作和 AI 执行情况" aria-valuemin="0" aria-valuemax="480" aria-valuenow="308">
+    <svg id="drawing" aria-hidden="true"></svg><svg id="cursor" aria-hidden="true"></svg>
+  </div>
+  <div id="tip" hidden></div>
+</section>
+<div class="playback">
+  <div class="player">
+    <button id="prev" aria-label="上一处操作或 AI 事件" title="上一处操作或 AI 事件"></button>
+    <button id="play" title="从此处播放" aria-label="从此处播放"></button>
+    <button id="next" aria-label="下一处操作或 AI 事件" title="下一处操作或 AI 事件"></button>
+  </div>
+  <time id="clock">14:08</time>
+  <div class="now"><div id="doing"></div><div id="concurrent"></div></div>
+</div>
+<section id="detail" class="detail" aria-label="所选 AI 回合的前后台活动">
+  <div class="round-head">
+    <div class="summary"><span class="glyph" id="glyph"></span><strong id="title"></strong><span id="action"></span></div>
+    <div class="stepper">
+      <button id="back" title="该目标的上一回合" aria-label="该目标的上一回合"></button><span id="count"></span>
+      <button id="forward" title="该目标的下一回合" aria-label="该目标的下一回合"></button>
+    </div>
+  </div>
+  <p id="note" aria-live="polite"></p>
+  <div class="flow" id="events"></div>
+</section>
+<footer><span><svg class="ico" viewBox="0 0 24 24"><path d="M4 3l16 9-7 1-3 7z"/></svg>点时间轴看当时的工作，点斜纹看一次 AI 协作</span><button id="reset">恢复初始视图</button></footer>
+</main>
+<script>
+'use strict';
+if(location.protocol==='file:') document.documentElement.classList.add('local');
+const $=id=>document.getElementById(id);
+const paths={
+ target:'<circle cx="12" cy="12" r="7.8"/><circle cx="12" cy="12" r="3"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4"/>',
+ book:'<path d="M12 6c-3-2.4-6.4-2.7-10-1v14c3.6-1.7 7-1.4 10 1 3-2.4 6.4-2.7 10-1V5c-3.6-1.7-7-1.4-10 1Zm0 0v14"/>',
+ box:'<path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10m-4-17 9 5"/>',
+ layout:'<rect x="2.5" y="3.5" width="19" height="17" rx="2.5"/><path d="M3 9h18M9 9v11"/>',
+ layers:'<path d="m12 2 10 5.5L12 13 2 7.5zM2 12l10 5.5L22 12M2 16.5 12 22l10-5.5"/>',
+ left:'<path d="m14.5 6-6 6 6 6"/>',right:'<path d="m9.5 6 6 6-6 6"/>',
+ prev:'<path d="M5 5v14M18 5 8 12l10 7Z" fill="currentColor"/>',
+ next:'<path d="M19 5v14M6 5l10 7-10 7Z" fill="currentColor"/>',
+ play:'<path d="M6 4.2q0-1.4 1.3-.6l12 7.5q1.5.9 0 1.8l-12 7.5q-1.3.8-1.3-.6z"/>',
+ pause:'<path d="M6 4h3.5v16H6zM14.5 4H18v16h-3.5z"/>'
+};
+const icon=k=>'<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">'+paths[k]+'</svg>';
+for(const id of ['prev','play','next']) $(id).innerHTML=icon(id);
+$('back').innerHTML=icon('left');$('forward').innerHTML=icon('right');
+
+// All records are illustrative, in minutes from 09:00. Only the human lane is exclusive.
+const goals=[
+ ['实机纸筒定位','纸筒定位','reBot-B601-RS','target','#3273df','Codex'],
+ ['知识库跨设备接续','跨设备接续','个人知识系统','book','#039a83','Claude Code'],
+ ['核心任务进度','核心任务','Agent Harness','box','#8159d9','Codex'],
+ ['前端设计对照','前端对照','AW Agent Focus','layout','#df8225','T3 Code'],
+ ['具身智能调研','具身智能','L2 交互机制','layers','#d45682','Claude Code']
+].map(([name,short,project,icon,color,agent],i)=>({name,short,project,icon,color,agent,i}));
+const work=[
+ [0,15,0],[15,31,1],[31,43,2],[43,52,0],[52,59,1],[59,65,4],[65,83,3],
+ [83,94,2],[94,104,1],[104,118,3],[118,129,4],[129,137,2],[137,150,0],
+ [150,161,1],[161,173,3],[173,187,4],
+ [228,241,2],[241,252,3],[252,268,0],[268,274,1],[274,285,0],
+ [285,298,1],[298,298.2,0],[298.2,304,1],[304,317,2],[317,326,3],[326,341,0],
+ [341,356,4],[356,363,1],[363,375,2],[375,390,0],[390,403,1],[403,414,3],
+ [414,421,2],[421,433,4],[433,447,3],[447,458,1],[458,470,0],[470,480,2]
+].map(([s,e,g],i)=>({s,e,g,i}));
+const rounds=[
+ [[15,40,'识别纸筒轮廓'],[52,86,'检查定位偏移'],[150,177,'对比定位结果'],[283,320,'校验相机标定参数'],[341,373,'复核中心坐标'],[390,425,'汇总实机测试']],
+ [[31,50,'梳理同步目录'],[59,90,'对齐工作台状态'],[104,146,'核对版本差异'],[161,182,'检查同步记录'],[274,282,'比对两端文件'],[304,331,'核对接续清单'],[363,384,'校验同步结果'],[403,438,'整理接续说明']],
+ [[43,76,'整理任务依赖'],[94,124,'核对完成条件'],[137,160,'检查状态变化'],[241,260,'复查任务记录'],[317,352,'比对任务进度'],[375,401,'检查执行记录'],[421,459,'更新任务摘要']],
+ [[83,99,'调整图表层次'],[118,154,'对照布局方案'],[173,191,'检查样式差异'],[252,314,'比对时间轴布局'],[326,369,'核对窄屏显示'],[414,428,'检查交互状态']],
+ [[65,109,'整理调研材料'],[129,162,'提取交互案例'],[187,221,'对比感知方案'],[356,411,'整理反馈机制'],[433,464,'归纳交互差异']]
+].flatMap((items,g)=>items.map(([s,e,title],index)=>({s,e,g,title,index,id:g+'-'+index})));
+const byId=id=>rounds.find(r=>r.id===id);
+const perGoal=g=>rounds.filter(r=>r.g===g);
+const active=t=>rounds.filter(r=>r.s<=t&&t<r.e);
+const human=t=>work.find(w=>w.s<=t&&t<w.e);
+const atEnd=t=>Math.min(479.99999,t);
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+const pad=n=>String(n).padStart(2,'0');
+function stamp(t,precise=false){
+  const v=Math.floor(t*60+.000001)+32400;
+  return pad(Math.floor(v/3600))+':'+pad(Math.floor(v/60)%60)+(precise?':'+pad(v%60):'');
+}
+function duration(t){
+  const s=Math.round(t*60);
+  return s<=0?'0 分钟':(s>=60?Math.floor(s/60)+' 分钟':'')+(s%60?' '+(s%60)+' 秒':'');
+}
+const total=list=>list.reduce((n,x)=>n+x.e-x.s,0);
+const steps=[...new Set([0,480,...rounds.concat(work).flatMap(r=>[r.s,r.e])])].sort((a,b)=>a-b);
+let time=308,span=480,start=0,selected=byId('0-3'),timer=0,drag=null,dim={},currentStatus='';
+const end=()=>start+span;
+const visible=r=>r.s<end()&&r.e>start;
+function fit(t){
+  const unit=span===60?10:5;
+  start=clamp(Math.round((t-span/2)/unit)*unit,0,480-span);
+}
+const x=t=>dim.pad+(t-start)/span*dim.w;
+const y=g=>dim.axis+(g+.5)*dim.row;
+const peopleY=g=>y(g)-dim.sep;
+const agentY=g=>y(g)+dim.sep;
+const point=(g)=>'<i class="itemdot" style="--c:'+goals[g].color+'"></i>';
+function measure(){
+  const el=$('graph'),cs=getComputedStyle(document.documentElement);
+  const pad=parseFloat(cs.getPropertyValue('--gutter'));
+  const row=document.querySelector('.goal')?.getBoundingClientRect().height||parseFloat(cs.getPropertyValue('--rail'));
+  const factor=clamp((row-56)/18,0,1);
+  dim={width:el.clientWidth,w:Math.max(1,el.clientWidth-2*pad),pad,row,axis:document.querySelector('.head').offsetHeight,
+    h:el.clientHeight,sep:8+factor*2,th:12+factor*4,ah:9+factor*3};
+}
+function rows(){
+  $('rows').innerHTML=goals.map(g=>'<div class="goal grid" id="row'+g.i+'" style="--c:'+g.color+'">'+
+    '<button class="goalname" data-goal="'+g.i+'" aria-label="查看'+g.name+'的协作记录"><span class="glyph">'+icon(g.icon)+'</span>'+
+    '<span class="label"><strong><span class="wide">'+g.name+'</span><span class="short">'+g.short+'</span></strong><small>'+g.project+'</small>'+
+    '<span class="mobileInfo"></span></span></button><div></div><div class="metrics"></div></div>').join('');
+}
+function totals(){
+  goals.forEach(g=>{
+    const list=work.filter(w=>w.g===g.i&&visible(w)).map(w=>Math.min(end(),w.e)-Math.max(start,w.s));
+    const n=list.reduce((a,b)=>a+b,0), long=Math.max(0,...list), rn=perGoal(g.i).filter(visible).length, row=$('row'+g.i);
+    const value=v=>v===0?'–':v<1?'<b>'+Math.round(v*60)+'</b><i>秒</i>':'<b>'+Number(v.toFixed(1))+'</b><i>分</i>';
+    row.querySelector('.metrics').innerHTML='<span>'+value(n)+'</span><span class="minor longest">'+value(long)+'</span><span class="minor"><b>'+rn+'</b><i>回合</i></span>';
+    row.querySelector('.mobileInfo').textContent=(n>=1?Number(n.toFixed(1))+' 分':n>0?Math.round(n*60)+' 秒':'0 分')+' · '+rn+' 轮';
+    row.classList.toggle('chosen',selected.g===g.i);
+    row.querySelector('button').setAttribute('aria-pressed',String(selected.g===g.i));
+    row.querySelector('button').title=g.name+'，投入 '+duration(n)+'，最长连续 '+duration(long)+'，'+rn+' 个 AI 回合';
+  });
+}
+
+// The upper band of each row is foreground time, the lower one is wall time for an AI round.
+function draw(){
+  measure();totals();
+  const {w,width,h,axis,pad,sep,th,ah}=dim;
+  const plot=$('drawing');
+  const tick=span===480?(w>=350?60:120):span===60?(w>=380?10:15):(w>=565?1:w>=330?3:5);
+  const every=tick/(w>=450?4:2);
+  let defs='<clipPath id="area"><rect x="'+(pad-6)+'" y="'+axis+'" width="'+(w+12)+'" height="'+(h-axis)+'"/></clipPath>';
+  for(const g of goals){
+    defs+='<pattern id="p'+g.i+'" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(35)"><rect width="6" height="6" fill="'+g.color+'" fill-opacity=".13"/><path d="M1 0V6" stroke="'+g.color+'" stroke-opacity=".6" stroke-width="1.65"/></pattern>';
+  }
+  const lines=[],ticks=[],links=[],bars=[];
+  const font=w<350?10.5:11.5;
+  const line=(x1,y1,x2,y2,color,attr='')=>'<line x1="'+x1+'" y1="'+y1+'" x2="'+x2+'" y2="'+y2+'" stroke="'+color+'" '+attr+'/>';
+  // Give the shared scale one continuous grid, including across gaps in observation.
+  for(let i=0;i<=Math.round(span/every);i++){
+    const t=start+i*every,xx=x(t),major=!(i%Math.round(tick/every));
+    if(major){
+      lines.push(line(xx,axis,xx,h,'var(--rule)'));
+      const tx=clamp(xx,18,width-18);
+      ticks.push('<text data-tick="'+tx+'" x="'+tx+'" y="'+(axis/2+4)+'" fill="var(--quiet)" text-anchor="middle" font-size="'+font+'">'+stamp(t)+'</text>');
+    }else{
+      lines.push(line(xx,axis,xx,h,'var(--line)','stroke-dasharray="2 5"'));
+    }
+  }
+  for(const g of goals){
+    for(const yy of [peopleY(g.i),agentY(g.i)]) lines.push(line(pad,yy,pad+w,yy,'var(--line)','stroke-width=".8"'));
+  }
+  // Soft, continuous bends connect only directly adjacent foreground intervals.
+  for(const a of work.filter(visible)){
+    const b=work[a.i+1];
+    if(!b||Math.abs(a.e-b.s)>.0001||!visible(b)) continue;
+    const cx=x(a.e),y1=peopleY(a.g),y2=peopleY(b.g);
+    const d1=Math.min(13,Math.max(3,(cx-x(a.s))*.4)),d2=Math.min(13,Math.max(3,(x(b.e)-cx)*.4));
+    const id='mix'+a.i;
+    defs+='<linearGradient id="'+id+'" x1="0" x2="0" y1="'+(y2>y1?0:1)+'" y2="'+(y2>y1?1:0)+'"><stop stop-color="'+goals[a.g].color+'"/><stop offset="1" stop-color="'+goals[b.g].color+'"/></linearGradient>';
+    links.push('<path d="M'+(cx-d1)+' '+y1+' C'+(cx+6)+' '+y1+' '+(cx-6)+' '+y2+' '+(cx+d2)+' '+y2+'" stroke="url(#'+id+')" stroke-width="'+(w>700?1.6:1.25)+'" stroke-opacity=".44" fill="none"/>');
+  }
+  for(const a of work.filter(visible)){
+    const left=x(Math.max(start,a.s)),bw=Math.max(2.4,x(Math.min(end(),a.e))-left),yy=peopleY(a.g);
+    const title=goals[a.g].short;
+    bars.push('<g data-human="'+a.i+'"><rect x="'+left+'" y="'+(yy-th/2)+'" width="'+bw+'" height="'+th+'" rx="'+Math.min(bw/2,3.5)+'" fill="'+goals[a.g].color+'"/>'+
+      (bw>title.length*12+16?'<text data-from="'+left+'" data-to="'+(left+bw)+'" y="'+(yy+3.8)+'" font-size="11" text-anchor="middle" font-weight="600" fill="white">'+title+'</text>':'')+'</g>');
+  }
+  for(const r of rounds.filter(visible)){
+    const g=goals[r.g],yy=agentY(r.g),a=x(Math.max(r.s,start)),b=x(Math.min(r.e,end())),bw=b-a;
+    const chosen=selected===r;
+    const shape=' x="'+a+'" y="'+(yy-ah/2)+'" width="'+Math.max(bw,1.5)+'" height="'+ah+'" rx="2.4"';
+    const label=span<480&&bw>g.agent.length*6.5+18;
+    bars.push('<g data-id="'+r.id+'">'+
+      (chosen?'<rect x="'+(a-3)+'" y="'+(yy-ah/2-3)+'" width="'+(bw+6)+'" height="'+(ah+6)+'" rx="5.5" fill="var(--paper)" stroke="'+g.color+'" stroke-width="1.6"/>':'')+
+      '<rect '+shape+' fill="var(--paper)"/><rect class="aiBar" '+shape+' fill="url(#p'+r.g+')" stroke="'+g.color+'" stroke-opacity=".72" stroke-width=".85"/>'+
+      (label?'<text data-from="'+a+'" data-to="'+b+'" y="'+(yy+3.6)+'" font-size="10.5" font-weight="650" stroke="var(--paper)" stroke-width="3" paint-order="stroke" text-anchor="middle" fill="var(--ink)">'+g.agent+'</text>':'')+
+      (r.e<=end()?'<circle cx="'+b+'" cy="'+yy+'" r="'+(chosen?4.7:3.7)+'" fill="'+g.color+'" stroke="var(--paper)" stroke-width="1.5"/>':'')+
+      '<rect x="'+(a-1)+'" y="'+(yy-8)+'" width="'+(bw+5)+'" height="16" fill="transparent"/></g>');
+  }
+  plot.innerHTML='<defs>'+defs+'</defs>'+ticks.join('')+'<g clip-path="url(#area)">'+lines.join('')+links.join('')+bars.join('')+'</g>';
+  for(const label of plot.querySelectorAll('[data-from]'))label.dataset.len=label.getComputedTextLength();
+  renderTime();
+}
+function renderTime(){
+  const t=atEnd(time),px=x(time),fg=human(t),running=active(t),{h,width,axis}=dim;
+  const hub=clamp(px,25,width-25);
+  const notes=[];
+  $('drawing').querySelectorAll('[data-tick]').forEach(el=>el.setAttribute('visibility',Math.abs(Number(el.dataset.tick)-hub)<44?'hidden':'visible'));
+  for(const label of $('drawing').querySelectorAll('[data-from]')){
+    const a=+label.dataset.from,b=+label.dataset.to,room=(+label.dataset.len)/2+9;
+    let pos=(a+b)/2;
+    if(Math.abs(pos-px)<room)pos=px<pos?px+room:px-room;
+    label.setAttribute('x',pos);
+    label.setAttribute('visibility',pos-room+3<a||pos+room-3>b?'hidden':'visible');
+  }
+  const dot=(yy,color,r)=>'<circle cx="'+px+'" cy="'+yy+'" r="'+r+'" fill="'+color+'" stroke="var(--paper)" stroke-width="2.2"/>';
+  if(fg) notes.push(dot(peopleY(fg.g),goals[fg.g].color,5.3));
+  for(const r of running)notes.push('<circle cx="'+px+'" cy="'+agentY(r.g)+'" r="3.8" fill="var(--paper)" stroke="'+goals[r.g].color+'" stroke-width="2"/>');
+  $('cursor').innerHTML='<path d="M'+px+' '+(axis-5)+'V'+h+'" stroke="var(--ink)" stroke-width="1.4"/>'+
+    '<rect x="'+(hub-24)+'" y="'+((axis-22)/2)+'" width="48" height="22" rx="6" fill="var(--ink)"/>'+
+    '<text x="'+hub+'" y="'+(axis/2+4)+'" font-weight="600" font-size="11.5" text-anchor="middle" fill="var(--paper)">'+stamp(time)+'</text>'+notes.join('');
+  const precise=span===15||work.some(w=>w.e-w.s<1&&Math.floor(w.s)===Math.floor(time));
+  $('clock').textContent=stamp(time,precise);
+  const status=[fg?.i,...running.map(r=>r.id)].join('/');
+  if(status!==currentStatus){
+  currentStatus=status;
+  $('doing').innerHTML=fg?'<span class="dim prefix">我在做</span>'+point(fg.g)+'<b>'+goals[fg.g].name+'</b>':'<span class="dim">没有前台记录</span>';
+  const names=running.map(r=>goals[r.g].short).join('、');
+  $('concurrent').classList.toggle('four',running.length>=4);
+  $('concurrent').innerHTML=running.length?'<span class="stack">'+running.map(r=>'<i style="--c:'+goals[r.g].color+'"></i>').join('')+'</span>'+
+    '<span class="dim">'+running.length+' 个 AI '+(running.length>1?'并行':'执行中')+'</span>'+
+    '<span class="agentNames">'+running.map(r=>'<button data-run="'+r.id+'" title="'+goals[r.g].agent+' · '+r.title+'">'+point(r.g)+goals[r.g].short+'</button>').join('')+'</span>':'<span class="dim">没有 AI 执行</span>';
+  $('concurrent').title=names;
+  }
+  $('prev').disabled=time<=0;$('next').disabled=time>=480;
+  $('graph').setAttribute('aria-valuenow',time.toFixed(2));
+  const names=$('concurrent').title;
+  $('graph').setAttribute('aria-valuetext',stamp(time,precise)+'，'+$('doing').textContent+'，'+(names?'AI 执行中的目标有'+names:'没有 AI 执行'));
+  const nodes=[...$('events').children];
+  const now=nodes.filter(b=>time>=Number(b.dataset.t)).pop();
+  for(const b of nodes)b.classList.toggle('current',now===b&&time<=Number(nodes.at(-1).dataset.t)+.001);
+}
+function describe(){
+  const r=selected,g=goals[r.g],all=perGoal(r.g),index=r.index;
+  $('detail').style.setProperty('--c',g.color);
+  $('glyph').innerHTML=icon(g.icon);
+  $('title').textContent=g.name;
+  $('action').textContent=g.agent+' · '+r.title;
+  $('count').textContent='第 '+(index+1)+' / '+all.length+' 回合';
+  $('back').disabled=index===0;$('forward').disabled=index===all.length-1;
+  const already=human(r.e)?.g===r.g,again=work.find(a=>a.g===r.g&&a.s>=r.e);
+  const interim=work.filter(w=>w.e>r.s&&w.s<r.e),other=interim.filter(w=>w.g!==r.g);
+  const visits=interim.filter(w=>w.g===r.g&&w.s>r.s&&w.e<r.e&&w.e-w.s<.25);
+  const known=interim.reduce((n,a)=>n+Math.min(a.e,r.e)-Math.max(a.s,r.s),0);
+  const outside=other.reduce((n,a)=>n+Math.min(a.e,r.e)-Math.max(a.s,r.s),0);
+  const gap=r.e-r.s-known;
+  let note='AI 执行了 <b>'+duration(r.e-r.s)+'</b>';
+  if(outside>0)note+='。你用 <b>'+duration(outside)+'</b> 处理其他目标';
+  if(visits.length)note+='，中途回看了 <b>'+duration(total(visits))+'</b>';
+  if(gap>.01)note+='，有 '+duration(gap)+' 没有前台记录';
+  note+='。'+(already?'收到回复时已在这个目标。':again?'回复 <b>'+duration(again.s-r.e)+'</b> 后切回。':'当天未记录到回复后切回。');
+  $('note').innerHTML=note;
+  const events=[{t:r.s,g:r.g,name:'提交任务',kind:'hollow'}];
+  for(const w of interim){
+    if(w.g===r.g&&w.s<=r.s)continue;
+    const name=w.g===r.g?(visits.includes(w)?'回看 '+Math.round((w.e-w.s)*60)+' 秒':'回到原目标'):goals[w.g].short;
+    if(events.length>1&&events.at(-1).g===w.g)continue;
+    events.push({t:Math.max(w.s,r.s),g:w.g,name,kind:''});
+  }
+  if(gap>.01){
+    const last=interim.at(-1);
+    events.push({t:last?last.e:r.s,g:-1,name:'无前台记录',kind:''});
+  }
+  events.push({t:r.e,g:r.g,name:'AI 回复',kind:!already&&again?'wait':''});
+  if(!already&&again)events.push({t:again.s,g:r.g,name:'切回原目标',kind:'back'});
+  $('events').style.gridTemplateRows=window.innerWidth<=540?'repeat('+Math.ceil(events.length/2)+',auto)':'';
+  $('events').innerHTML=events.map(a=>{
+    const precise=events.some(b=>b.t!==a.t&&Math.floor(b.t)===Math.floor(a.t));
+    return '<button class="step '+a.kind+'" data-t="'+a.t+'" style="--point:'+(a.g<0?'var(--soft)':goals[a.g].color)+'" title="'+stamp(a.t,true)+' '+a.name+'"><time>'+stamp(a.t,precise)+'</time><i class="node"></i><span class="stepname">'+a.name+'</span></button>';
+  }).join('');
+}
+function stop(){
+  if(timer)cancelAnimationFrame(timer);
+  timer=0;
+  $('play').innerHTML=icon('play');$('play').title='从此处播放';$('play').setAttribute('aria-label','从此处播放');
+}
+function seek(t){
+  time=clamp(t,0,480);
+  if(time<start||time>end()){fit(time);draw()}else renderTime();
+}
+function pick(r,t){
+  stop();
+  selected=r;time=clamp(t??(r.s+r.e)/2,0,480);if(time<start||time>end())fit(time);
+  describe();draw();
+}
+function nearest(g,t){
+  const list=perGoal(g);
+  const distance=r=>t<r.s?r.s-t:t>=r.e?t-r.e:0;
+  return list.reduce((a,b)=>distance(b)<distance(a)?b:a);
+}
+function eventMove(dir){
+  stop();
+  const t=dir>0?steps.find(t=>t>time+.00001):steps.filter(t=>t<time-.00001).at(-1);
+  if(t!=null)seek(t);
+}
+function scope(n){
+  stop();span=n;fit(time);
+  for(const b of document.querySelectorAll('[data-range]'))b.setAttribute('aria-pressed',String(n===Number(b.dataset.range)));
+  draw();
+}
+for(const b of document.querySelectorAll('[data-range]'))b.onclick=()=>scope(Number(b.dataset.range));
+$('prev').onclick=()=>eventMove(-1);$('next').onclick=()=>eventMove(1);
+$('play').onclick=()=>{
+  if(timer){stop();return}
+  if(time>=480)seek(0);
+  $('play').innerHTML=icon('pause');$('play').title='暂停';$('play').setAttribute('aria-label','暂停');
+  let last=performance.now();
+  function tick(now){
+    if(now-last>=48){
+      const dt=Math.min(now-last,150);last=now;
+      seek(time+dt*(span===480?.005:span===60?.0015:.0005));
+      if(time>=480){stop();return}
+    }
+    timer=requestAnimationFrame(tick);
+  }
+  timer=requestAnimationFrame(tick);
+};
+$('back').onclick=()=>pick(perGoal(selected.g)[selected.index-1]);
+$('forward').onclick=()=>pick(perGoal(selected.g)[selected.index+1]);
+$('events').onclick=e=>{const b=e.target.closest('[data-t]');if(b){stop();seek(Number(b.dataset.t))}};
+$('rows').onclick=e=>{
+  const b=e.target.closest('[data-goal]');
+  if(!b)return;
+  const r=nearest(Number(b.dataset.goal),time);
+  pick(r,r.s<=time&&time<r.e?time:undefined);
+};
+$('concurrent').onclick=e=>{const b=e.target.closest('[data-run]');if(b)pick(byId(b.dataset.run),time)};
+const parallel=steps.slice(0,-1).reduce((list,s,i)=>{
+  const count=active(s).length;
+  if(count>=2){
+    const prev=list.at(-1);
+    if(prev&&prev.e===s&&prev.count===count)prev.e=steps[i+1];
+    else list.push({s,e:steps[i+1],count});
+  }
+  return list;
+},[]).filter(a=>a.e-a.s>=3);
+$('overlap').onclick=()=>{
+  const best=Math.max(...parallel.map(a=>a.count));
+  const options=parallel.filter(a=>a.count===best);
+  const match=options.find(a=>a.s>time)||options[0];
+  const t=Math.floor((match.s+match.e)/2);
+  pick(active(t)[0],t);
+};
+$('reset').onclick=()=>{time=308;selected=byId('0-3');scope(480);describe();renderTime()};
+const graph=$('graph');
+function eventPoint(e){
+  const rect=graph.getBoundingClientRect(),px=e.clientX-rect.left,py=e.clientY-rect.top;
+  const t=clamp(start+(px-dim.pad)/dim.w*span,start,end());
+  const g=Math.floor((py-dim.axis)/dim.row);
+  const ai=g>=0&&g<goals.length&&Math.abs(py-agentY(g))<9;
+  const run=ai&&perGoal(g).find(r=>visible(r)&&px>=x(r.s)-1&&px<=x(r.e)+4);
+  const w=g>=0&&g<goals.length&&Math.abs(py-peopleY(g))<10&&work.find(w=>w.g===g&&px>=x(w.s)&&px<=Math.max(x(w.e),x(w.s)+2.4));
+  return{px,py,t,g,run,w};
+}
+function hideTip(){$('tip').hidden=true}
+function tip(e){
+  const {px,py,t,w,run}=eventPoint(e);
+  if(e.pointerType==='touch'||py<dim.axis)return hideTip();
+  const el=$('tip'),board=graph.parentElement;
+  let text='';
+  if(run){
+    const g=goals[run.g];
+    text='<b>'+g.agent+' · '+run.title+'</b><span>'+stamp(run.s)+' 提交　'+stamp(run.e)+' 回复</span><br>点选查看这 '+duration(run.e-run.s)+' 的操作';
+  }else if(w){
+    text='<b>'+goals[w.g].name+'</b>'+stamp(w.s,true)+' – '+stamp(w.e,true)+'　'+duration(w.e-w.s);
+  }else{
+    const f=human(atEnd(t)),running=active(t);
+    text='<b>'+stamp(t)+'　'+(f?goals[f.g].name:'没有前台记录')+'</b><span>'+(running.length?'AI 执行中　'+running.map(r=>goals[r.g].short).join('、'):'没有 AI 执行')+'</span>';
+  }
+  el.innerHTML=text;el.hidden=false;
+  const pos=graph.offsetLeft+px;
+  el.style.left=clamp(pos+el.offsetWidth+18<board.clientWidth?pos+13:pos-el.offsetWidth-12,0,board.clientWidth-el.offsetWidth)+'px';
+  el.style.top=(py>el.offsetHeight+13?py-el.offsetHeight-10:py+14)+'px';
+}
+graph.addEventListener('pointerdown',e=>{
+  if(e.button!==0)return;
+  stop();hideTip();
+  const p=eventPoint(e);
+  drag={...p,id:e.pointerId,moved:false};
+  graph.setPointerCapture(e.pointerId);
+});
+graph.addEventListener('pointermove',e=>{
+  if(!drag){tip(e);return}
+  const p=eventPoint(e);
+  if(Math.abs(p.px-drag.px)>3)drag.moved=true;
+  if(drag.moved)seek(p.t);
+});
+graph.addEventListener('pointerup',e=>{
+  if(!drag)return;
+  const {run,w,t,moved}=drag;drag=null;
+  if(moved)return;
+  if(run)pick(run,clamp(t,run.s,Math.min(run.e-.001,end())));
+  else if(w)pick(nearest(w.g,t),clamp(t,w.s,w.e-.001));
+  else seek(Math.round(t*60)/60);
+});
+graph.addEventListener('pointerleave',hideTip);
+graph.addEventListener('pointercancel',()=>{drag=null;hideTip()});
+graph.addEventListener('keydown',e=>{
+  const actions={ArrowLeft:()=>eventMove(-1),ArrowRight:()=>eventMove(1),Home:()=>{stop();seek(0)},End:()=>{stop();seek(480)},' ':()=>$('play').click()};
+  if(actions[e.key]){e.preventDefault();actions[e.key]()}
+});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){hideTip();stop();if(span!==480)scope(480)}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
+rows();describe();draw();
+new ResizeObserver(()=>{hideTip();describe();draw()}).observe(graph);
+</script>
+</body>
+</html>

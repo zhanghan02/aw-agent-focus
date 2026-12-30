@@ -16,14 +16,14 @@ The dashboard measures observable foreground activity. It cannot tell whether a 
 
 In **全天工作轨迹**, drag over a period to see its leading goal and share. That percentage covers the entire selection, while the line uses a rolling window. Use **查看构成** to inspect the supporting windows and subtasks. Press **Esc** to step back.
 
-A focused block can span apps. A return within 15 seconds can continue a block, with up to 60 seconds away in total. Only foreground seconds on that goal count. Time away, manual splits and offline annotations break continuity. A block reaches deep focus at **20 minutes**. The grouping can be wrong, especially for similar titles. Use **待归类/规则** to mark apps or sites as work, supporting tools or distractions.
+A focused block can span apps. A return within 15 seconds can continue a block, with up to 60 seconds away in total. Only foreground seconds on that goal count. Time away or a sampling gap over 15 seconds breaks continuity. A block reaches deep focus at **20 minutes**. The grouping can be wrong, especially for similar titles. Unidentified activity needs no follow-up. Select a foreground record and press **查看阶段** to see the time and attribution for that stage. Other activity during the interval is listed separately.
 
 ## Three different clocks
 
 | Question | Measurement |
 | --- | --- |
 | Did I switch after a prompt? | The score uses the percentage of submissions followed by an eligible interruption within 60 seconds. The dashboard also computes a 15-second figure. |
-| Did I switch while waiting? | The daily review pairs submissions with the end of a turn or a permission request. It cuts off at the first of that event and 60 seconds, and excludes waits with missing coverage, time away or offline annotations. |
+| Did I switch while waiting? | The daily review pairs submissions with the end of a turn or a permission request. It cuts off at the first of that event and 60 seconds, and excludes waits with missing coverage or time away. |
 | How long until I returned? | For eligible completions or requests while away from work, the dashboard looks up to 30 minutes ahead for the next work window. Screen-switch delays exclude time away from the keyboard. Offline discussions are reported separately. |
 
 For example, a switch 40 seconds after submission can fall in the first measure even if the agent finished at second 12. A return to any recognized work window ends the third clock. It may belong to another project.
