@@ -219,6 +219,7 @@
                   <button type="button" data-mode="goals">目标切换</button>
                   <button type="button" data-mode="windows">窗口切换</button>
                 </div>
+                <div id="trail" aria-label="放大记录"></div>
                 <nav aria-label="定位时段">
                   <button id="peak">
                     <svg viewBox="0 0 20 20"><path d="M1 11h4l2-7 4 13 3-10 1.5 4H19" /></svg>
@@ -242,7 +243,9 @@
                   </button>
                 </nav>
               </div>
-              <div id="trail" aria-label="放大记录"></div>
+              <div id="app-toolbar" hidden>
+                <div id="app-key" role="group" aria-label="按前台应用筛选，再点一次恢复全部"></div>
+              </div>
               <div id="story" hidden>
                 <div id="story-label"></div>
                 <button id="replay-event">重播</button>
@@ -257,9 +260,15 @@
                 <canvas
                   id="plot"
                   tabindex="0"
-                  aria-label="工作轨迹。拖选查看时段内的主要目标和投入占比，切换总览、按应用或按目标。通过目标行展开会话，点会话定位。点选 AI 回合查看任务，方向键逐条查看，Esc 返回。"
+                  aria-label="工作轨迹。点击前台时间片放大，拖选查看时段内的主要目标和投入占比，切换总览、按应用或按目标。点行名查看各应用的前台记录、AI 回合和会话来源。点选 AI 回合查看任务，方向键逐条查看，Esc 返回。"
                 ></canvas>
-                <div id="row-hits"></div>
+                <div id="track-body">
+                  <button id="ai-overlay" role="switch" aria-checked="true" title="显示或隐藏 AI 轨迹，前台用时不变">
+                    <i aria-hidden="true"></i> AI 轨迹
+                  </button>
+                  <div id="row-hits"></div>
+                </div>
+                <div id="track-selection" hidden></div>
                 <div id="tip" role="tooltip"></div>
               </div>
               <div class="transport">
@@ -285,35 +294,14 @@
                   <option value="real">实时</option>
                 </select>
               </div>
-              <div id="organize" hidden>
-                <button id="catalog-toggle" aria-expanded="false" aria-controls="catalog-panel">
-                  <svg viewBox="0 0 20 20"><path d="M3 5h1m4 0h9M3 10h1m4 0h9M3 15h1m4 0h9" /></svg>
-                  <span id="more-count"></span>
-                </button>
-                <button id="isolate-goal" type="button" hidden></button>
-                <span id="rank-hint">按前台投入排序</span>
-                <button id="loose-toggle" aria-expanded="false" aria-controls="catalog-panel"></button>
-                <button id="unowned-toggle" aria-expanded="false" aria-controls="catalog-panel"></button>
-              </div>
-              <section id="catalog-panel" hidden aria-labelledby="catalog-title">
-                <div class="catalog-head">
-                  <h3 id="catalog-title"></h3>
-                  <span id="catalog-stats"></span>
-                  <input
-                    id="find-goal"
-                    type="search"
-                    placeholder="查找目标或应用"
-                    aria-label="查找目标或应用"
-                    autocomplete="off"
-                    spellcheck="false"
-                  />
-                  <button id="catalog-close" aria-label="收起轨迹明细">
-                    <svg viewBox="0 0 20 20"><path d="M5 5l10 10M15 5 5 15" /></svg>
-                  </button>
-                </div>
-                <div id="catalog-items" role="group" aria-label="查看轨迹中的记录"></div>
-              </section>
               <div class="row">
+                <div id="organize" hidden>
+                  <button id="catalog-toggle" aria-expanded="false" aria-controls="catalog-panel">
+                    <svg viewBox="0 0 20 20"><path d="M3 5h1m4 0h9M3 10h1m4 0h9M3 15h1m4 0h9" /></svg>
+                    <span id="more-count"></span>
+                  </button>
+                  <button id="unowned-toggle" aria-expanded="false" aria-controls="catalog-panel"></button>
+                </div>
                 <div id="railsKey">
                   <span>
                     <i class="person"></i>
@@ -327,19 +315,16 @@
                     <i class="worker"></i>
                     子代理
                   </span>
-                  <span class="hint">点目标展开会话</span>
+                  <span class="hint">AI 用时不计入前台</span>
                 </div>
                 <div class="legend">
                   <button data-cat="work">
-                    <i class="work-multi-swatch"></i>
                     工作
                   </button>
                   <button data-cat="distraction">
-                    <i style="background: #ed755b"></i>
                     疑似干扰
                   </button>
                   <button data-cat="other">
-                    <i style="background: #99a9b2"></i>
                     其他
                   </button>
                   <span id="agent-key" aria-label="AI 助手图例"></span>
@@ -362,6 +347,27 @@
                   </button>
                 </div>
               </div>
+              <section id="catalog-panel" hidden aria-labelledby="catalog-title">
+                <div class="catalog-head">
+                  <h3 id="catalog-title"></h3>
+                  <span id="catalog-stats"></span>
+                  <button id="isolate-goal" type="button" hidden></button>
+                  <div id="catalog-tabs" role="group" aria-label="记录类型"></div>
+                  <input
+                    id="find-goal"
+                    type="search"
+                    placeholder="查找目标或应用"
+                    aria-label="查找目标或应用"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <button id="catalog-close" aria-label="收起轨迹明细">
+                    <svg viewBox="0 0 20 20"><path d="M5 5l10 10M15 5 5 15" /></svg>
+                  </button>
+                </div>
+                <div id="catalog-filters" role="group" aria-label="筛选应用或会话"></div>
+                <div id="catalog-items" role="group" aria-label="查看轨迹中的记录"></div>
+              </section>
               <div class="read">
                 <div class="col first">
                   <div id="point-time"></div>
@@ -477,24 +483,24 @@
             <h2>数据说明</h2>
             <p id="coverage"></p>
             <p>
-              图中拖选放大，拖动播放条定位。空格暂停或播放，左右键逐条查看，Esc 返回。双击 AI 回合回放，或在「AI
+              跨度超过一小时时，点击前台时间片放大至附近 15 分钟。也可拖选放大，拖动播放条定位。空格暂停或播放，左右键逐条查看，Esc 返回。双击 AI 回合回放，或在「AI
               事件」里选中记录后点播放。渐变按一天内的时间着色，曲线纵轴表示当前选择的指标。
             </p>
             <p>
               返回记录表示结束或请求授权后回到工作应用的间隔，普通切屏记录扣除离席时间。按目标查看的切回表示该目标再次出现在前台。
             </p>
             <p>
-              总览、按应用和按目标共用时间轴，切换时保留所选时刻和范围。按目标展开时，实色表示前台操作，斜纹表示主代理，虚线表示子代理。每个回合只计一次，后台执行不增加前台投入。
+              总览、按应用和按目标共用时间轴，切换时保留所选时刻和范围。总览和按目标用颜色区分工作目标，红色表示疑似干扰。按应用和曲线下的细带用颜色区分应用。斜纹表示主代理，虚线表示子代理，菱形表示等待确认。每个回合只计一次，后台执行不增加前台投入。
             </p>
             <p>
-              点回合查看发起目标和委派关系。点击时间可以定位到结束或切回目标的时刻。切回只表示前台再次出现该目标。同一行内重叠的时段合并绘制，重复点选可以切换回合。
+              点回合查看发起目标和委派关系。点击时间可以定位到结束或切回目标的时刻。切回只表示前台再次出现该目标。重复点选同一行内重叠的时段可以切换回合。
             </p>
             <p>
-              按目标先展示选段内实际前台投入较多的工作。点行首展开会话，再点会话查看回合。使用「全部目标」定位其余目标。没有可靠目标的
-              AI 与未识别工作分开查阅。
+              按目标优先列出前台投入最多的六个目标。其余目标的时间片仍在汇总行中。未归入目标的活动先列出用时最多的两个应用，点汇总行可以查看其余应用。
+              点上方应用名筛选。展开应用行可单独筛选该应用，展开目标行可查前台记录、AI 回合和会话来源。只在后台运行的目标和未归属的 AI 可从下方列表查看。
             </p>
             <p>
-              时间轴把有明确接续关系的分叉、与同一产出匹配的会话及唯一对应的同任务记录归为一个展示目标。会话明细保留各自来源。前台按实际记录计时一次，回合数包含子代理。曲线、专注时长、切换次数和稳态分数沿用原始统计。
+              时间轴把有明确接续关系的分叉、与同一产出匹配的会话及唯一对应的同任务记录归为一个展示目标。点「来源」对照各个会话的时间段和明细。前台按实际记录计时一次，回合数包含子代理。曲线、专注时长、切换次数和稳态分数沿用原始统计。
             </p>
             <p>
               看板根据前台活动自动识别任务。无法判断的记录显示为“未识别”，无需补录或确认。选中时间轴上的记录后，点“查看阶段”可核对这段时间的构成。
@@ -519,9 +525,8 @@
               切换曲线在全天统计近 4 分钟，30 分钟内看近 30 秒，90 秒内看近 5 秒。选择图例后，浅灰线保留整体作为对照。
             </p>
             <p>
-              总览中的色带显示工作跨度，展开后可查逐条记录。极短片段在全天视图按像素合并。总览和按应用视图中的 AI
-              回合按时间重叠分行，空心三角为结束未知。点一个回合，查看提交前后和结束后的前台活动。按应用展开时，标签旁的时间为可见范围内的前台累计。s
-              为秒，m 为分钟。最近 30 分钟以最后一条前台记录为终点。
+              总览中的前台活动沿一条时间轴排列，空白处没有前台记录。总览和按应用中的 AI 回合按时间重叠分行，空心圆表示结束时间未知。
+              点回合查看执行期间的前台活动。应用旁的时长只统计当前时段。最近 30 分钟以最后一条前台记录为终点。
             </p>
           </dialog>
         </div>

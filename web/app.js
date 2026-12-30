@@ -1638,16 +1638,6 @@ function trajectoryData(day, goals, palette) {
   }
   const windowTimes = (data.window_switch_times || legacySwitchTimes(windows, ops)).map((t) => t - epoch);
   const times = goals ? data.task_segments.filter((s) => s.switches).map((s) => s.start - epoch) : windowTimes;
-  const blocks = (data.focus_blocks || [])
-    .map((b) => ({
-      ...b,
-      start: b.start - epoch,
-      end: b.end - epoch,
-      goal: pal.displayId(b.goal),
-      style: pal.clusterMeta.get(pal.displayId(b.goal))?.style,
-    }))
-    .filter((b) => b.style);
-
   // The task id is still used to label a run. Only a confirmed owner
   // links it to a goal; the foreground at submit can be another project.
   function roundGoal(turn) {
@@ -1696,10 +1686,186 @@ function trajectoryData(day, goals, palette) {
     events,
     ai,
     tasks,
-    blocks,
     clusterNames: pal.clusterNames,
     length: data.day_end_epoch - epoch,
   };
+}
+
+// Group only the intersections of observed foreground intervals with the selected
+// range. AI turns are annotations on these rows, never a source of time.
+const OTHER_APPS = Symbol("其他应用");
+const looseNames = { work: "未识别工作", distraction: "疑似干扰", other: "其他活动" };
+
+function trackTime(seconds) {
+  if (seconds <= 0) return "0秒";
+  const n = Math.round(seconds);
+  if (!n) return "不足1秒";
+  return (
+    (n >= 3600 ? Math.floor(n / 3600) + "小时" : "") +
+    (Math.floor(n / 60) % 60 ? (Math.floor(n / 60) % 60) + "分" : "") +
+    (n % 60 ? (n % 60) + "秒" : "")
+  );
+}
+
+function trackSummary(seconds) {
+  if (seconds < 60) return trackTime(seconds);
+  return seconds >= 3600 ? trackTime(Math.round(seconds / 60) * 60) : number(seconds / 60) + "分";
+}
+
+function foregroundGroups(events, keyFor, left, right) {
+  const groups = new Map();
+  for (const z of events) {
+    const seconds = Math.min(z[1], right) - Math.max(z[0], left);
+    if (seconds <= 0) continue;
+    const id = keyFor(z);
+    if (!groups.has(id)) groups.set(id, { id, seconds: 0, front: [] });
+    const group = groups.get(id);
+    group.front.push(z);
+    group.seconds += seconds;
+  }
+  return [...groups.values()].sort((a, b) => b.seconds - a.seconds);
+}
+
+// Keep one palette throughout the day, even when a zoom changes the ranking.
+function foregroundPalette(events, dark) {
+  const ranked = foregroundGroups(events, (z) => z[2], -Infinity, Infinity).map((g) => g.id);
+  const prominent = ranked.slice(0, 4);
+  const colors = dark ? ["#80a9ff", "#42d1b1", "#f3b361", "#c399ff"] : ["#386ada", "#069879", "#d48418", "#9362c8"];
+  const preferred = ["T3 Code", "Chrome", "微信", "X / Twitter"];
+  const available = colors.filter((_, i) => !prominent.includes(preferred[i]));
+  const inks = new Map(prominent.map((app) => [app, colors[preferred.indexOf(app)] || available.shift()]));
+  const extra = dark ? ["#73bcea", "#e3a0cf", "#85c997", "#b2b2ee"] : ["#387eac", "#b3538d", "#3d8b5e", "#6861bb"];
+  return {
+    group: (app, selected) => (inks.has(app) || app === selected ? app : OTHER_APPS),
+    matches: (app, selected) => (selected === OTHER_APPS ? !inks.has(app) : app === selected),
+    color: (app) => {
+      if (app === OTHER_APPS) return dark ? "#91a5c0" : "#8293a9";
+      if (inks.has(app)) return inks.get(app);
+      return extra[hashString(app) % extra.length];
+    },
+    label: (app) => (app === OTHER_APPS ? "其他应用" : app === "X / Twitter" ? "X" : app),
+    has: (app) => app === OTHER_APPS || ranked.includes(app),
+  };
+}
+
+function trackRows(events, turns, view, names, apps) {
+  const { l, r, layout, app, cluster, pin, pinApp } = view;
+  const group = (list, keyFor) => foregroundGroups(list, keyFor, l, r);
+  const all = events.filter((z) => z[1] > l && z[0] < r);
+  const front = app ? all.filter((z) => apps.matches(z[2], app)) : all;
+  const byApp = (z) => z[2];
+  const appTotals = group(all, (z) => apps.group(z[2], app));
+  appTotals.sort((a, b) => Number(a.id === OTHER_APPS) - Number(b.id === OTHER_APPS));
+  const blocks = [];
+  const tracked = new Map();
+  const unowned = [];
+  for (const a of turns) {
+    if (!a.goal) unowned.push(a);
+    else {
+      if (!tracked.has(a.goal)) tracked.set(a.goal, []);
+      tracked.get(a.goal).push(a);
+    }
+  }
+
+  function section(kind, name, source, keyFor, limit, target) {
+    const entries = group(source, keyFor);
+    const goal = kind === "goals";
+    const label = (id) => (goal ? names.get(id) : kind === "overview" ? name : apps.label(id));
+    for (const row of entries) {
+      row.name = label(row.id);
+      row.kind = kind;
+      row.apps = group(row.front, byApp);
+      row.rounds = goal ? tracked.get(row.id) || [] : [];
+    }
+    const shown = entries.slice(0, limit);
+    const picked = entries.find((row) => row.id === target);
+    if (picked && !shown.includes(picked)) shown[shown.length - 1] = picked;
+    const rest = entries.filter((row) => !shown.includes(row));
+    if (rest.length) {
+      const keys = new Set(rest.map((row) => row.id));
+      shown.push({
+        kind,
+        id: null,
+        name: "另外 " + rest.length + (goal ? " 个目标" : " 个应用"),
+        rest,
+        seconds: rest.reduce((s, row) => s + row.seconds, 0),
+        front: source.filter((z) => keys.has(keyFor(z))),
+        rounds: goal ? turns.filter((a) => keys.has(a.goal)) : [],
+      });
+    }
+    const block = { kind, name, entries, shown, seconds: entries.reduce((s, row) => s + row.seconds, 0) };
+    blocks.push(block);
+    return block;
+  }
+
+  const catalog = [];
+  if (layout === "goals") {
+    const selected = turns.find((a) => a.id === view.ai);
+    const main = section(
+      "goals",
+      "已归入目标",
+      front.filter((z) => z[9]),
+      (z) => z[9],
+      6,
+      cluster || selected?.goal || pin,
+    );
+    catalog.push(...main.entries);
+    // Keep a background-only goal reachable in the catalog and when navigating
+    // a specific AI event. It cannot take the place of a foreground goal.
+    if (!app) {
+      const seen = new Set(main.entries.map((row) => row.id));
+      for (const [id, rounds] of tracked) {
+        if (seen.has(id)) continue;
+        const row = { kind: "goals", id, name: names.get(id), seconds: 0, front: [], apps: [], rounds };
+        catalog.push(row);
+        if (view.showAI && (id === (selected?.goal || pin) || id === cluster)) main.shown.push(row);
+      }
+    }
+    const loose = front.filter((z) => !z[9]);
+    const extra = section("loose", "未归入目标", loose, byApp, 2, pinApp);
+    extra.categories = group(loose, (z) => z[4]);
+  } else if (layout === "apps") {
+    section("apps", "前台应用", front, byApp, 8, pinApp);
+  } else {
+    section("overview", "前台活动", front, () => "all", 1);
+  }
+  return { all, appTotals, blocks, catalog, unowned };
+}
+
+// Session membership is independent of the foreground app filter. Use the
+// server's parent / fork evidence to preserve each session within a goal.
+function trackSessions(row, display, left, right) {
+  const parts = new Map();
+  function include(item, source, turn) {
+    const info = display?.[source];
+    const split = info?.round_parts;
+    const session = split && (turn ? split[item.key] : item[10]?.subtask);
+    const id = session || info?.part || source;
+    const name = split && !session ? "目标内其他记录" : info?.type || "前台记录";
+    if (!parts.has(id))
+      parts.set(id, {
+        id,
+        name,
+        note: info?.note || "",
+        front: [],
+        rounds: [],
+        seconds: 0,
+        first: Infinity,
+        attached: 0,
+      });
+    const part = parts.get(id);
+    part.first = Math.min(part.first, turn ? item.s : item[0]);
+    if (turn) part.rounds.push(item);
+    else {
+      part.front.push(item);
+      const seconds = Math.min(right, item[1]) - Math.max(left, item[0]);
+      part.seconds += seconds;
+      if (info?.attached) part.attached += seconds;
+    }
+  }
+  for (const z of row.front) include(z, z[11], false);
+  for (const a of row.rounds) include(a, a.individual, true);
+  return [...parts.values()].sort((a, b) => a.first - b.first);
 }
 
 function mountTrajectory(day, goals, previous, palette) {
@@ -1717,7 +1883,7 @@ function mountTrajectory(day, goals, previous, palette) {
   const extentStart = empty ? 0 : Math.max(0, Math.floor(startTime / 900) * 900);
   const extentEnd = empty ? D.length : Math.min(D.length, Math.max(extentStart + 900, Math.ceil(lastTime / 900) * 900));
   const restoreView = previous?.date === day.date ? previous : null;
-  const titleOf = (z) => [z[2], z[5]].filter(Boolean).join(" · ");
+
   function hint(title, detail) {
     $("tip").textContent = title;
     if (detail) {
@@ -1763,8 +1929,6 @@ function mountTrajectory(day, goals, previous, palette) {
     ink = darkMode ? "#d8e6f7" : "#17334a",
     gray = darkMode ? "#aec3da" : "#607888",
     blue = darkMode ? "#62bffa" : "#1267b0",
-    stripe = { work: "#209583", distraction: "#ef7358", other: "#a4b3bb" },
-    dark = { work: "#08675e", distraction: "#ae3927", other: "#567080" },
     reduce = matchMedia("(prefers-reduced-motion:reduce)"),
     lb = (a, t) => {
       let i = 0,
@@ -1783,14 +1947,10 @@ function mountTrajectory(day, goals, previous, palette) {
     },
     density = (t, times = T) => lb(times, t + 0.00001) - lb(times, t - period + 0.00001),
     maxT = T.reduce((a, b) => (density(a) >= density(b) ? a : b), T[0] ?? begin),
-    lanes = [],
     active = (t) => A.filter((a) => a.s <= t && t < a.e);
   let busy = null,
     concurrent = 0;
   A.forEach((a, i) => {
-    let row = lanes.findIndex((t) => t <= a.s);
-    a.row = row < 0 ? lanes.length : row;
-    lanes[a.row] = a.e || a.s + 20;
     a.id = i;
     if (a.e > a.s) {
       const count = active(a.s).length;
@@ -1804,9 +1964,9 @@ function mountTrajectory(day, goals, previous, palette) {
     l: begin,
     r: end,
     layout: previous?.view.layout || "goals",
-    unfold: null,
+    showAI: previous?.view.showAI ?? true,
     pin: null,
-    exposed: null,
+    pinApp: null,
     cat: null,
     app: null,
     cluster: null,
@@ -1842,29 +2002,21 @@ function mountTrajectory(day, goals, previous, palette) {
     l = begin,
     r = end,
     mark = S.mark,
-    open = 0,
     W,
     H,
     x0,
     x1,
     y0,
     y1,
-    bh,
     topY,
-    bandY,
-    aiY,
-    dy,
     tiny,
-    rows = [],
     activeT = T,
-    emphasis = 1,
-    rowIndex = new Map(),
     aiRows = [],
     hitPeaks = [],
     drag = null,
     hot = null,
     pending = 0,
-    moving = 0,
+    moving = null,
     base = document.createElement("canvas"),
     baseCtx = base.getContext("2d"),
     rawDots = [];
@@ -1914,7 +2066,12 @@ function mountTrajectory(day, goals, previous, palette) {
       return h;
     };
   function relevant(z, q = S) {
-    return z && (!q.cat || z[4] === q.cat) && (!q.app || z[2] === q.app) && (!q.cluster || z[9] === q.cluster);
+    return (
+      z &&
+      (!q.cat || z[4] === q.cat) &&
+      (!q.app || applications.matches(z[2], q.app)) &&
+      (!q.cluster || z[9] === q.cluster)
+    );
   }
   function matching(q) {
     return q.cat || q.app || q.cluster ? T.filter((t) => relevant(toEvent.get(t) || at(t + 0.001), q)) : T;
@@ -1957,378 +2114,320 @@ function mountTrajectory(day, goals, previous, palette) {
     const share = focusAt(t, selection());
     return share === null ? "采样不足" : percent(share);
   }
-  let rowStats = new Map(),
-    bandH = 28,
-    pop = 0,
-    solo = -1,
-    grain;
-
-  // The three views share the same time scale. A goal gets one foreground
-  // lane and, when present, separate lanes for primary and delegated runs.
-  const unassigned = Symbol("unassigned");
-  const extraKeys = {
-    work: Symbol("unknown work"),
-    distraction: Symbol("distraction"),
-    other: Symbol("other"),
-    ai: unassigned,
-  };
-  const detailsFor = (id) => day.timeline.display_groups?.[id];
-
-  let listing = [],
-    categories = [],
-    catalogMode = null;
-  let labels = [];
-  const summaryNames = { work: "未识别工作", distraction: "疑似干扰", other: "其他活动", ai: "未归属的 AI" };
   const byGoal = () => S.layout === "goals";
-  const byApp = () => S.layout === "apps";
+  const overview = () => S.layout === "overview";
   const goalColor = (id) => palette.clusterMeta.get(id)?.style.solid || (darkMode ? "#97a9bd" : "#8696a9");
   const goalTitle = (id) => D.clusterNames.get(id) || "未归属";
-  const goalRows = new Map();
-  let goalHeight = 0,
-    roundHits = [],
-    roundLabels = [];
-
-  const leftInset = () =>
-    C.clientWidth < 325
-      ? 112
-      : C.clientWidth < 500
-        ? 132
-        : C.clientWidth < 700
-          ? 151
-          : C.clientWidth < 1000
-            ? 175
-            : 196;
-  const shareTime = (n) =>
-    n <= 0 ? "0 分钟" : n < 60 ? Math.max(1, Math.round(n)) + " 秒" : number(n / 60, 1) + " 分钟";
-  function goalRow(id) {
-    return goalRows.get(id);
+  const applications = foregroundPalette(O, darkMode);
+  const stage = $("stage"),
+    lanes = $("row-hits"),
+    appKey = $("app-key"),
+    toggleAI = $("ai-overlay");
+  const bars = new Map();
+  const tracks = new Map();
+  let viewRows,
+    grain,
+    activeBar = null;
+  const segmentTime = (z) => mi(S.r, z[1]) - ma(S.l, z[0]);
+  const middleOf = (z) => (mi(S.r, z[1]) + ma(S.l, z[0])) / 2;
+  const appColor = (app) => applications.color(app);
+  const appLabel = (app) => applications.label(app);
+  function appDot(app) {
+    const dot = element("i", "app-dot");
+    dot.style.backgroundColor = appColor(app);
+    return dot;
   }
-  function opRow(z) {
-    return goalRows.get(z[9] || extraKeys[z[4]]);
+  function appAmounts(row) {
+    return row.apps.map((a) => appLabel(a.id) + " " + trackTime(a.seconds)).join(" · ");
   }
-  function agentRow(a) {
-    return goalRows.get(a.goal || unassigned);
+  function appFilter(key) {
+    if (S.app === key) key = null;
+    isolate({ app: key, cat: null, cluster: null, ai: null, scene: null, pin: null, pinApp: null });
+    for (const el of appKey.children) if (el.getAttribute("aria-pressed") === "true") el.focus({ preventScroll: true });
   }
-  function setupGoalRows() {
-    goalRows.clear();
-    labels = [];
-    const keys = new Map();
-    const small = C.clientWidth < 560,
-      full = S.r - S.l > 3600;
-    const foreground = O.filter((z) => z[1] > S.l && z[0] < S.r);
-    const labelFor = (key, extra) => (extra ? summaryNames[extra] : goalTitle(key));
-    function slot(key, extra) {
-      if (!keys.has(key)) {
-        const color = extra
-          ? { work: "#91a4bc", other: "#95a1b2", distraction: "#ed8068", ai: "#9c97bb" }[extra]
-          : goalColor(key);
-        keys.set(key, {
-          id: key,
-          name: labelFor(key, extra),
-          color,
-          extra,
-          front: [],
-          main: [],
-          workers: [],
-          seconds: 0,
-          parts: new Map(),
-        });
+  function renderKey() {
+    const { appTotals } = viewRows;
+    const total = appTotals.reduce((n, a) => n + a.seconds, 0);
+    function entry(id, seconds) {
+      const label = id ? appLabel(id) : "前台";
+      const node = button(null, "app-filter", () => appFilter(id));
+      if (id) node.append(appDot(id));
+      node.append(label, element("b", "", trackSummary(seconds)));
+      node.setAttribute("aria-pressed", String(S.app === id));
+      node.title =
+        (id ? label : "有效前台") +
+        " · " +
+        trackTime(seconds) +
+        " · " +
+        (id && id !== S.app ? "只看这些记录" : "显示全部应用");
+      return node;
+    }
+    const items = appTotals.map((a) => entry(a.id, a.seconds));
+    if (S.app && !appTotals.some((a) => a.id === S.app)) items.push(entry(S.app, 0));
+    appKey.replaceChildren(entry(null, total), ...items);
+    appKey.classList.toggle("filtered", !!S.app);
+    toggleAI.setAttribute("aria-checked", String(S.showAI));
+    toggleAI.disabled = !A.length;
+    root.classList.toggle("without-ai", !S.showAI);
+    $("app-toolbar").hidden = empty;
+  }
+  toggleAI.onclick = () => {
+    change({ showAI: !S.showAI, ai: null, scene: null });
+    toggleAI.focus({ preventScroll: true });
+  };
+  function rowButton(row) {
+    const label = button(null, "label-hit", () => {
+      moving?.finish();
+      pause();
+      openCatalog("row", row);
+    });
+    label.dataset.lane = row.kind + ":" + (row.id ?? "more");
+    label.setAttribute("aria-expanded", "false");
+    label.setAttribute("aria-controls", "catalog-panel");
+    const copy = element("span", "lane-copy");
+    const heading = element("span", "lane-top");
+    const title = element("span", "lane-name");
+    if (!row.rest && (row.kind === "apps" || row.kind === "loose")) title.append(appDot(row.id));
+    title.append(row.name);
+    heading.append(title, element("b", "lane-time", row.seconds ? trackTime(row.seconds) : "仅 AI"));
+    copy.append(heading);
+    const meta = element("span", "lane-meta");
+    if (row.kind === "goals" && row.apps?.length) {
+      for (const app of row.apps.slice(0, 2)) {
+        const note = element("span", "app-note");
+        note.append(appDot(app.id), element("span", "app-name", appLabel(app.id)));
+        if (row.apps.length > 1)
+          note.append(element("span", "app-time", trackSummary(app.seconds).replace("小时", "时")));
+        meta.append(note);
       }
-      return keys.get(key);
+      if (row.apps.length > 2) meta.append(element("span", "minor", "+" + (row.apps.length - 2)));
+      if (row.apps.length === 1) meta.append(element("span", "minor", row.front.length + " 段"));
+    } else if (row.kind === "apps" && !row.rest) {
+      const known = row.front.reduce((n, z) => n + (z[9] ? segmentTime(z) : 0), 0);
+      meta.textContent = known ? "已归入目标 " + trackTime(known) : "未归入目标";
     }
-    function include(row, source, bucket, item, seconds) {
-      row[bucket].push(item);
-      row.seconds += seconds;
-      if (row.extra) return;
-      const info = detailsFor(source);
-      const split = info?.round_parts;
-      const session = split && (bucket === "front" ? item[10]?.subtask : split[item.key]);
-      const id = session || info?.part || source;
-      const partName = split && !session ? "目标内其他记录" : info?.type || (bucket === "front" ? "前台记录" : "会话");
-      if (!row.parts.has(id)) {
-        row.parts.set(id, {
-          parent: row,
-          id,
-          name: partName,
-          note: info?.note || "",
-          color: row.color,
-          front: [],
-          main: [],
-          workers: [],
-          seconds: 0,
-          first: Infinity,
-          attached: 0,
-        });
-      }
-      const part = row.parts.get(id);
-      part[bucket].push(item);
-      part.seconds += seconds;
-      if (detailsFor(source)?.attached) part.attached += seconds;
-      part.first = mi(part.first, bucket === "front" ? item[0] : item.s);
-    }
-    for (const z of foreground) {
-      const row = z[9] ? slot(z[9]) : slot(extraKeys[z[4]], z[4]);
-      include(row, z[11], "front", z, mi(z[1], S.r) - ma(z[0], S.l));
-    }
-    for (const a of aiRows) {
-      const row = a.goal ? slot(a.goal) : slot(unassigned, "ai");
-      include(row, a.individual, a.child ? "workers" : "main", a, 0);
-    }
-    function finalize(row) {
-      row.rounds = [...row.main, ...row.workers].sort((a, b) => a.s - b.s);
-      row.sessions = [...(row.parts?.values() || [])].sort((a, b) => a.first - b.first);
-      row.first ??= Math.min(row.front[0]?.[0] ?? Infinity, row.rounds[0]?.s ?? Infinity);
-      for (const [idx, item] of row.sessions.entries()) {
-        finalize(item);
-        item.apps = [...new Set(item.front.map((z) => z[2]))];
-        if (item.name === "前台记录")
-          item.name = item.rounds.length ? "会话" : item.apps.slice(0, 2).join("、") || "前台记录";
-        if (item.attached)
-          item.note = [item.note, "含同任务的其他前台记录 " + dur(item.attached)].filter(Boolean).join(" · ");
-        if (item.name === "会话" && row.sessions.length > 1) item.name = "会话 " + (idx + 1);
-        item.name += " · " + tm(item.first);
-      }
-    }
-    for (const row of keys.values()) finalize(row);
-    listing = [...keys.values()]
-      .filter((a) => !a.extra)
-      .sort((a, b) => b.seconds - a.seconds || b.rounds.length - a.rounds.length || a.first - b.first);
-    categories = ["work", "distraction", "other", "ai"].map((key) => keys.get(extraKeys[key])).filter(Boolean);
-    const target = S.cluster || A[S.ai]?.goal || S.pin;
-    const shown = listing.slice(0, 6);
-    if (target && keys.has(target) && !shown.includes(keys.get(target))) shown[shown.length - 1] = keys.get(target);
-    const extra = S.exposed || (S.ai != null && !A[S.ai]?.goal ? "ai" : null);
-    if (extra && keys.has(extraKeys[extra])) shown.push(keys.get(extraKeys[extra]));
-    if (!shown.length && categories.length) shown.push(categories.find((o) => o.seconds > 0) || categories[0]);
-    goalHeight = 0;
-    function locate(row) {
-      row.top = goalHeight;
-      row.open = Boolean(!row.parent && S.unfold === row.id);
-      row.h = full ? (small ? 41 : 44) : row.workers.length ? 62 : row.front.length && row.main.length ? 53 : 44;
-      if (row.parent && full) row.h = small ? 39 : 40;
-      const lanes = Number(!!row.front.length) + Number(!!row.main.length) + Number(!!row.workers.length);
-      const middle = row.top + row.h / 2;
-      row.frontY = middle - (lanes === 3 ? (full ? 11 : 17) : lanes === 2 ? (full ? 6 : 10) : 0);
-      row.mainY = lanes === 3 ? middle + 1 : middle + (lanes === 1 ? 0 : (row.front.length ? 1 : -1) * (full ? 6 : 10));
-      row.subY = middle + (lanes === 3 ? (full ? 12 : 17) : lanes === 2 ? (full ? 6 : 10) : 0);
-      goalHeight += row.h;
-      labels.push(row);
-    }
-    for (const row of shown) {
-      goalRows.set(row.id, row);
-      locate(row);
-      if (row.open) for (const part of row.sessions) locate(part);
-    }
-    if (!labels.length) goalHeight = 58;
+    if (meta.childNodes.length) copy.append(meta);
+    if (row.kind === "goals" && row.id) label.style.setProperty("--goal-color", goalColor(row.id));
+    const arrow = graphic("svg", { viewBox: "0 0 18 18", "aria-hidden": "true" });
+    arrow.append(graphic("path", { d: "m7 4 5 5-5 5" }));
+    label.append(arrow, copy);
+    label.title = [
+      row.name,
+      trackTime(row.seconds),
+      row.kind === "overview" ? row.apps.length + " 个应用" : row.apps && appAmounts(row),
+      row.rounds.length ? row.rounds.length + " 个 AI 回合" : "",
+      "查看明细",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return label;
   }
-
-  function rowText(text, x, yy, size, color, weight, suffix = "") {
-    font(size, weight);
-    const room = x0 - x - 5 - g.measureText(suffix).width;
-    if (g.measureText(text).width > room) {
-      while (text.length > 1 && g.measureText(text + "…").width > room) text = text.slice(0, -1);
-      text += "…";
-    }
-    write(text + suffix, x, yy, color, size, "left", weight);
+  function foregroundColor(z) {
+    if (S.layout === "apps") return appColor(z[2]);
+    if (z[9]) return goalColor(z[9]);
+    if (z[4] === "distraction") return darkMode ? "#fb8275" : "#da5544";
+    return z[4] === "work" ? (darkMode ? "#87a8c8" : "#6587aa") : darkMode ? "#8d9aac" : "#94a2b4";
   }
-  function drawGoalRounds(row, bucket, worker, condensed) {
-    const yy = bandY + (worker ? row.subY : row.mainY);
-    const color = row.color;
-    const paper = darkMode ? "#171926" : "#ffffff";
-    // Only the paint is merged. Each original run remains selectable.
-    const chunks = [];
-    for (const a of bucket) {
-      const last = chunks.at(-1);
-      if (a.e != null && last?.e != null && a.s < last.e) {
-        last.e = ma(last.e, a.e);
-        last.runs.push(a);
+  function spanPosition(node, start, finish) {
+    const left = clip((start - S.l) / (S.r - S.l));
+    const right = clip(((finish ?? start) - S.l) / (S.r - S.l));
+    node.style.left = left * 100 + "%";
+    node.style.width = (right - left) * 100 + "%";
+  }
+  function bar(track, item, start, finish, kind, color) {
+    const node = element("i", "record-bar " + kind);
+    spanPosition(node, start, finish);
+    if (color) node.style.backgroundColor = color;
+    if (item === A[S.ai]) node.classList.add("chosen");
+    bars.set(item, node);
+    track.append(node);
+    return node;
+  }
+  // Adjacent observations can share one caption. Keep each original bar for
+  // hit testing, duration accounting and movement between layouts.
+  function foregroundBars(track, row) {
+    let run;
+    const showName = overview() || S.layout === "apps" || row.rest;
+    const flush = () => {
+      if (!run) return;
+      const width = mi(x1, X(run.end)) - ma(x0, X(run.start));
+      if (width < 30) return;
+      font(overview() ? 11 : 10.5, 600);
+      if (width < 64 && g.measureText(run.name).width + 8 > width) return;
+      const caption = element("span", "bar-caption", run.name);
+      spanPosition(caption, run.start, run.end);
+      const rgb = parseInt(run.color.slice(1), 16);
+      const lightness = (rgb >> 16) * 0.299 + ((rgb >> 8) & 255) * 0.587 + (rgb & 255) * 0.114;
+      caption.style.color = lightness > 150 ? "#121d36" : "white";
+      track.append(caption);
+    };
+    for (const z of row.front) {
+      const color = foregroundColor(z);
+      const match = relevant(z);
+      const mark = bar(track, z, z[0], z[1], "foreground" + (match ? "" : " dimmed"), color);
+      if (z[4] === "distraction" && S.layout === "apps") mark.classList.add("interruption");
+      const name =
+        showName && z[9]
+          ? goalTitle(z[9])
+          : row.kind === "loose" || S.layout === "apps"
+            ? looseNames[z[4]]
+            : appLabel(z[2]);
+      if (run && match && run.name === name && run.goal === z[9] && run.color === color && z[0] - run.end < 0.001) {
+        run.end = z[1];
+        mark.classList.add("joined");
+        run.last.classList.add("continued");
+        run.last = mark;
       } else {
-        chunks.push({ s: a.s, e: a.e, runs: [a] });
+        flush();
+        run = match ? { start: z[0], end: z[1], name, color, goal: z[9], last: mark } : null;
       }
     }
-    for (const { s, e, runs } of chunks) {
-      const a = runs[0],
-        left = ma(x0, X(s)),
-        right = mi(x1, X(e ?? s));
-      const width = ma(1.35, right - left),
-        h = worker ? 6 : 7;
-      const picked = runs.find((t) => t.id === S.ai);
-      roundHits.push({ left, right, yy, runs });
-      if (picked) box(left - 2.5, yy - h / 2 - 2.5, width + 5, h + 5, color, 4);
-      if (e != null) {
-        box(left, yy - h / 2, width, h, paper, 2);
-        box(left, yy - h / 2, width, h, color + (worker ? "21" : "34"), 2);
-        if (worker) {
-          g.setLineDash([3, 2]);
-          line(left, yy, left + width, yy, color, 1.8);
-          g.setLineDash([]);
-        } else {
-          field(left, yy - h / 2, left + width, yy + h / 2);
-          for (let q = left - 9; q < left + width; q += 5) line(q, yy + h / 2, q + 7, yy - h / 2, color + "95", 1.1);
-          g.restore();
-        }
-        if (!condensed && width > 44 && row.h >= 52) {
-          const label =
-            runs.length > 1 ? (worker ? "子代理 × " : "回合 × ") + runs.length : (worker ? "子代理 · " : "") + a.app;
-          font(10.5, 600);
-          const len = g.measureText(label).width;
-          if (len < width - 10) roundLabels.push({ left, right, yy, label, len, paper, alpha: g.globalAlpha });
-        }
-        if (e <= r && runs.length === 1) {
-          if (a.outcome) {
-            line(right - 3, yy - 3, right + 3, yy + 3, "#df5467", 1.7);
-            line(right + 3, yy - 3, right - 3, yy + 3, "#df5467", 1.7);
-          } else if (a.status === "blocked_waiting") {
-            symbol(right, yy, a.status, color);
-          } else {
-            dot(right, yy, condensed ? 1.7 : 4, paper);
-            dot(right, yy, condensed ? 1.3 : 2.9, color);
-          }
-        }
-      }
-      if (e == null || (worker && s >= l)) {
-        dot(left, yy, condensed ? 1.8 : 3, color);
-        dot(left, yy, condensed ? 0.8 : 1.55, paper);
-      }
-    }
+    flush();
   }
-
-  function goalBands() {
-    const condensed = r - l > 3600;
-    roundHits = [];
-    roundLabels = [];
-    if (!labels.length) {
-      write("这个时段没有目标记录", W / 2, bandY + 26, gray, 12, "center");
+  function trackFor(row) {
+    const track = element("div", "track-band");
+    track.setAttribute("aria-hidden", "true");
+    tracks.set(track, row);
+    foregroundBars(track, row);
+    if (S.showAI) {
+      for (const a of row.rounds) {
+        const kind = a.child ? "worker" : "primary";
+        const el = bar(track, a, a.s, a.e, kind + (a.e == null ? " unknown-end" : ""));
+        if (a.goal) el.style.setProperty("--turn-ink", goalColor(a.goal));
+        if (a.status === "blocked_waiting" && a.e != null && a.e <= S.r) el.classList.add("blocked");
+      }
+    }
+    return track;
+  }
+  function renderTracks() {
+    const was = catalogMode && catalogState();
+    const focusedLane = document.activeElement?.dataset.lane;
+    if (was) closeCatalog();
+    bars.clear();
+    tracks.clear();
+    activeBar = null;
+    const fragment = document.createDocumentFragment();
+    function add(row) {
+      const hasAI = S.showAI && row.rounds.length;
+      const lane = element("div", "track-row");
+      lane.classList.toggle("compact", !!row.rest || row.kind === "loose");
+      if (row.kind === "goals" && row.id) lane.classList.add("named-goal");
+      lane.classList.toggle("merged", !!row.rest);
+      lane.classList.toggle("with-ai", !!hasAI);
+      lane.classList.toggle(
+        "selected",
+        !!(row.id && row.id === S.cluster) || !!(hasAI && row.rounds.includes(A[S.ai])),
+      );
+      lane.append(rowButton(row), trackFor(row));
+      fragment.append(lane);
+    }
+    for (const block of viewRows.blocks) {
+      if (block.kind === "overview" && block.shown.length) {
+        add(block.shown[0]);
+        continue;
+      }
+      const header = element("div", "track-heading");
+      const label = element("div", "track-heading-label");
+      const units = block.kind === "goals" ? " 项" : block.kind === "apps" ? " 个" : " 个应用";
+      label.append(element("h3", "", block.name));
+      if (block.kind !== "overview") label.append(element("small", "", block.entries.length + units));
+      label.append(element("b", "", trackTime(block.seconds)));
+      header.append(label);
+      if (block.categories?.length) {
+        const categories = element("div", "track-categories");
+        for (const { id, seconds } of block.categories) {
+          const node = button(looseNames[id] + " " + trackSummary(seconds), "", () => {
+            isolate({ cat: S.cat === id ? null : id, cluster: null, app: null, ai: null });
+          });
+          node.setAttribute("aria-pressed", String(S.cat === id));
+          categories.append(node);
+        }
+        header.append(categories);
+      } else if (block === viewRows.blocks[0]) {
+        header.append(element("span", "track-instruction", "点时间片放大 · 拖选时段 · Esc 返回"));
+      }
+      fragment.append(header);
+      for (const row of block.shown) add(row);
+      if (!block.shown.length)
+        fragment.append(
+          element(
+            "p",
+            "lane-empty",
+            block.kind === "loose"
+              ? "此时段没有未归入目标的记录"
+              : block.kind === "goals"
+                ? "此时段没有已归入目标的前台记录"
+                : "此时段没有前台记录",
+          ),
+        );
+    }
+    // Show unassigned turns separately on selection, or when the time range
+    // has no foreground samples at all. They have no foreground duration.
+    if (S.showAI && byGoal() && (!viewRows.all.length || (A[S.ai] && !A[S.ai].goal)) && viewRows.unowned.length) {
+      add({ kind: "unowned", id: "ai", name: "未归属的 AI", front: [], seconds: 0, rounds: viewRows.unowned });
+    }
+    if (S.showAI && !byGoal() && aiRows.length) {
+      const rail = element("div", "track-row agent-rail");
+      const merged = { id: "all", kind: "execution", front: [], rounds: aiRows };
+      const track = trackFor(merged);
+      // Pack only visible executions. A busy hour elsewhere in the day
+      // must not reserve empty rows in a zoomed-in view.
+      const ends = [];
+      for (const a of aiRows) {
+        const slot = ends.findIndex((t) => t <= a.s);
+        a.row = slot < 0 ? ends.length : slot;
+        ends[a.row] = a.e ?? a.s + 20;
+      }
+      const rows = ends.length;
+      merged.pitch = clip(132 / rows, 9, 16);
+      track.style.height = ma(32, rows * merged.pitch + 10) + "px";
+      for (const a of aiRows) {
+        const el = bars.get(a);
+        el.style.setProperty("--turn-ink", agentInk(a.app));
+        el.style.top = 5 + (a.row + 0.5) * merged.pitch + "px";
+        el.classList.add("execution");
+        if (a.s < S.l) el.classList.add("started-earlier");
+        if (a.e > S.r) el.classList.add("ends-later");
+        const width = mi(x1, X(a.e ?? a.s)) - ma(x0, X(a.s));
+        if (merged.pitch >= 14 && width > ma(68, (a.app || "").length * 7 + 10)) el.textContent = a.app;
+      }
+      rail.append(
+        button("AI 执行 · " + aiRows.length + (day.task_book ? " 轮" : " 个事件"), "execution-title", () => {
+          setCues("all");
+          toggleDrawer(true);
+        }),
+        track,
+      );
+      fragment.append(rail);
+    }
+    lanes.replaceChildren(fragment);
+    if (was) restoreCatalog(was);
+    if (focusedLane)
+      Array.from(lanes.querySelectorAll(".label-hit"))
+        .find((el) => el.dataset.lane === focusedLane)
+        ?.focus({ preventScroll: true });
+  }
+  function syncRows() {
+    $("organize").hidden = !byGoal() || empty;
+    if (empty) {
+      lanes.replaceChildren();
+      appKey.replaceChildren();
+      $("app-toolbar").hidden = true;
       return;
     }
-    for (const row of labels) {
-      const top = bandY + row.top,
-        mid = top + row.h / 2;
-      const selected = (S.cluster && row.id === S.cluster) || (A[S.ai] && row.rounds.includes(A[S.ai]));
-      const color = row.color;
-      if (row.open || selected || row.parent)
-        box(0, top, W, row.h, color + (selected ? "16" : row.parent ? "0a" : "11"), 4);
-      line(row.parent ? 25 : 0, top, x1, top, darkMode ? "#b1c4ea20" : "#2248691c");
-      const nameW = x0 - (W < 550 ? 29 : 36) - (row.parent ? 10 : 0);
-      const tx = row.parent ? 25 : 12;
-      if (row.parent) {
-        line(9, top, 9, mid, color + "99", 1);
-        line(9, mid, 18, mid, color + "99", 1);
-        if (row !== row.parent.sessions.at(-1)) line(9, mid, 9, top + row.h, color + "99", 1);
-      } else box(1, mid - 12, 3, 24, color, 1.5);
-      const labelCol = selected && darkMode ? color : ink;
-      const fs = W < 550 ? 11 : row.parent ? 11.6 : 12.6;
-      const fit = (v, w, size, weight) => {
-        font(size, weight);
-        if (g.measureText(v).width <= w) return v;
-        while (v.length > 1 && g.measureText(v + "…").width > w) v = v.slice(0, -1);
-        return v + "…";
-      };
-      const caption = W < 550 ? row.name.replace(" · ", "·").replace("分叉会话·", "分叉·") : row.name;
-      const label = fit(caption, nameW, fs, 600);
-      write(label, tx, mid - 8, labelCol, fs, "left", 600);
-      const n = row.rounds.length,
-        parts = row.sessions.length;
-      const stats = [];
-      if (row.front.length || !n) stats.push(shareTime(row.seconds));
-      if (!row.parent && parts > 1) stats.push(parts + " 会话");
-      if (n) stats.push(n + " 轮");
-      if (!n && parts <= 1 && !row.extra && !row.parent && W > 530) {
-        const apps = [...new Set(row.front.map((z) => z[2]))];
-        if (apps.length > 1) stats.push(apps.length + " 个应用");
-        else if (apps.length) stats.push(apps[0]);
-      }
-      const small = W < 560;
-      let text = stats.join(" · ");
-      font(small ? 10 : 11);
-      if (g.measureText(text).width > nameW + 5)
-        text = stats
-          .map((v) => v.replace(" 分钟", "分").replace(" 秒", "秒").replace(" 会话", "会话").replace(" 轮", "轮"))
-          .join(" · ");
-      const statSize = W < 550 ? 10 : 11;
-      font(statSize);
-      if (g.measureText(text).width > nameW + 7 && stats.length === 3)
-        text = stats[0].replace(" 分钟", "分") + " · " + stats[2].replace(" 轮", "轮");
-      write(fit(text, nameW + 10, statSize, 450), tx, mid + 9, gray, statSize, "left", 450);
-      const cx = x0 - 14,
-        cy = mid - 1;
-      if (row.open) {
-        line(cx - 4, cy - 1, cx, cy + 3, color, 1.5);
-        line(cx, cy + 3, cx + 4, cy - 1, color, 1.5);
-      } else {
-        line(cx - 2, cy - 4, cx + 2, cy, gray, 1.3);
-        line(cx + 2, cy, cx - 2, cy + 4, gray, 1.3);
-      }
-      field(x0 - 2, top + 0.5, x1 + 4, top + row.h - 0.4);
-      const cy0 = bandY + row.frontY;
-      if (row.front.length) line(x0, cy0, x1, cy0, darkMode ? "#d3dbff10" : "#244f7b12");
-      for (const z of row.front) {
-        const left = ma(x0, X(z[0])),
-          right = mi(x1, X(z[1])),
-          w = ma(1.15, right - left);
-        g.globalAlpha = relevant(z) ? 1 : 0.25;
-        const height = row.main.length || row.workers.length ? (condensed ? 9 : 12) : 12;
-        if (w < 3) {
-          g.fillStyle = color;
-          g.fillRect(left, cy0 - height / 2, w, height);
-        } else box(left, cy0 - height / 2, w, height, color, mi(2.5, w / 3));
-        if (w > 58 && !condensed) {
-          font(10.5, 600);
-          if (g.measureText(z[2]).width < w - 8) write(z[2], (left + right) / 2, cy0, "#fff", 10.5, "center", 600);
-        }
-      }
-      g.globalAlpha = !S.cluster || row.id === S.cluster || row.parent?.id === S.cluster ? 1 : 0.2;
-      if (!condensed) {
-        for (const a of row.workers) {
-          const parent = A[a.parent];
-          if (!parent || a.s < l || a.s >= r || !row.main.includes(parent)) continue;
-          const u = clip(X(mi(a.s, parent.e ?? a.s)), x0, x1);
-          line(u, bandY + row.mainY, u, bandY + row.subY, color);
-          line(u, bandY + row.subY, X(a.s) + 3, bandY + row.subY, color);
-        }
-      }
-      drawGoalRounds(row, row.main, false, condensed);
-      drawGoalRounds(row, row.workers, true, condensed);
-      g.restore();
-    }
+    renderKey();
+    renderTracks();
+    $("catalog-toggle").disabled = !viewRows.catalog.length;
+    $("more-count").textContent = "全部目标 · " + viewRows.catalog.length;
+    $("unowned-toggle").hidden = !viewRows.unowned.length;
+    $("unowned-toggle").textContent = "未归属 AI " + viewRows.unowned.length + " 轮";
   }
-
-  function goalHit(p) {
-    const t = time(p.x);
-    const row = labels.find((a) => p.y >= bandY + a.top && p.y < bandY + a.top + a.h);
-    const list = roundHits
-      .filter((h) => Math.abs(h.yy - p.y) <= 7 && p.x >= h.left - 3 && p.x <= h.right + 3)
-      .flatMap((h) => h.runs);
-    const ongoing = list.filter((a) => a.s <= t && a.e > t);
-    const ai = ongoing.length
-      ? ongoing[(ongoing.indexOf(A[S.ai]) + 1) % ongoing.length]
-      : list.sort((a, b) => Math.abs(a.s - t) - Math.abs(b.s - t))[0];
-    const label = row && row.name;
-    return { t, ai: p.left ? null : ai, peak: null, row: label, group: row?.parent?.id || row?.id };
-  }
-  function markGoals(t, u, z) {
-    const bg = darkMode ? "#171926" : "#ffffff";
-    for (const { left, right, yy, label, len, paper, alpha } of roundLabels) {
-      let cx = (left + right) / 2;
-      if (Math.abs(cx - u) < len / 2 + 8) cx = u < cx ? u + len / 2 + 9 : u - len / 2 - 9;
-      if (cx - len / 2 < left + 4 || cx + len / 2 > right - 4) continue;
-      g.globalAlpha = alpha;
-      box(cx - len / 2 - 3, yy - 5.5, len + 6, 11, paper, 2);
-      write(label, cx, yy + 0.2, ink, 10.5, "center", 600);
-      g.globalAlpha = 1;
-    }
-    for (const a of active(t)) {
-      if (!agentRow(a)) continue;
-      const yy = aY(a);
-      dot(u, yy, 4.3, agentRow(a)?.color || gray);
-      dot(u, yy, 2.35, bg);
-    }
-    if (z && relevant(z)) {
-      const row = opRow(z);
-      if (row) {
-        dot(u, bandY + row.frontY, 5.5, bg);
-        dot(u, bandY + row.frontY, 3.4, row.color);
-      }
+  function markTrack(z) {
+    const next = bars.get(z);
+    if (activeBar !== next) {
+      activeBar?.classList.remove("marked");
+      next?.classList.add("marked");
+      activeBar = next;
     }
   }
   function selectRound(a, t = a.s) {
@@ -2423,16 +2522,14 @@ function mountTrajectory(day, goals, previous, palette) {
     const count = aiRows.filter((a) => a.child).length;
     $("childCount").textContent = count ? "含 " + count + " 个子代理回合" : "";
     $("cycle").hidden = !byGoal() || empty;
-    syncGoals();
+    syncRows();
     showFamily(A[S.ai]);
   }
   root.querySelectorAll("button[data-view]").forEach((el) => {
     el.onclick = () => {
       const view = el.dataset.view;
       if (view !== S.layout) {
-        const playing = !!frame || !!rowTween?.resume;
-        change({ layout: view, app: null, cat: null, cluster: null });
-        if (playing && !moving && !frame) startPlay();
+        change({ layout: view, cat: null, cluster: null });
       }
     };
   });
@@ -2563,8 +2660,6 @@ function mountTrajectory(day, goals, previous, palette) {
     const d = mi(end - begin, ma(40, closing - first + pad * 2));
     const left = clip((first + closing - d) / 2, begin, end - d);
     const v = {
-      unfold: null,
-      exposed: !a?.goal ? "ai" : null,
       scene: cue.id,
       l: left,
       r: left + d,
@@ -2578,7 +2673,6 @@ function mountTrajectory(day, goals, previous, palette) {
     if (!a) v.layout = "overview";
     change(v, savePosition && S.scene !== cue.id);
     if (play) startPlay();
-    const stage = $("stage");
     if (stage.getBoundingClientRect().bottom > window.innerHeight + 48 || stage.getBoundingClientRect().top < 0)
       stage.scrollIntoView({ block: "nearest", behavior: reduce.matches ? "instant" : "smooth" });
   }
@@ -2648,14 +2742,14 @@ function mountTrajectory(day, goals, previous, palette) {
           button(range(q.l, q.r), "crumb", () => back(i)),
         );
       }
-      tr.append(element("span", "", "›"), element("strong", "", range(S.l, S.r)));
     }
     if (history.length && (!daily || S.cluster || S.cat || S.app)) {
-      const last = button("↶  返回上一步", "undo", () => back());
-      last.title = "Esc";
+      const last = button("↶ 返回", "undo", () => back());
+      last.title = "返回上一步（Esc）";
+      last.setAttribute("aria-label", "返回上一步");
       tr.append(last);
     }
-    $("range").hidden = !daily;
+    $("range").hidden = false;
     $("replay-event").onclick = () => runEvent(cues.get(S.scene), true);
     $("leave-event").onclick = () => {
       const i = history.findLastIndex((q) => !q.scene);
@@ -2675,51 +2769,79 @@ function mountTrajectory(day, goals, previous, palette) {
   }
 
   const catalogPanel = $("catalog-panel"),
-    fieldSearch = $("find-goal");
-  let currentBranch = null,
-    restoreControl = null;
-  function closeCatalog(restore = false) {
+    fieldSearch = $("find-goal"),
+    catalogList = $("catalog-items");
+  let catalogMode = null,
+    currentBranch = null,
+    restoreControl = null,
+    tab = "front",
+    detailApp = null,
+    sessionId = null;
+  function catalogState() {
+    if (!catalogMode) return null;
+    return {
+      mode: catalogMode,
+      kind: currentBranch?.kind,
+      id: currentBranch?.id,
+      query: fieldSearch.value,
+      tab,
+      detailApp,
+      sessionId,
+      scroll: catalogList.scrollTop,
+    };
+  }
+  function closeCatalog(focus = false) {
+    const control = restoreControl;
+    control?.setAttribute("aria-expanded", "false");
     catalogMode = null;
     catalogPanel.hidden = true;
-    for (const node of $("organize").querySelectorAll("button")) node.setAttribute("aria-expanded", "false");
-    if (restore) (restoreControl?.isConnected ? restoreControl : $("catalog-toggle")).focus({ preventScroll: true });
+    if (catalogPanel.parentElement === lanes) $("organize").parentElement.after(catalogPanel);
     currentBranch = null;
     restoreControl = null;
+    if (focus) control?.focus({ preventScroll: true });
   }
-  function openCatalog(mode, branch = null, saved = null) {
-    if (mode === catalogMode && currentBranch?.id === branch?.id && mode !== "branch") {
-      closeCatalog();
+  function restoreCatalog(saved) {
+    if (!saved) return;
+    const branch =
+      saved.mode === "row"
+        ? Array.from(tracks.values()).find((row) => row.kind === saved.kind && row.id === saved.id)
+        : null;
+    if (saved.mode === "row" ? !branch : !byGoal()) return;
+    openCatalog(saved.mode, branch, saved);
+  }
+  function openCatalog(mode, row = null, saved = null) {
+    if (!saved && mode === catalogMode && row === currentBranch) {
+      closeCatalog(true);
       return;
     }
-    restoreControl = document.activeElement;
-    currentBranch = branch;
+    closeCatalog();
     catalogMode = mode;
+    currentBranch = row;
+    tab = saved?.tab || (row && !row.front.length ? "ai" : "front");
+    sessionId = saved?.sessionId ?? null;
+    detailApp = saved?.detailApp ?? null;
+    if (row) {
+      const track = Array.from(tracks).find(([, r]) => r === row)?.[0];
+      restoreControl = track.previousElementSibling;
+      track.parentElement.after(catalogPanel);
+    } else restoreControl = $(mode === "all" ? "catalog-toggle" : "unowned-toggle");
+    restoreControl.setAttribute("aria-expanded", "true");
     catalogPanel.hidden = false;
     fieldSearch.value = saved?.query || "";
-    for (const [id, key] of [
-      ["catalog-toggle", "all"],
-      ["loose-toggle", "loose"],
-      ["unowned-toggle", "ai"],
-    ])
-      $(id).setAttribute("aria-expanded", String(key === mode));
-    fieldSearch.hidden = mode === "loose";
-    $("catalog-items").scrollTop = 0;
+    fieldSearch.hidden = !!row && !row.rest;
     populateCatalog();
-    if (saved) {
-      $("catalog-items").scrollTop = saved.scroll;
-      return;
-    }
+    catalogList.scrollTop = saved?.scroll || 0;
+    if (saved) return;
     if (!fieldSearch.hidden) fieldSearch.focus({ preventScroll: true });
-    if (catalogPanel.getBoundingClientRect().bottom > window.innerHeight)
+    if (catalogPanel.getBoundingClientRect().bottom > window.innerHeight - 54)
       catalogPanel.scrollIntoView({ block: "nearest", behavior: reduce.matches ? "instant" : "smooth" });
   }
   $("catalog-close").onclick = () => closeCatalog(true);
   $("catalog-toggle").onclick = () => openCatalog("all");
-  $("loose-toggle").onclick = () => openCatalog("loose");
   $("unowned-toggle").onclick = () => openCatalog("ai");
   fieldSearch.oninput = () => {
     populateCatalog();
-    $("catalog-items").scrollTop = 0;
+    catalogList.scrollTop = 0;
   };
   fieldSearch.onkeydown = (e) => {
     if (e.key === "Escape") {
@@ -2727,210 +2849,217 @@ function mountTrajectory(day, goals, previous, palette) {
       e.stopPropagation();
       closeCatalog(true);
     }
-    if (e.key === "Enter") $("catalog-items").querySelector("button")?.click();
+    if (e.key === "Enter") catalogList.querySelector("button")?.click();
   };
-  function chooseRow(row, first = false) {
-    const focus = first ? row.first : S.mark;
-    const isGoal = !row.extra;
+  function pinRow(row) {
+    const goal = row.kind === "goals";
+    const time = row.front.length ? middleOf(row.front[0]) : ma(S.l, row.rounds[0].s);
     closeCatalog();
     change({
-      pin: isGoal ? row.id : null,
-      unfold: isGoal ? row.id : null,
-      exposed: row.extra || null,
+      [goal ? "pin" : "pinApp"]: row.id,
       ai: null,
-      scene: null,
-      mark: focus,
-      app: null,
-      cat: null,
       cluster: null,
+      cat: null,
+      scene: null,
+      mark: time,
+      showAI: S.showAI || !row.front.length,
     });
-    $("stage").scrollIntoView({ block: "nearest", behavior: reduce.matches ? "instant" : "smooth" });
+    const picked = viewRows.blocks.find((b) => b.kind === row.kind)?.shown.find((item) => item.id === row.id);
+    if (picked) {
+      openCatalog("row", picked);
+      restoreControl?.focus({ preventScroll: true });
+    }
   }
   function populateCatalog() {
-    if (!catalogMode) return;
-    const mode = catalogMode;
-    const loose = mode === "loose",
-      singles = mode === "ai",
-      details = mode === "branch";
     const row = currentBranch;
-    const items = $("catalog-items");
-    const list = loose
-      ? categories.filter((x) => x.extra !== "ai")
-      : singles
-        ? categories.find((x) => x.extra === "ai")?.rounds || []
-        : details
-          ? [...row.front, ...row.rounds].sort((a, b) => (a.s ?? a[0]) - (b.s ?? b[0]))
-          : listing;
-    $("catalog-title").textContent = details
-      ? (row.parent?.name || row.name) + " · " + (row.parent ? row.name : "明细")
-      : loose
-        ? "其他活动分类"
-        : singles
-          ? "未归属的 AI"
-          : "全部目标";
-    $("catalog-stats").textContent = details
-      ? row.note || "按发生时间排列"
-      : loose
-        ? "按类别定位到轨迹"
-        : singles
-          ? "缺少可靠的目标证据"
-          : "按选段内实际投入排序";
-    if (singles) {
-      const sources = new Map();
-      for (const a of list) {
-        const src = a.source || a.app;
-        sources.set(src, (sources.get(src) || 0) + 1);
-      }
-      $("catalog-stats").textContent = Array.from(sources, ([name, n]) => name + " " + n + " 轮").join(" · ");
+    const list = row?.rest || (catalogMode === "all" ? viewRows.catalog : null);
+    const tabs = $("catalog-tabs"),
+      filters = $("catalog-filters"),
+      stats = $("catalog-stats"),
+      focus = $("isolate-goal");
+    tabs.replaceChildren();
+    filters.replaceChildren();
+    filters.classList.remove("source-list");
+    const singleApp = row?.kind === "apps" || row?.kind === "loose";
+    focus.hidden = !row || !!row.rest || !(singleApp || row.kind === "goals");
+    if (singleApp) {
+      focus.textContent = S.app === row.id ? "显示全部应用" : "仅看此应用";
+      focus.onclick = () => appFilter(row.id);
+    } else {
+      focus.textContent = row && S.cluster === row.id ? "取消聚焦" : "聚焦此目标";
+      focus.onclick = () => isolate({ cluster: S.cluster === row.id ? null : row.id, cat: null, app: null });
     }
-    const query = fieldSearch.value.trim().toLowerCase();
-    fieldSearch.placeholder = singles || details ? "查找应用、代理或时间" : "查找目标或应用";
+    $("catalog-title").textContent = row?.name || (list ? "全部目标" : "未归属的 AI");
+    stats.textContent = list ? "按选段内的前台用时排序" : row ? "" : "缺少可靠的目标证据";
+    fieldSearch.placeholder = list ? "查找目标或应用" : "查找应用、代理或时间";
     fieldSearch.setAttribute("aria-label", fieldSearch.placeholder);
-    const output = [],
-      longest = loose || mode === "all" ? ma(1, ...list.map((a) => a.seconds)) : 1;
-    for (const item of list) {
-      let title,
-        meta,
-        value,
-        action,
-        tint,
-        ratio = 0;
-      if (!details && !singles) {
-        title = item.name;
-        const apps = [...new Set(item.front.map((z) => z[2]))];
-        meta = loose
-          ? item.front.length + " 段 · " + apps.slice(0, 3).join("、")
-          : [
-              item.sessions.length > 1 ? item.sessions.length + " 会话" : "",
-              item.rounds.length ? item.rounds.length + " 轮" : "",
-              apps.slice(0, 3).join("、"),
-            ]
-              .filter(Boolean)
-              .join(" · ");
-        value = item.seconds ? shareTime(item.seconds) : "仅 AI";
-        action = () => chooseRow(item, true);
-        tint = item.color;
-        ratio = item.seconds / longest;
-      } else if (Array.isArray(item)) {
-        title = item[2];
-        meta = tm(item[0], true) + " – " + tm(item[1], true) + " · 前台";
-        value = dur(item[1] - item[0]);
-        tint = row.color;
-        action = () => {
-          closeCatalog();
-          zoom(item[0] - 45, item[1] + 45, (item[1] + item[0]) / 2);
-          $("stage").scrollIntoView({ block: "nearest" });
-        };
-      } else {
-        title = (item.child ? "子代理 · " : "") + item.app;
-        meta = tm(item.s, true) + " · " + (item.source || item.app) + " · " + (item.e ? roundEnd(item) : "结束未知");
-        value = item.e ? dur(item.e - item.s) : "—";
-        action = () => {
-          closeCatalog();
-          runEvent(allCues[item.id], false);
-        };
-        tint = agentInk(item.app);
+    const query = fieldSearch.value.trim().toLowerCase(),
+      out = [];
+    const result = (title, meta, value, color, action, weight = 0) => {
+      if (query && !(title + " " + meta).toLowerCase().includes(query)) return;
+      const node = button(null, "result-item", action);
+      node.style.setProperty("--swatch", color);
+      node.style.setProperty("--weight", weight * 100 + "%");
+      node.append(element("strong", "", title), element("small", "", meta), element("span", "", value));
+      node.title = [title, meta, value].join(" · ");
+      out.push(node);
+    };
+    const option = (host, label, pressed, apply, color) => {
+      const node = button(null, "", () => {
+        const i = Array.from(host.children).indexOf(node);
+        apply();
+        populateCatalog();
+        catalogList.scrollTop = 0;
+        host.children[i]?.focus({ preventScroll: true });
+      });
+      node.setAttribute("aria-pressed", String(pressed));
+      if (color) node.append(appDot(color));
+      node.append(label);
+      host.append(node);
+      return node;
+    };
+    if (list) {
+      const longest = ma(1, list[0]?.seconds || 0);
+      for (const item of list) {
+        const notes = item.kind === "goals" ? appAmounts(item) : item.front.length + " 段";
+        const meta = [notes, item.rounds.length ? item.rounds.length + " 轮 AI" : ""].filter(Boolean).join(" · ");
+        result(
+          item.name,
+          meta,
+          item.seconds ? trackTime(item.seconds) : "仅 AI",
+          item.kind === "goals" ? goalColor(item.id) : appColor(item.id),
+          () => pinRow(item),
+          item.seconds / longest,
+        );
       }
-      if (query && !(title + " " + meta).toLowerCase().includes(query)) continue;
-      const entry = button(null, "result-item", action);
-      entry.style.setProperty("--swatch", tint);
-      entry.style.setProperty("--weight", ratio * 100 + "%");
-      entry.append(element("strong", "", title), element("small", "", meta), element("span", "", value));
-      entry.title = title + " · " + meta + " · " + value;
-      output.push(entry);
-    }
-    items.replaceChildren(...output);
-    if (!output.length) items.append(element("p", "empty", "未找到匹配的记录"));
-  }
-  function chooseLabel(row) {
-    pause();
-    if (row.parent) {
-      openCatalog("branch", row);
-      return;
-    }
-    if (row.extra) {
-      openCatalog(row.extra === "ai" ? "ai" : "branch", row);
-      return;
-    }
-    const id = row.id;
-    const isOpen = S.unfold === id;
-    closeCatalog();
-    change({
-      unfold: isOpen ? null : id,
-      pin: id,
-      exposed: null,
-      cluster: null,
-      cat: null,
-      app: null,
-      scene: null,
-      ai: null,
-    });
-    $("row-hits")
-      .querySelector('[data-lane="' + id + '"]')
-      ?.focus({ preventScroll: true });
-  }
-  function syncGoals() {
-    const control = $("row-hits");
-    $("organize").hidden = control.hidden = !byGoal();
-    if (!byGoal() || empty) {
-      $("organize").hidden = true;
-      control.replaceChildren();
-      return;
-    }
-    const fragment = document.createDocumentFragment();
-    const allSeconds = listing.reduce((v, row) => v + row.seconds, 0);
-    $("more-count").textContent = "全部目标 · " + listing.length;
-    $("catalog-toggle").disabled = !listing.length;
-    $("rank-hint").textContent = "目标合计 " + shareTime(allSeconds);
-    const filter = $("isolate-goal");
-    filter.hidden = !S.unfold || !goalRows.has(S.unfold);
-    filter.textContent = S.cluster === S.unfold ? "取消聚焦" : "聚焦此目标";
-    filter.onclick = () => isolate({ cluster: S.cluster === S.unfold ? null : S.unfold, cat: null, app: null });
-    const unknown = categories.find((a) => a.extra === "ai");
-    const loose = categories.filter((a) => a.extra !== "ai");
-    $("unowned-toggle").hidden = !unknown;
-    $("unowned-toggle").textContent = "未归属 AI " + (unknown?.rounds.length ?? 0) + " 轮";
-    $("loose-toggle").hidden = !loose.length;
-    $("loose-toggle").textContent = "活动分类";
-    $("loose-toggle").setAttribute("aria-label", "查看未识别工作、疑似干扰和其他活动");
-    $("loose-toggle").title = loose.map((row) => row.name + " " + shareTime(row.seconds)).join(" · ");
-    for (const row of labels) {
-      const hit = button(null, "label-hit", () => chooseLabel(row));
-      hit.dataset.lane = (row.parent ? "part-" : "") + (row.id.description || String(row.id));
-      const parts = row.sessions.length;
-      const key = row.parent?.name || row.name;
-      hit.setAttribute(
-        "aria-label",
-        [
-          key,
-          row.parent ? row.name : "",
-          shareTime(row.seconds),
-          parts > 1 ? parts + " 个会话" : "",
-          row.rounds.length + " 个 AI 回合",
-          row.extra || row.parent ? "查看明细" : row.open ? "收起" : "展开",
+    } else {
+      const goal = row?.kind === "goals";
+      const sessions = goal ? trackSessions(row, day.timeline.display_groups, S.l, S.r) : [];
+      const parts = sessions.length > 1 || sessions[0]?.note || sessions[0]?.attached;
+      const includeTurns = !row || S.showAI || !row.front.length;
+      if (row?.front.length) {
+        if (!includeTurns && tab === "ai") tab = "front";
+        if (!parts && tab === "session") tab = "front";
+        option(tabs, "前台 " + row.front.length + " 段", tab === "front", () => {
+          tab = "front";
+        });
+        if (includeTurns && row.rounds.length) {
+          const workers = row.rounds.filter((a) => a.child).length;
+          option(
+            tabs,
+            "AI " + row.rounds.length + " 轮" + (workers ? " · 含子代理 " + workers + " 轮" : ""),
+            tab === "ai",
+            () => {
+              tab = "ai";
+            },
+          );
+        }
+        if (parts)
+          option(tabs, "来源 " + sessions.length, tab === "session", () => {
+            tab = "session";
+          });
+      }
+      let items;
+      if (!row || tab === "ai") items = row?.rounds || viewRows.unowned;
+      else if (tab === "session") {
+        const current = sessions.find((part) => part.id === sessionId) || sessions[0];
+        filters.classList.add("source-list");
+        sessions.forEach((part, i) => {
+          const label =
+            part.name +
+            (sessions.length > 1 ? " " + (i + 1) : "") +
+            " · " +
+            tm(part.first) +
+            " · " +
+            (part.seconds ? trackTime(part.seconds) : "仅 AI");
+          const choice = option(filters, element("span", "source-label", label), part === current, () => {
+            sessionId = part.id;
+            seekTo(ma(S.l, part.first));
+          });
+          choice.title = [label, part.note].filter(Boolean).join(" · ");
+          const strip = element("span", "source-strip");
+          strip.setAttribute("aria-hidden", "true");
+          strip.style.setProperty("--turn-ink", goalColor(row.id));
+          for (const z of part.front) {
+            const segment = element("i", "source-front");
+            spanPosition(segment, z[0], z[1]);
+            strip.append(segment);
+          }
+          if (includeTurns)
+            for (const a of part.rounds) {
+              const mark = element("i", a.child ? "source-child" : "source-agent");
+              spanPosition(mark, a.s, a.e);
+              strip.append(mark);
+            }
+          choice.append(strip);
+        });
+        stats.textContent = [
+          current.note,
+          current.attached ? "含同任务的其他前台记录 " + trackTime(current.attached) : "",
         ]
           .filter(Boolean)
-          .join("，"),
-      );
-      if (!row.parent && !row.extra) hit.setAttribute("aria-expanded", String(row.open));
-      const reason = row.note || row.sessions.find((r) => r.note)?.note || "";
-      hit.title = [
-        row.name,
-        reason,
-        shareTime(row.seconds),
-        row.rounds.length + " 个 AI 回合",
-        row.parent || row.extra ? "查看明细" : row.open ? "收起" : "展开来源",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      hit.style.cssText =
-        "top:" + (bandY + row.top) + "px;width:" + (x0 - 3) + "px;height:" + row.h + "px;--hue:" + row.color;
-      fragment.append(hit);
+          .join(" · ");
+        items = [...current.front, ...(includeTurns ? current.rounds : [])].sort(
+          (a, b) => (a.s ?? a[0]) - (b.s ?? b[0]),
+        );
+      } else {
+        if (row.apps.length > 1) {
+          option(filters, "全部应用", !detailApp, () => {
+            detailApp = null;
+          });
+          for (const app of row.apps)
+            option(
+              filters,
+              appLabel(app.id) + " " + trackTime(app.seconds),
+              app.id === detailApp,
+              () => {
+                detailApp = app.id;
+                seekTo(middleOf(app.front[0]));
+              },
+              app.id,
+            );
+        }
+        items = row.apps.find((a) => a.id === detailApp)?.front || row.front;
+      }
+      for (const item of items) {
+        if (Array.isArray(item)) {
+          const time = range(ma(S.l, item[0]), mi(S.r, item[1]), true);
+          const caption = goal
+            ? item[5] === row.name
+              ? ""
+              : item[5]
+            : item[9]
+              ? goalTitle(item[9])
+              : looseNames[item[4]];
+          result(
+            appLabel(item[2]),
+            [time, caption].filter(Boolean).join(" · "),
+            trackTime(segmentTime(item)),
+            appColor(item[2]),
+            () => {
+              seekTo(middleOf(item));
+              for (const el of catalogList.children) el.removeAttribute("aria-current");
+              catalogList.children[items.indexOf(item)]?.setAttribute("aria-current", "true");
+            },
+          );
+        } else {
+          const source = (item.child ? "子代理 · " : "") + item.app;
+          result(
+            source,
+            tm(item.s, true) + " · " + (item.source || item.app) + " · " + (item.e ? roundEnd(item) : "结束未知"),
+            item.e ? trackTime(item.e - item.s) : "—",
+            agentInk(item.app),
+            () => {
+              closeCatalog();
+              runEvent(allCues[item.id], false);
+            },
+          );
+        }
+      }
     }
-    control.replaceChildren(fragment);
-    if (catalogMode) populateCatalog();
+    catalogList.replaceChildren(...out);
+    if (!out.length) catalogList.append(element("p", "empty", "未找到匹配的记录"));
   }
-
   const matched = A.filter((a) => a.goal).length;
   const assigned = workers.filter((a) => a.goal).length;
   $("coverage").textContent = !day.task_book
@@ -2949,89 +3078,86 @@ function mountTrajectory(day, goals, previous, palette) {
 
   function setup() {
     useUnit(S.r - S.l);
-    let t = new Map();
-    for (let z of O) if (z[1] > S.l && z[0] < S.r) t.set(z[2], (t.get(z[2]) || 0) + mi(S.r, z[1]) - ma(S.l, z[0]));
-    rowStats = t;
-    rows = [...t.keys()].sort((a, b) => t.get(b) - t.get(a));
-    if (rows.length > 7) {
-      rows = rows.slice(0, 6);
-      if (S.app && !rows.includes(S.app)) rows[5] = S.app;
-      rows.push("其余应用");
-    }
-    if (!rows.length) rows = ["无记录"];
-    rowIndex = new Map(rows.map((a, i) => [a, i]));
     aiRows = A.filter((a) => a.s < S.r && (a.e == null ? a.s >= S.l : a.e > S.l));
-    if (byGoal()) setupGoalRows();
     activeT = matching(S);
+    viewRows = trackRows(O, aiRows, S, D.clusterNames, applications);
   }
-  function bounds(nextBandH) {
+  function bounds() {
     W = C.clientWidth;
     tiny = W < 690;
-    x0 = leftInset();
-    x1 = W - (tiny ? 9 : focused ? 36 : 24);
-    bh = tiny ? 18 : 20;
-    dy = tiny ? 12 : 13;
-    bandH = byGoal() ? goalHeight : (nextBandH ?? (byApp() ? bh * rows.length : 28));
-    let n = ma(
-      1,
-      aiRows.reduce((p, a) => ma(p, a.row + 1), 0),
-    );
-    y0 = 28;
-    y1 = y0 + (W < 500 ? 102 : tiny ? 118 : W < 970 ? 130 : matchMedia("(max-height:800px)").matches ? 130 : 152);
-    topY = y1 + 15;
-    bandY = y1 + 28;
-    aiY = bandY + bandH + 22;
-    const bottomPad = !tiny ? ma(16, 25 - (n - 1) * dy) : 15;
-    H = byGoal() ? bandY + goalHeight + 3 : Math.ceil(aiY + (n - 1) * dy + bottomPad);
+    const stacked = W < 566;
+    // Keep the switch in the same place across all three views. On a narrow
+    // screen it shares the row heading so it doesn't add another toolbar row.
+    const toggleHost = $(stacked ? "track-body" : "app-toolbar");
+    if (toggleAI.parentElement !== toggleHost) {
+      if (stacked) toggleHost.prepend(toggleAI);
+      else toggleHost.append(toggleAI);
+    }
+    // All layouts use the same plot edges so switching keeps the time axis aligned.
+    x0 = stacked ? 5 : clip(Math.round(W * 0.215), 242, 258);
+    x1 = W - (tiny ? 29 : 36);
+    y0 = 27;
+    y1 = y0 + (stacked ? 92 : tiny ? 104 : W < 970 ? 114 : 132);
+    H = y1 + 34;
+    topY = y1 + (overview() ? 16 : 24);
+    stage.classList.toggle("stacked", stacked);
+    stage.style.setProperty("--label-width", x0 + "px");
+    stage.style.setProperty("--track-end", W - x1 + "px");
     C.style.height = H + "px";
-    let d = clip(devicePixelRatio, 1.5, 2.5);
+    const d = clip(devicePixelRatio, 1.5, 2.5);
     C.width = base.width = Math.ceil(W * d);
     C.height = base.height = Math.ceil(H * d);
     g.setTransform(C.width / W, 0, 0, C.height / H, 0, 0);
   }
-  function geometry() {}
   const y = (v) => y1 - ((y1 - y0) * v) / maxValue;
   function grid() {
-    let tick =
+    const size = tiny ? 53 : 65;
+    const tick =
       [1, 2, 5, 10, 15, 30, 60, 120, 180, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600].find(
-        (v) => (r - l) / v < (x1 - x0) / (tiny ? 59 : 68),
+        (v) => (r - l) / v < (x1 - x0) / (v < 60 ? size + 17 : size),
       ) || 21600;
-    let s = tick < 60;
-    for (let j = Math.ceil(l / tick); j * tick <= r; j++) {
-      let xx = X(j * tick);
-      line(xx, y0 - 8, xx, y1, darkMode ? "#b6dcff16" : "#253c6211");
-      line(xx, bandY - 5, xx, H - 7, darkMode ? "#b6dcff16" : "#314a6712");
-      line(xx, y1 + 1, xx, y1 + 5, "#9bafbc");
-      write(tm(tick * j, s), clip(xx, x0 + 6, x1 - 12), topY, gray, tiny ? 10 : 11.5, "center");
+    const step = ((x1 - x0) * tick) / (r - l),
+      first = Math.ceil(l / tick) * tick;
+    lanes.style.setProperty("--tick-size", step + "px");
+    lanes.style.setProperty("--tick-start", X(first) - x0 + "px");
+    for (let t = first; t <= r; t += tick) {
+      const xx = X(t);
+      line(xx, y0 - 5, xx, y1, darkMode ? "#b6dcff1a" : "#253c6215");
+      write(tm(t, tick < 60), clip(xx, 20, W - (tick < 60 ? 28 : 19)), topY, gray, tiny ? 10.5 : 11.5, "center");
     }
     for (let n = 0; n < maxValue + (focused ? 1 : 0); n += ticks) {
-      let yy = y(n);
+      const yy = y(n);
       g.setLineDash(n ? [2, 4] : []);
       line(x0, yy, x1, yy, n ? (darkMode ? "#93c4ef32" : "#56799735") : darkMode ? "#425972" : "#a8bece");
       g.setLineDash([]);
-      if (!tiny) write(focused ? n + "%" : n, x1 + 6, yy, gray, 10.5);
+      if (!tiny || n === 0 || n === maxValue)
+        write(focused ? n + "%" : n, x1 + (tiny ? 3 : 6), yy, gray, tiny ? 9.5 : 10.5);
     }
-    const name = focused
-      ? selection()
-        ? "前台占比"
-        : "目标集中度"
-      : S.cluster
-        ? D.clusterNames.get(S.cluster) || "选定目标"
-        : S.cat
-          ? cat[S.cat]
-          : S.app || (goals ? "目标切换" : "窗口切换");
-    const limit = tiny ? 5 : 8;
-    write(
-      name.length > limit ? name.slice(0, limit - 1) + "…" : name,
-      tiny ? 1 : 6,
-      y0 + 16,
-      ink,
-      tiny ? 11 : 12.5,
-      "left",
-      600,
-    );
-    write(focused ? "近 4 分钟" : "次 / " + shortName(), tiny ? 1 : 6, y0 + 34, gray, tiny ? 10 : 11.5);
-    if (tiny) write("0", x0 - 5, y1, gray, 10, "right");
+    if (!stage.classList.contains("stacked")) {
+      const name = focused ? (selection() ? "前台占比" : "目标集中度") : goals ? "目标切换" : "窗口切换";
+      const label = S.app ? appLabel(S.app) : S.cluster ? goalTitle(S.cluster) : cat[S.cat];
+      write(name, 6, y0 + 24, ink, 14, "left", 640);
+      write(focused ? "近 4 分钟" : "次 / " + shortName(), 6, y0 + 45, gray, 12);
+      if (label) {
+        let caption = label;
+        font(12);
+        while (caption.length > 1 && g.measureText(caption).width > x0 - 27) caption = caption.slice(0, -1);
+        write(caption + (caption === label ? "" : "…"), 6, y0 + 66, gray, 12);
+      }
+    }
+  }
+  function drawForeground() {
+    field(x0, y1 + 4, x1, y1 + 12);
+    box(x0, y1 + 4, x1 - x0, 8, darkMode ? "#ffffff15" : "#142a500e", 2);
+    for (let i = ma(0, index(l)); i < O.length && O[i][0] < r; i++) {
+      const z = O[i];
+      if (z[1] <= l) continue;
+      const left = ma(x0, X(z[0]));
+      g.globalAlpha = relevant(z) ? 1 : 0.15;
+      g.fillStyle = appColor(z[2]);
+      g.fillRect(left, y1 + 4, ma(1.2, mi(x1, X(z[1])) - left), 8);
+    }
+    g.restore();
   }
   function series(ts) {
     let interval = ma(0.1, (r - l) / mi(1200, ma(330, (x1 - x0) / 3.5))),
@@ -3076,7 +3202,7 @@ function mountTrajectory(day, goals, previous, palette) {
   function focusWave() {
     const filter = selection();
     const warning = S.cat === "distraction";
-    const step = (r - l) / mi(1900, ma(420, x1 - x0));
+    const step = (r - l) / mi(moving ? 640 : 1900, ma(420, x1 - x0));
     hitPeaks = [];
     rawDots = [];
     field(x0, y0 - 3, x1, y1 + 1);
@@ -3175,13 +3301,13 @@ function mountTrajectory(day, goals, previous, palette) {
     let raw = series(T),
       v = raw;
     field(x0, y0 - 5, x1, y1);
-    if (S.cat || S.app || S.cluster || emphasis < 1) {
+    if (selection()) {
       let p = trace(raw);
       fillTrace(p, darkMode ? "#516a8785" : "#d5e2ec85");
       g.strokeStyle = "#aec3d5";
       g.lineWidth = 1;
       g.stroke(p);
-      v = raw.map(([x, n, t]) => [x, mix(n, density(t, activeT), emphasis), t]);
+      v = raw.map(([x, n, t]) => [x, density(t, activeT), t]);
     }
     let p = trace(v);
     rawDots = v;
@@ -3269,196 +3395,12 @@ function mountTrajectory(day, goals, previous, palette) {
       dot(xx, yy, 3, red ? "#da5238" : blue);
     }
   }
-  function bandPos(z) {
-    let i = rowIndex.get(z[2]) ?? rows.length - 1;
-    return bandY + mix(14, bh * (i + 0.5), open);
-  }
-  function bands() {
-    let labelX = tiny ? 0 : 6;
-    if (open < 0.82) {
-      g.globalAlpha = 1 - open;
-      write(goals ? "工作目标" : "窗口光谱", labelX, bandY + 14, ink, tiny ? 11 : 12.5, "left", 600);
-      g.globalAlpha = 1;
-    }
-    if (open > 0.1) {
-      g.globalAlpha = open;
-      rows.forEach((name, i) => {
-        let cy = bandY + bh * (i + 0.5);
-        if (solo === i && pop > 0) {
-          g.globalAlpha = pop;
-          box(0, cy - bh / 2 + 1, x1, bh - 2, darkMode ? "#254762" : "#e5eff9", 6);
-          g.globalAlpha = open;
-        }
-        let nameShort = name.length > (tiny ? 8 : 12) ? name.slice(0, tiny ? 7 : 11) + "…" : name;
-        write(nameShort, labelX, cy, name === S.app ? blue : ink, tiny ? 10 : 11.5, "left", S.app === name ? 650 : 500);
-        if (!tiny && nameShort.length < 9 && rowStats.has(name)) {
-          let len = rowStats.get(name),
-            str = len < 60 ? len.toFixed(0) + "s" : (len / 60).toFixed(1) + "m";
-          if (g.measureText(nameShort).width + 33 < x0 - labelX) write(str, x0 - 8, cy, gray, 10, "right");
-        }
-        line(x0, cy + bh * 0.5, x1, cy + bh * 0.5, darkMode ? "#2b3f56" : "#e7edef");
-      });
-      g.globalAlpha = 1;
-    }
-    field(x0, bandY - 2, x1, aiY - 11);
-    const flat = open < 0.02,
-      cap = flat ? 1.45 : 0.8;
-    if (flat) box(x0, bandY + 1, x1 - x0, 26, darkMode ? "#233447" : "#eff3f5", 5);
-    // Collapse the same objective across apps, retaining the original
-    // operations for hit-testing, filters, expansion and window mode.
-    const merged = goals && flat && !S.app;
-    const items = [];
-    const spanning = new Map();
-    let bi = 0;
-    for (let i = ma(0, index(l)); i < O.length && O[i][0] < r; i++) {
-      let z = O[i],
-        a = ma(x0, X(z[0])),
-        b = mi(x1, X(z[1]));
-      if (b <= a) continue;
-      let cy = bandPos(z),
-        kind = z[4],
-        h =
-          mix(kind === "distraction" ? 26 : kind === "work" ? 21 : 15, bh - 6, open) *
-          (1 - (z[2] !== rows[solo] ? pop * 0.83 : 0)),
-        w = b - a;
-      if (merged && z[9]) {
-        while (bi < D.blocks.length && D.blocks[bi].start <= z[0]) {
-          const block = D.blocks[bi++];
-          spanning.set(block.goal, block);
-          if (block.end <= l) continue;
-          const left = ma(x0, X(block.start)),
-            right = mi(x1, X(block.end));
-          const entry = [block.start, block.end, "", null, "work", block.name, null, null, block.style, block.goal];
-          items.push({ z: entry, a: left, b: right, w: right - left, cy, h, kind: "work" });
-        }
-        if (spanning.get(z[9])?.end > z[0]) continue;
-      }
-      items.push({ z, a, b, w, cy, h, kind });
-    }
-    for (let pass = 0; pass < 2; pass++)
-      for (let { z, a, b, w, cy, h, kind } of items) {
-        let ok = relevant(z);
-        if ((ok && kind === "distraction" ? 1 : 0) !== pass) continue;
-        const style = z[8] || { solid: stripe[kind], soft: "#bde7dc", ink: dark[kind] };
-        let c = style.solid,
-          wide = ma(kind === "distraction" ? cap : 0.68, w - (w > 7 ? 0.9 : 0));
-        const yy = cy - h / 2;
-        if (!ok) g.globalAlpha = 0.2;
-        if (w < 5) {
-          g.fillStyle = c;
-          g.fillRect(a, yy, wide, h);
-        } else {
-          let pastel = open > 0.6 && w > 17;
-          box(a, yy, wide, h, pastel ? style.soft : c, mi(4, w / 5));
-          if (pastel && h > 12) box(a, yy, 3, h, c, 1.3);
-          let name = merged && z[9] ? D.clusterNames.get(z[9]) : open > 0.6 || goals ? z[5] || z[2] : z[2];
-          font(11, 550);
-          if (h > 12 && w > g.measureText(name).width + 14)
-            write(name, (a + b) / 2, cy, pastel ? style.ink : "#fff", 11, "center", 550);
-        }
-        g.globalAlpha = 1;
-      }
-    g.restore();
-  }
-  function symbol(x, b, k, c) {
-    g.beginPath();
-    g.fillStyle = c;
-    if (k === "start") {
-      g.moveTo(x, b - 5);
-      g.lineTo(x - 4.7, b + 3.5);
-      g.lineTo(x + 4.7, b + 3.5);
-      g.closePath();
-    } else if (k === "blocked_waiting") {
-      g.moveTo(x - 5, b);
-      g.lineTo(x, b - 5);
-      g.lineTo(x + 5, b);
-      g.lineTo(x, b + 5);
-      g.closePath();
-    } else g.arc(x, b, 3.6, 0, 7);
-    g.fill();
-  }
-  function aY(a) {
-    if (!byGoal()) return aiY + a.row * dy;
-    const row = agentRow(a);
-    if (!row) return H;
-    return bandY + (a.child ? row.subY : row.mainY);
-  }
-  function agents() {
-    let first = tiny ? 0 : 6;
-    write("AI 执行", first, aiY + 1, ink, tiny ? 11 : 12.5, "left", 600);
-    if (!tiny && H - aiY > 23) write(S.ai === null ? "点选回合" : "已选回合", first, aiY + 17, gray, 10.5);
-    if (!aiRows.length) {
-      write("没有已记录的回合", x0, aiY, gray, 11.5);
-      return;
-    }
-    field(x0 - 5, aiY - 11, x1 + 5, H);
-    for (let i = 0; i < lanes.length; i++) {
-      let b = aiY + i * dy;
-      if (b < H) line(x0, b, x1, b, darkMode ? "#3c3750" : "#e9e6f0");
-    }
-    A.forEach((a) => {
-      let u = X(a.s),
-        v = X(a.e || a.s),
-        yy = aY(a);
-      if (v < x0 - 5 || u > x1 + 5) return;
-      let selected = S.ai === a.id,
-        activeCol = agentInk(a.app);
-      if (a.e) {
-        let aa = ma(x0, u),
-          bb = mi(x1, v),
-          w = bb - aa;
-        if (w > 0) {
-          box(aa, yy - (w > 70 ? 8 : 2), w, w > 70 ? 16 : 4, activeCol + (selected ? "48" : w > 70 ? "23" : "99"), 3);
-          let label = roundLabel(a);
-          font(11);
-          if (w <= g.measureText(label).width + 22) label = a.app;
-          if (w > 70 && w > g.measureText(label).width + 22) write(label, (aa + bb) / 2, yy, ink, 11, "center", 500);
-        }
-        symbol(v, yy, a.status, activeCol);
-      }
-      symbol(u, yy, a.single && a.status !== "thinking_start" ? a.status : "start", activeCol);
-      if (!a.e && !a.single) dot(u, yy, 0.95, "white");
-    });
-    g.restore();
-  }
-  // Keep the waveform stationary: only the lane layer changes as the user
-  // switches views. Cache one exact time range, never a stretched raster.
-  let plate = null;
-  function drawWave() {
-    if (!focused) {
-      wave();
-      return;
-    }
-    const key = [l, r, W, x0, x1, y0, y1, C.width, S.cluster, S.cat, S.app].join("/");
-    if (plate?.key === key) {
-      g.save();
-      g.resetTransform();
-      g.clearRect(0, 0, plate.bitmap.width, plate.bitmap.height);
-      g.drawImage(plate.bitmap, 0, 0);
-      g.restore();
-      rawDots = plate.points;
-      hitPeaks = [];
-      return;
-    }
-    wave();
-    if (Math.abs(l - S.l) > 0.001 || Math.abs(r - S.r) > 0.001) return;
-    const bitmap = plate?.bitmap || document.createElement("canvas");
-    bitmap.width = C.width;
-    bitmap.height = Math.floor(((bandY - 3) * C.height) / H);
-    bitmap.getContext("2d").drawImage(C, 0, 0);
-    plate = { key, bitmap, points: rawDots };
-  }
   function baseRender() {
     if (!W || empty) return;
-    geometry();
     g.clearRect(0, 0, W, H);
     grid();
-    drawWave();
-    if (byGoal()) goalBands();
-    else {
-      bands();
-      agents();
-    }
+    wave();
+    if (!overview()) drawForeground();
     baseCtx.clearRect(0, 0, C.width, C.height);
     baseCtx.drawImage(C, 0, 0);
     overlay();
@@ -3538,7 +3480,7 @@ function mountTrajectory(day, goals, previous, palette) {
   };
   showSubtasks(null);
   function summary() {
-    const focusLabel = S.cluster ? D.clusterNames.get(S.cluster) || "选定目标" : S.app || cat[S.cat];
+    const focusLabel = S.cluster ? D.clusterNames.get(S.cluster) || "选定目标" : appLabel(S.app) || cat[S.cat];
     const times = focused ? T : activeT;
     $("switches").textContent = (lb(times, S.r) - lb(times, S.l)).toLocaleString("en-US");
     const unitLabel = $("switches").nextElementSibling;
@@ -3561,18 +3503,17 @@ function mountTrajectory(day, goals, previous, palette) {
     $("aiCount").textContent = aiRows.length;
     const visibleAgents = new Set(aiRows.map((a) => a.app));
     $("agent-key").replaceChildren(
-      ...[...new Set([...Object.keys(AGENT_INK), ...visibleAgents])]
-        .filter((name) => visibleAgents.has(name))
-        .map((name) => {
-          const label = document.createElement("span");
-          const mark = document.createElement("i");
-          mark.style.backgroundColor = agentInk(name);
-          label.append(mark, name);
-          return label;
-        }),
+      ...Array.from(visibleAgents, (name) => {
+        const label = element("span"),
+          mark = element("i");
+        mark.style.backgroundColor = agentInk(name);
+        label.append(mark, name);
+        return label;
+      }),
     );
     $("aiCount").nextElementSibling.textContent = day.task_book ? "个 AI 回合" : "个 AI 事件";
-    $("range").textContent = range(S.l, S.r, S.r - S.l < 3600 || S.l % 60 !== 0 || S.r % 60 !== 0);
+    $("range").textContent = range(S.l, S.r, S.r - S.l < 120);
+    $("range").title = range(S.l, S.r, true);
     root.querySelectorAll("[data-size]").forEach((el) => {
       const v = Number(el.dataset.size);
       const daily = S.l === begin && S.r === end;
@@ -3607,9 +3548,10 @@ function mountTrajectory(day, goals, previous, palette) {
     $("point-time").textContent = reading(t);
     $("density").textContent = "近 " + shortName() + (focused ? (selection() ? "占比" : "集中度") : "切换");
     const scrub = $("scrub");
-    scrub.value = String(t);
+    const progress = clip((t - l) / (r - l));
+    scrub.value = String(mix(S.l, S.r, progress));
     scrub.setAttribute("aria-valuetext", tm(t, true));
-    scrub.style.setProperty("--played", clip((t - S.l) / (S.r - S.l), 0, 1) * 100 + "%");
+    scrub.style.setProperty("--played", progress * 100 + "%");
     if (S.scene) updateStory(t);
 
     let n = index(t);
@@ -3618,9 +3560,9 @@ function mountTrajectory(day, goals, previous, palette) {
     if (z) {
       const swatch = document.createElement("i");
       swatch.className = "status";
-      swatch.style.background = z[8]?.solid || stripe[z[4]];
+      swatch.style.background = appColor(z[2]);
       const topic = document.createElement("span");
-      topic.textContent = z[5] || "";
+      topic.textContent = z[9] ? goalTitle(z[9]) : z[5] || looseNames[z[4]];
       info.append(swatch, z[2], topic);
     }
     $("track-pick").disabled = !z?.[7];
@@ -3647,7 +3589,9 @@ function mountTrajectory(day, goals, previous, palette) {
           " 个子代理回合" +
           (als.some((turn) => !turn.goal) ? " · 含未归属" : "")
         : "点选时间轴上的回合查看详情";
-      if (z) $("record").textContent = range(z[0], z[1], true) + " · " + dur(z[1] - z[0]);
+      if (z)
+        $("record").textContent =
+          range(z[0], z[1], true) + " · " + dur(z[1] - z[0]) + (!z[9] ? " · " + looseNames[z[4]] : "");
     } else {
       $("aiTitle").textContent = a ? roundLabel(a) : "没有已记录的执行回合";
       $("aiTitle").style.color = a ? agentInk(a.app) : "";
@@ -3683,24 +3627,22 @@ function mountTrajectory(day, goals, previous, palette) {
       z = at(t),
       dotY = focused ? focusAt(t, selection()) : nearestDot(x);
     if (focused && dotY !== null) dotY = y(dotY);
-    let ai = hot?.ai || A[S.ai];
-    if (ai && ai.e && (!byGoal() || hot?.ai)) {
-      const color = agentInk(ai.app);
-      let a = clip(X(ai.s), x0, x1),
+    const ai = S.showAI && (hot?.ai || A[S.ai]);
+    const brush = $("track-selection");
+    brush.hidden = true;
+    if (ai?.e) {
+      const a = clip(X(ai.s), x0, x1),
         b = clip(X(ai.e), x0, x1);
-      box(a, y0 - 7, b - a, aY(ai) - y0 + 8, color + "0b");
-      g.setLineDash([3, 3]);
-      for (let u of [a, b]) line(u, y0 - 5, u, aY(ai), color, 0.95);
-      g.setLineDash([]);
-      if (b - a > 98) {
-        if (X(ai.s) > x0 + 10) write(roundStart(ai), a, y0 - 3, color, 10.5, "center");
-        if (X(ai.e) < x1 - 10) write(roundEnd(ai), b, y0 - 3, color, 10.5, "center");
-      }
+      box(a, y0 - 7, b - a, y1 - y0 + 8, agentInk(ai.app) + "16");
     }
     if (drag && Math.abs(drag.x - drag.at) > 4) {
       let a = mi(drag.x, drag.at),
         b = ma(drag.x, drag.at),
         veil = darkMode ? "#0d1c2fbc" : "#f7f9fbd4";
+      brush.hidden = false;
+      brush.style.left = a + "px";
+      brush.style.width = b - a + "px";
+      brush.style.top = H + "px";
       box(x0, 23, a - x0, H - 25, veil);
       box(b, 23, x1 - b, H - 25, veil);
       box(a, 23, b - a, H - 25, "#21588c12");
@@ -3722,7 +3664,7 @@ function mountTrajectory(day, goals, previous, palette) {
       write(Math.round(v) + " 次", u, ma(y0 - 2, y(v) - 11), darkMode ? "#9dd5ff" : "#2b6090", 10.5, "center", 600);
     }
     let u = clip(x, x0, x1);
-    line(u, 23, u, H - 4, darkMode ? "#c1e0ff99" : "#1739518a", 1);
+    line(u, 23, u, H, darkMode ? "#b4b7d099" : "#52607a99", 1);
     if (dotY !== null) {
       dot(u, dotY, 7.5, "#1666b729");
       dot(u, dotY, 4.6, "#fff");
@@ -3730,21 +3672,14 @@ function mountTrajectory(day, goals, previous, palette) {
     }
     let label = tm(t, true) + "   " + reading(t),
       width = focused ? 134 : 118,
-      pos = clip(u - width / 2, 0, W - width);
+      pos = clip(u - width / 2, stage.classList.contains("stacked") ? 83 : 0, W - width);
+    if (stage.classList.contains("stacked"))
+      write(focused ? "近 4 分钟" : "次 / " + shortName(), x0, 11, gray, 11.5, "left", 550);
     box(pos, 0, width, 22, darkMode ? "#ebe7ff" : "#353250", 5);
     write(label, pos + width / 2, 11, darkMode ? "#201e35" : "#fff", 11.5, "center", 550);
-    if (byGoal()) markGoals(t, u, z);
-    else if (z && relevant(z)) {
-      let a = clip(X(z[0]), x0, x1),
-        b = clip(X(z[1]), x0, x1),
-        h = mix(26, bh - 5, open),
-        c = bandPos(z);
-      g.strokeStyle = darkMode ? "#e0ebff" : "#122f49";
-      g.lineWidth = 1.5;
-      g.beginPath();
-      g.roundRect(a - 1, c - h / 2, ma(3, b - a + 2), h, 2);
-      g.stroke();
-    }
+    lanes.style.setProperty("--cursor", ((u - x0) / (x1 - x0)) * 100 + "%");
+    if (S.app && !relevant(z)) z = null;
+    markTrack(z);
     inspector(t, z);
   }
   let frame = 0;
@@ -3762,7 +3697,7 @@ function mountTrajectory(day, goals, previous, palette) {
   }
 
   function seekTo(t) {
-    if (moving) redraw();
+    moving?.finish();
     pause();
     hot = null;
     $("tip").textContent = "";
@@ -3779,8 +3714,8 @@ function mountTrajectory(day, goals, previous, palette) {
     }
   };
   function startPlay() {
+    moving?.finish();
     if (frame) return;
-    if (moving) redraw();
     hot = null;
     $("tip").textContent = "";
     const duration = S.r - S.l;
@@ -3812,257 +3747,162 @@ function mountTrajectory(day, goals, previous, palette) {
     opts,
   );
   function halt() {
-    stopTween();
+    moving?.cancel();
+    moving = null;
     pause();
-    cancelAnimationFrame(moving);
     cancelAnimationFrame(pending);
-    moving = pending = 0;
+    pending = 0;
     hot = null;
     $("tip").textContent = "";
   }
-
-  // Stable operation / round objects index both layouts. A reversal samples
-  // the current pose rather than jumping to the old destination.
-  let rowTween = null;
+  // Read all positions together, including any frames already in motion.
   function captureLayout() {
-    if (rowTween) return rowTween.capture();
-    const top = bandY - 2;
+    if (moving) return moving.capture();
+    const rect = lanes.getBoundingClientRect();
     const positions = new Map();
-    for (const z of O) {
-      if (z[1] <= l || z[0] >= r) continue;
-      const row = byGoal() ? opRow(z) : null;
-      const center = row ? bandY + row.frontY : byGoal() ? H - 3 : bandPos(z);
-      const height = row
-        ? row.rounds.length
-          ? 9
-          : 12
-        : byGoal()
-          ? 1
-          : byApp()
-            ? bh - 6
-            : z[4] === "work"
-              ? 21
-              : z[4] === "distraction"
-                ? 26
-                : 15;
-      positions.set(z, {
-        y: center - top,
-        h: height,
-        c: row?.color || z[8].solid,
-        o: byGoal() && !row ? 0 : relevant(z) ? 1 : 0.22,
+    for (const [item, node] of bars) {
+      const box = node.getBoundingClientRect();
+      positions.set(item, {
+        top: box.top - rect.top,
+        height: box.height,
+        color: node.style.backgroundColor || node.style.getPropertyValue("--turn-ink") || gray,
+        alpha: node.classList.contains("dimmed") ? 0.19 : 1,
       });
     }
-    for (const a of aiRows) {
-      const row = byGoal() ? agentRow(a) : null;
-      const height = byGoal() ? (a.child ? 3 : 6) : a.e && X(a.e) - X(a.s) > 70 ? 14 : 5;
-      positions.set(a, { y: aY(a) - top, h: height, c: row?.color || agentInk(a.app), o: byGoal() && !row ? 0 : 0.94 });
-    }
-    const canvas = document.createElement("canvas"),
-      ratio = C.width / W;
-    canvas.width = C.width;
-    canvas.height = Math.ceil((H - top) * ratio);
-    canvas.getContext("2d").drawImage(C, 0, -Math.round(top * ratio));
-    return { top, h: H - top, canvas, positions };
+    return { l, r, mark, height: rect.height, positions };
   }
-  function shouldAnimate(old) {
-    return S.layout !== old.layout || S.unfold !== old.unfold || S.pin !== old.pin || S.exposed !== old.exposed;
-  }
-  function stopTween() {
-    if (!rowTween) return;
-    rowTween.layer.remove();
-    rowTween = null;
-    $("stage").classList.remove("moving-rows");
-    $("stage").style.removeProperty("height");
-    C.style.removeProperty("clip-path");
-  }
-  function moveRows(from, resume) {
-    redraw();
-    const to = captureLayout(),
-      stage = $("stage"),
-      layer = document.createElement("canvas");
-    const ratio = mi(1.75, C.width / W);
-    const height = ma(from.h, to.h);
-    layer.width = Math.ceil(W * ratio);
-    layer.height = Math.ceil(height * ratio);
-    layer.className = "passing-lanes";
+  // Interpolate the time window and moving rows on a single canvas.
+  // This keeps the waveform and the bars on the same clock and avoids
+  // per-frame layout work for thousands of foreground records.
+  function animateTracks(from, resume) {
+    const to = captureLayout();
+    const layer = element("canvas", "zoom-layer");
     layer.setAttribute("aria-hidden", "true");
-    layer.style.cssText = "width:100%;height:" + height + "px;top:" + to.top + "px";
-    stage.classList.add("moving-rows");
-    C.style.clipPath = "inset(0 0 " + to.h + "px 0)";
-    stage.append(layer);
-    const p = layer.getContext("2d");
-    p.scale(ratio, ratio);
+    const scale = mi(devicePixelRatio || 1, 2);
+    const height = ma(from.height, to.height);
+    layer.width = Math.ceil(W * scale);
+    layer.height = Math.ceil(height * scale);
+    layer.style.height = height + "px";
+    const ctx = layer.getContext("2d");
+    ctx.scale(scale, scale);
     const routes = [];
-    for (const [ref, a] of from.positions) {
-      const b = to.positions.get(ref);
-      if (!b || (!a.o && !b.o)) continue;
-      const ai = !Array.isArray(ref);
-      const first = ai ? ref.s : ref[0],
-        last = ai ? (ref.e ?? ref.s) : ref[1];
-      const x = clip(X(first), x0, x1),
-        w = ma(ai ? 2.5 : 1.02, mi(x1, X(last)) - x);
-      const origin = a.o ? a.y : b.y + mi(25, to.h - b.y);
-      const finish = b.o ? b.y : a.y + mi(25, from.h - a.y);
-      routes.push({ ref, ai, x, w, origin, finish, a, b });
+    for (const item of new Set([...from.positions.keys(), ...to.positions.keys()])) {
+      const a = from.positions.get(item),
+        b = to.positions.get(item);
+      const foreground = Array.isArray(item);
+      routes.push({
+        item,
+        start: foreground ? item[0] : item.s,
+        end: foreground ? item[1] : (item.e ?? item.s),
+        a: a || { ...b, alpha: 0 },
+        b: b || { ...a, alpha: 0 },
+        foreground,
+      });
     }
-    const smooth = (t) => t * t * (3 - 2 * t);
-    let h = from.h,
-      progress = 0;
-    const point = (v) => ({
-      y: mix(v.origin, v.finish, progress),
-      h: mix(v.a.h, v.b.h, progress),
-      o: mix(v.a.o, v.b.o, progress),
-      c: progress < 0.45 ? v.a.c : v.b.c,
-    });
-    const span = from.h === to.h ? 320 : 380;
-    const start = performance.now();
-    const flow = (rowTween = {
-      layer,
+    const before = from.r - from.l,
+      after = to.r - to.l;
+    const zooming = from.l !== to.l || from.r !== to.r;
+    const duration = zooming ? clip(230 + 42 * Math.abs(Math.log(after / before)), 260, 420) : 360;
+    for (const node of lanes.querySelectorAll(".label-hit,.track-heading")) {
+      node.animate([{ opacity: 0.25 }, { opacity: 1 }], { duration: 200, easing: "ease-out" });
+    }
+    let tick = 0,
+      k = 0,
+      h = from.height;
+    function cancel() {
+      cancelAnimationFrame(tick);
+      layer.remove();
+      lanes.classList.remove("zooming");
+      lanes.style.removeProperty("height");
+      moving = null;
+    }
+    function finish() {
+      cancel();
+      l = to.l;
+      r = to.r;
+      mark = to.mark;
+      baseRender();
+      if (resume) startPlay();
+    }
+    const transition = {
+      cancel,
+      finish,
       resume,
       capture() {
-        const canvas = document.createElement("canvas");
-        canvas.width = layer.width;
-        canvas.height = layer.height;
-        canvas.getContext("2d").drawImage(layer, 0, 0);
-        const positions = new Map(from.positions);
-        for (const v of routes) positions.set(v.ref, point(v));
-        return { h, top: to.top, canvas, positions };
-      },
-    });
-    const paint = (now) => {
-      if (flow !== rowTween) return;
-      const u = clip((now - start) / span, 0, 1);
-      const phase = smooth(u);
-      progress = phase;
-      h = mix(from.h, to.h, phase);
-      stage.style.height = h + to.top + "px";
-      p.clearRect(0, 0, W, height);
-      const alpha = mi(1, u * 5, (1 - u) * 5);
-      function image(data, amount) {
-        if (amount <= 0) return;
-        p.globalAlpha = amount;
-        p.drawImage(data.canvas, 0, 0, W, (data.canvas.height * W) / data.canvas.width);
-      }
-      if (u < 0.2) image(from, 1 - alpha);
-      else if (u > 0.8) image(to, 1 - alpha);
-      if (alpha > 0) {
-        p.save();
-        p.beginPath();
-        p.rect(0, 0, x0, h);
-        p.clip();
-        image(from, alpha * ma(0, 1 - 2.4 * u));
-        image(to, alpha * ma(0, 1 - 2.4 * (1 - u)));
-        p.restore();
-        p.globalAlpha = alpha * 0.22;
-        p.fillStyle = gray;
-        for (const v of routes) {
-          const opacity = mix(v.a.o, v.b.o, phase);
-          if (opacity < 0.015) continue;
-          const y = mix(v.origin, v.finish, phase);
-          const ht = mix(v.a.h, v.b.h, phase) * (1 - 0.38 * Math.sin(Math.PI * u));
-          p.globalAlpha = opacity * alpha;
-          p.fillStyle = v.a.c;
-          p.fillRect(v.x, y - ht * 0.5, v.w, ht);
-          if (v.a.c !== v.b.c) {
-            p.globalAlpha = alpha * opacity * phase;
-            p.fillStyle = v.b.c;
-            p.fillRect(v.x, y - ht * 0.5, v.w, ht);
-          }
-          if (v.ai && v.w > 12) {
-            p.fillRect(v.x, y - ht * 0.5 - 1, 1.6, ht + 2);
-            p.fillRect(v.x + v.w - 1.6, y - ht * 0.5 - 1, 1.6, ht + 2);
-          }
+        const positions = new Map();
+        for (const { item, a, b, start, end } of routes) {
+          if (end < l || start > r) continue;
+          positions.set(item, {
+            top: mix(a.top, b.top, k),
+            height: mix(a.height, b.height, k),
+            color: k < 0.5 ? a.color : b.color,
+            alpha: mix(a.alpha, b.alpha, k),
+          });
         }
-        p.globalAlpha = 0.6 * alpha;
-        p.fillStyle = gray;
-        p.fillRect(X(S.mark), 0, 1, h - 3);
-      }
-      p.globalAlpha = 1;
-      if (u < 1) {
-        moving = requestAnimationFrame(paint);
-        return;
-      }
-      stopTween();
-      moving = 0;
-      if (resume) startPlay();
+        return { l, r, mark, height: h, positions };
+      },
     };
-    paint(start);
+    moving = transition;
+    lanes.classList.add("zooming");
+    lanes.append(layer);
+    const started = performance.now();
+    function draw(now) {
+      if (moving !== transition) return;
+      const p = clip((now - started) / duration);
+      if (p >= 1) return finish();
+      k = p * p * (3 - 2 * p);
+      const span = before * Math.pow(after / before, k);
+      // An instant common to the two ranges stays anchored to its relative
+      // screen position. For a pure pan just slide the window.
+      const fraction = Math.abs(before - after) < 0.01 ? k : (span - before) / (after - before);
+      l = mix(from.l, to.l, fraction);
+      r = l + span;
+      mark = mix(from.mark, to.mark, fraction);
+      h = mix(from.height, to.height, k);
+      lanes.style.height = h + "px";
+      if (zooming) baseRender();
+      ctx.clearRect(0, 0, W, height);
+      for (const { start, end, a, b, foreground } of routes) {
+        if (start > r || end < l) continue;
+        const x = ma(x0, X(start));
+        const opacity = mix(a.alpha, b.alpha, k) * (foreground ? 1 : 0.72);
+        const y = mix(a.top, b.top, k);
+        const w = ma(1.4, mi(x1, X(end)) - x),
+          bh = mix(a.height, b.height, k);
+        ctx.globalAlpha = opacity;
+        ctx.fillStyle = a.color;
+        ctx.fillRect(x, y, w, bh);
+        if (a.color !== b.color) {
+          ctx.globalAlpha = opacity * k;
+          ctx.fillStyle = b.color;
+          ctx.fillRect(x, y, w, bh);
+        }
+      }
+      tick = requestAnimationFrame(draw);
+    }
+    draw(started);
   }
 
   function change(q, save = true) {
-    const wasPlaying = !!frame || !!rowTween?.resume;
     const sameExtent = (q.l ?? S.l) === S.l && (q.r ?? S.r) === S.r;
-    const rearrange =
-      (q.layout && q.layout !== S.layout) ||
-      (byGoal() && ["pin", "unfold", "exposed"].some((k) => k in q && q[k] !== S[k]));
-    const tweenFrom =
-      !instantMotion && !reduce.matches && sameExtent && rearrange && W && !empty ? captureLayout() : null;
-    halt();
-    let old = S;
+    const rearrange = ["layout", "pin", "pinApp", "app", "showAI"].some((k) => k in q && q[k] !== S[k]);
+    const animate = !instantMotion && !reduce.matches && W && !empty;
+    const tweenFrom = animate && (!sameExtent || moving || rearrange) ? captureLayout() : null;
+    const playing = !!frame || !!moving?.resume;
     if (save) {
       history.push({ ...S });
       if (history.length > 60) history.shift();
     }
-    const fromL = l,
-      fromR = r,
-      fromM = clip(mark, l, r),
-      fromOp = open,
-      fromBandH = bandH;
     const keepScene = q.scene !== undefined || !("l" in q || "ai" in q || ("cluster" in q && q.cluster !== null));
     S = { ...S, ...q, scene: keepScene ? (q.scene === undefined ? S.scene : q.scene) : null };
-    if (!sameExtent) {
-      if (save) {
-        S.unfold = null;
-        S.pin = null;
-        if (!("exposed" in q)) S.exposed = null;
-      }
-      closeCatalog();
-    }
-    if (!byGoal()) closeCatalog();
+    if (q.ai != null) S.showAI = true;
+    if (!sameExtent && save) S.pin = S.pinApp = null;
+    if (!sameExtent || rearrange || q.ai != null) closeCatalog();
     S.mark = clip(S.mark, S.l, S.r - 0.0001);
-    if (tweenFrom && shouldAnimate(old)) return moveRows(tweenFrom, wasPlaying);
-    if (byGoal() || old.layout === "goals" || S.scene || old.scene) return redraw();
-    setup();
-    const toBandH = byApp() ? (C.clientWidth < 690 ? 18 : 20) * rows.length : 28;
-    bounds(fromBandH);
-    summary();
-    solo = rows.indexOf(S.app || old.app);
-    let p0 = pop;
-    let start = performance.now(),
-      duration = reduce.matches || instantMotion ? 0 : 420,
-      fromF = old.cat || old.app || old.cluster,
-      filter = S.cat || S.app || S.cluster,
-      oldTimes = matching(old);
-    function tick(n) {
-      let h = duration ? clip((n - start) / duration) : 1,
-        k = 1 - (1 - h) ** 4,
-        ease = h * h * (3 - 2 * h);
-      let width = (fromR - fromL) * Math.pow((S.r - S.l) / (fromR - fromL), k);
-      let ratio = mix((fromM - fromL) / (fromR - fromL), (S.mark - S.l) / (S.r - S.l), k);
-      mark = mix(fromM, S.mark, k);
-      l = clip(mark - ratio * width, begin, end - width);
-      r = l + width;
-      open = mix(fromOp, +byApp(), ease);
-      const curBandH = h === 1 ? toBandH : mix(fromBandH, toBandH, ease);
-      if (Math.abs(curBandH - bandH) > 0.25 || (h === 1 && bandH !== toBandH)) bounds(curBandH);
-      pop = mix(p0, S.app ? 1 : 0, k);
-      if (fromF && !filter) {
-        activeT = oldTimes;
-        emphasis = 1 - k;
-      } else emphasis = filter && filter !== fromF ? k : 1;
-      if (h === 1) {
-        l = S.l;
-        r = S.r;
-        mark = S.mark;
-        open = +byApp();
-        moving = 0;
-        emphasis = 1;
-        activeT = matching(S);
-      }
-      baseRender();
-      if (h < 1) moving = requestAnimationFrame(tick);
-    }
-    moving = requestAnimationFrame(tick);
+    redraw();
+    const resume = playing && rearrange && sameExtent;
+    if (tweenFrom) animateTracks(tweenFrom, resume);
+    else if (resume) startPlay();
   }
   function back(i = history.length - 1) {
     if (i < 0) return;
@@ -4072,14 +3912,15 @@ function mountTrajectory(day, goals, previous, palette) {
   }
   function restore() {
     history = [];
-    change({ ...init(), layout: S.layout, mark: S.mark, ai: S.ai }, false);
+    change({ ...init(), layout: S.layout, mark: S.mark, ai: S.ai, app: S.app, showAI: S.showAI }, false);
   }
   function zoom(a, b, t, which = null) {
     const w = clip(b - a, 12, end - begin),
       left = clip((a + b - w) / 2, begin, end - w);
     const picked = A[S.ai];
     if (which == null && picked && picked.s < left + w && (picked.e ?? picked.s) >= left) which = picked.id;
-    change({ l: left, r: left + w, mark: t, app: null, cat: null, cluster: null, ai: which });
+    const focus = which != null ? { app: null, cat: null, cluster: null } : {};
+    change({ l: left, r: left + w, mark: t, ...focus, ai: which });
   }
   function around(t, d) {
     zoom(t - d / 2, t + d / 2, t);
@@ -4101,47 +3942,63 @@ function mountTrajectory(day, goals, previous, palette) {
     change(q);
   }
   function point(e) {
-    let b = C.getBoundingClientRect();
-    return { x: clip(e.clientX - b.left, x0, x1), y: e.clientY - b.top, left: e.clientX - b.left < x0 };
+    const b = C.getBoundingClientRect();
+    const target = e.target.closest(".track-band");
+    const x = clip(e.clientX - b.left, x0, x1);
+    return { x, y: e.clientY - b.top, target, row: tracks.get(target), left: e.clientX - b.left < x0 };
   }
   function identify(p) {
-    if (byGoal() && p.y >= bandY) return goalHit(p);
-    let { x, y: yy } = p,
-      ai = null,
-      peak = null,
-      row = null,
-      dist = 12;
-    if (yy >= aiY - 11) {
-      for (let a of aiRows) {
-        let err = Math.abs(aY(a) - yy),
-          u = X(a.s),
-          v = X(a.e || a.s);
-        if (x < u - 6 || x > v + 6 || err > 10) continue;
-        let delta = err + mi(Math.abs(x - u), Math.abs(x - v), 3);
-        if (delta < dist) {
-          ai = a;
-          dist = delta;
-        }
+    const t = time(p.x),
+      row = p.row;
+    if (!row) {
+      const peak = p.y <= y1 && hitPeaks.find((pt) => Math.hypot(p.x - pt[0], p.y - y(pt[1])) < 22);
+      const record = !overview() && p.y >= y1 + 3 && p.y <= y1 + 13 ? at(t) : null;
+      return { t: peak ? peak[2] : t, peak, record };
+    }
+    const height = p.target.clientHeight;
+    const yInLane = p.y + C.getBoundingClientRect().top - p.target.getBoundingClientRect().top;
+    const execution = row.kind === "execution";
+    if (S.showAI && row.rounds.length && (execution || !row.front.length || yInLane > height / 2 + 1)) {
+      const candidates = row.rounds.filter((a) => {
+        if (execution && Math.abs(yInLane - 5 - (a.row + 0.5) * row.pitch) > row.pitch / 2) return false;
+        return X(a.s) - 3 <= p.x && X(a.e ?? a.s) + 3 >= p.x;
+      });
+      const ongoing = candidates.filter((a) => a.s <= t && t < a.e);
+      const ai = ongoing.length
+        ? ongoing[(ongoing.indexOf(A[S.ai]) + 1) % ongoing.length]
+        : candidates.sort((a, b) => Math.abs(a.s - t) - Math.abs(b.s - t))[0];
+      return { t, ai };
+    }
+    // A subpixel return still has a small target. Snap only within this row.
+    const exact = at(t);
+    if (row.front.includes(exact)) return { t, record: exact };
+    let distance = 4,
+      record = null;
+    for (const z of row.front) {
+      const d = ma(X(z[0]) - p.x, p.x - X(z[1]), 0);
+      if (d < distance) {
+        distance = d;
+        record = z;
       }
     }
-    if (yy <= y1) peak = hitPeaks.find((pt) => Math.hypot(x - pt[0], yy - y(pt[1])) < 22);
-    if (yy >= bandY && yy < bandY + bh * rows.length && byApp()) row = rows[Math.floor((yy - bandY) / bh)];
-    return { t: peak ? peak[2] : time(x), peak, ai, row };
+    return { t: record ? middleOf(record) : t, record };
   }
   function hover(e) {
     if (empty || frame || moving || !e.isPrimary) return;
-    let p = point(e),
+    const p = point(e),
       tip = $("tip");
     if (drag) {
       drag.at = p.x;
       overlay();
       return;
     }
+    if (!p.row && e.target !== C) {
+      if (hot) leave();
+      return;
+    }
     hot = identify(p);
-    let a = hot.ai,
-      t = hot.t,
-      z = at(t);
-    C.style.cursor = a || hot.peak || (p.left && hot.row) ? "pointer" : "crosshair";
+    const { t, ai: a, record: z } = hot;
+    (p.target || C).style.cursor = a || z || hot.peak ? "pointer" : "crosshair";
     mark = p.left ? S.mark : t;
     tip.textContent = "";
     if (a)
@@ -4154,20 +4011,14 @@ function mountTrajectory(day, goals, previous, palette) {
       );
     else if (hot.peak)
       tip.textContent = period < r - l - 0.5 ? "点开这 " + (period < 12 ? "12 秒" : binName()) + "的记录" : tm(t, true);
-    else if (p.left && hot.row && hot.row !== "其余应用" && hot.row !== "无记录")
-      tip.textContent = typeof hot.group === "symbol" ? hot.row : "单独查看 " + hot.row;
-    else if (
-      !p.left &&
-      p.y > bandY - 6 &&
-      p.y < aiY - 14 &&
-      z &&
-      (byGoal() ? hot.group === opRow(z)?.id : !hot.row || hot.row === z[2] || hot.row === "其余应用")
-    ) {
-      hint(titleOf(z), range(z[0], z[1], true) + "　" + dur(z[1] - z[0]));
-    }
+    else if (z)
+      hint(
+        z[2] + " · " + (z[9] ? goalTitle(z[9]) : looseNames[z[4]]),
+        range(ma(S.l, z[0]), mi(S.r, z[1]), true) + "　" + trackTime(segmentTime(z)),
+      );
     if (tip.textContent) {
       tip.style.left = clip(p.x - tip.offsetWidth / 2, 1, W - tip.offsetWidth - 1) + "px";
-      tip.style.top = (p.y < 94 ? p.y + 25 : p.y - tip.offsetHeight - 17) + "px";
+      tip.style.top = (p.y < 94 ? p.y + 25 : p.y - tip.offsetHeight - 14) + "px";
     }
     if (!pending)
       pending = requestAnimationFrame(() => {
@@ -4175,106 +4026,76 @@ function mountTrajectory(day, goals, previous, palette) {
         overlay();
       });
   }
-  C.onpointermove = hover;
-  C.onpointerdown = (e) => {
-    if (e.button || !e.isPrimary) return;
-    pause();
-    C.focus({ preventScroll: true });
-    if (moving) {
-      halt();
-      l = S.l;
-      r = S.r;
-      open = +byApp();
-      mark = S.mark;
-      emphasis = 1;
-      activeT = matching(S);
-      baseRender();
-    }
-    let p = point(e);
-    C.setPointerCapture(e.pointerId);
-    drag = { ...p, at: p.x };
-    $("tip").textContent = "";
-  };
-  C.onpointerup = (e) => {
-    if (!drag || !e.isPrimary) return;
-    let start = drag,
-      p = point(e);
-    drag = null;
-    let { t, ai, peak, row, group } = identify(p);
-    const now = performance.now(),
-      last = lastTap;
-    lastTap = null;
-    if (
-      Math.abs(start.x - p.x) <= 5 &&
-      last &&
-      last.id === S.ai &&
-      now - last.at < 390 &&
-      Math.hypot(e.clientX - last.x, e.clientY - last.y) < 10
-    ) {
-      // The first click already saved the view before zooming into the round.
-      runEvent(allCues[last.id], true, false);
-      return;
-    }
-    if (ai && Math.abs(start.x - p.x) <= 5) lastTap = { at: now, x: e.clientX, y: e.clientY, id: ai.id };
-    if (Math.abs(start.x - p.x) > 5) {
-      let a = time(mi(start.x, p.x)),
-        b = time(ma(start.x, p.x));
-      zoom(a, b, (a + b) / 2);
-      return;
-    }
-    if (byGoal() && p.y >= bandY) {
-      if (p.left) {
-        if (group && typeof group !== "symbol") {
-          const turn = active(S.mark).find((a) => a.goal === group) || aiRows.find((a) => a.goal === group);
-          change({ cluster: S.cluster === group ? null : group, ai: turn?.id ?? null, cat: null, app: null });
-        }
-      } else if (ai) {
-        selectRound(ai, ai.e ? clip(t, ai.s, ai.e - 0.001) : ai.s);
-      } else {
-        const z = at(t);
-        const candidate = z?.[9] && active(t).find((a) => a.goal === z[9]);
-        if (S.r - S.l > 3600) zoom(t - 450, t + 450, t, candidate?.id ?? null);
-        else change({ mark: t, ai: candidate?.id ?? null });
-      }
-      return;
-    }
-    if (p.left) {
-      if (row && row !== "其余应用" && row !== "无记录")
-        isolate({ app: S.app === row ? null : row, cat: null, cluster: null });
-      else if (p.y >= bandY && p.y < aiY - 12) $("spread").click();
-      return;
-    }
-    if (ai) {
-      let d = ai.e || ai.s + 60,
-        z = clip((d - ai.s) * 0.15, 30, 120);
-      zoom(ai.s - z, d + z, ai.s, ai.id);
-      return;
-    }
-    if (peak && period < r - l - 0.5) {
-      let w = ma(12, period);
-      change({
-        l: clip(t - w + 0.001, begin, end - w),
-        r: clip(t + 0.001, begin + w, end),
-        mark: t,
-        ai: null,
-      });
-      return;
-    }
-    if (S.r - S.l > 3600) around(t, 900);
-    else if (!byApp() && !byGoal()) change({ layout: "apps", mark: t });
-    else if (S.r - S.l > 300 && p.y < bandY) around(t, 240);
-    else {
-      mark = S.mark = t;
-      overlay();
-    }
-  };
-  C.onpointerleave = C.onpointercancel = (e) => {
-    if (e.type === "pointercancel") drag = null;
+  function leave() {
     if (drag || moving) return;
     hot = null;
     mark = S.mark;
     $("tip").textContent = "";
     overlay();
+  }
+  stage.onpointermove = hover;
+  stage.onpointerdown = (e) => {
+    if (e.button || !e.isPrimary || empty) return;
+    const p = point(e);
+    if (e.target !== C && !p.row) return;
+    moving?.finish();
+    pause();
+    C.focus({ preventScroll: true });
+    stage.setPointerCapture(e.pointerId);
+    drag = { ...p, at: p.x };
+    $("tip").textContent = "";
+  };
+  stage.onpointerup = (e) => {
+    if (!drag || !e.isPrimary) return;
+    const start = drag,
+      p = point(e);
+    drag = null;
+    $("track-selection").hidden = true;
+    if (Math.abs(start.x - p.x) > 5) {
+      const a = time(mi(start.x, p.x)),
+        b = time(ma(start.x, p.x));
+      zoom(a, b, (a + b) / 2);
+      return;
+    }
+    // Pointer capture targets the stage, so use the original lane on release.
+    const { t, ai, peak, record } = identify({ ...start, x: p.x });
+    const now = performance.now(),
+      last = lastTap;
+    lastTap = null;
+    if (last && last.id === S.ai && now - last.at < 390 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 10) {
+      runEvent(allCues[last.id], true, false);
+      return;
+    }
+    if (ai) {
+      lastTap = { at: now, x: e.clientX, y: e.clientY, id: ai.id };
+      selectRound(ai, ai.e ? clip(t, ai.s, ai.e - 0.001) : ai.s);
+      return;
+    }
+    if (peak && period < r - l - 0.5) {
+      const w = ma(12, period);
+      change({ l: clip(t - w + 0.001, begin, end - w), r: clip(t + 0.001, begin + w, end), mark: t, ai: null });
+      return;
+    }
+    if (start.row || record) {
+      if (record && S.r - S.l > 3600) {
+        mark = t;
+        around(t, 900);
+        return;
+      }
+      if (S.ai != null || S.scene) change({ mark: t, ai: null, scene: null });
+      else seekTo(t);
+      return;
+    }
+    if (start.left) return;
+    if (S.r - S.l > 3600) around(t, 900);
+    else if (S.r - S.l > 300) around(t, 240);
+    else seekTo(t);
+  };
+  stage.onpointerleave = leave;
+  stage.onpointercancel = () => {
+    drag = null;
+    $("track-selection").hidden = true;
+    leave();
   };
   $("latest").onclick = () => {
     let z = O.at(-1);
@@ -4321,16 +4142,7 @@ function mountTrajectory(day, goals, previous, palette) {
         left = clip(t - w / 2, begin, end - w);
       change({ l: left, r: left + w, mark: t, ai: null });
     } else {
-      if (moving) halt();
-      l = S.l;
-      r = S.r;
-      open = +byApp();
-      pop = S.app ? 1 : 0;
-      emphasis = 1;
-      activeT = matching(S);
-      mark = S.mark = t;
-      hot = null;
-      baseRender();
+      seekTo(t);
     }
   }
   $("prev").onclick = () => step(-1);
@@ -4380,11 +4192,7 @@ function mountTrajectory(day, goals, previous, palette) {
     l = S.l;
     r = S.r;
     mark = S.mark;
-    open = +byApp();
-    emphasis = 1;
     setup();
-    solo = rows.indexOf(S.app);
-    pop = S.app ? 1 : 0;
     bounds();
     summary();
     baseRender();
@@ -4429,7 +4237,7 @@ function mountTrajectory(day, goals, previous, palette) {
       ...q,
       cluster: D.clusterNames.has(q.cluster) ? q.cluster : null,
       pin: D.clusterNames.has(q.pin) ? q.pin : null,
-      unfold: D.clusterNames.has(q.unfold) ? q.unfold : null,
+      app: applications.has(q.app) ? q.app : null,
       scene: cues.has(q.scene) ? q.scene : null,
       l: Math.max(begin, q.l),
       r: q.l === restoreView.begin && q.r === restoreView.end ? end : Math.min(end, q.r),
@@ -4458,7 +4266,6 @@ function mountTrajectory(day, goals, previous, palette) {
     $("story-label").replaceChildren();
     $("more-count").textContent = "";
     $("unowned-toggle").textContent = "";
-    $("loose-toggle").textContent = "";
     root.querySelectorAll("[data-size],[data-cat]").forEach((el) => {
       el.classList.remove("active");
       el.setAttribute("aria-pressed", "false");
@@ -4481,13 +4288,7 @@ function mountTrajectory(day, goals, previous, palette) {
     redraw();
     if (restoreView) {
       $("queue").scrollTop = restoreView.queueTop;
-      const saved = restoreView.catalog;
-      if (saved && byGoal()) {
-        const branch = saved.branch && labels.find((row) => row.id === saved.branch && row.parent?.id === saved.parent);
-        if (saved.mode !== "branch" || branch) {
-          openCatalog(saved.mode, branch, saved);
-        }
-      }
+      restoreCatalog(restoreView.catalog);
       if (restoreView.playing) startPlay();
     } else {
       $("speed").value = "1";
@@ -4502,14 +4303,8 @@ function mountTrajectory(day, goals, previous, palette) {
       isolate({ cluster: S.cluster === clusterId ? null : clusterId, cat: null, app: null });
     },
     dispose() {
-      const playing = !!frame || !!rowTween?.resume;
-      const catalog = catalogMode && {
-        mode: catalogMode,
-        branch: currentBranch?.id,
-        parent: currentBranch?.parent?.id,
-        query: fieldSearch.value,
-        scroll: $("catalog-items").scrollTop,
-      };
+      const playing = !!frame || !!moving?.resume;
+      const catalog = catalogState();
       closeCatalog();
       halt();
       controller.abort();
@@ -4604,9 +4399,7 @@ function renderTimeline(data) {
       chip.style.setProperty("--chip", c.style.solid);
       const appsNote = c.apps.length > 1 ? "（跨 " + c.apps.join(" / ") + "）" : "";
       chip.title = c.name + appsNote + " · " + elapsed(c.seconds);
-      const dot = element("i", "dot");
-      dot.style.background = c.style.solid;
-      chip.append(dot, element("span","",c.name),element("small","",duration(c.seconds)));
+      chip.append(element("i", "goal-swatch"), element("span","",c.name),element("small","",duration(c.seconds)));
       return chip;
     }),
     element("span", "goal-hint", "点击目标高亮对应时段 · 时长按全天累计"),
