@@ -310,7 +310,6 @@ button.hm-level-5 { --hm-bg: var(--hm-5); }
 }
 .ferry-card header{display:flex;align-items:center;gap:10px;padding:11px 16px 0;flex-wrap:wrap}
 .ferry-card h2{font-weight:550;font-size:13.5px;color:#d3deed;letter-spacing:.03em}
-.ferry-card .ferry-title{font-family:"Songti SC","SimSun",serif;font-size:19px;line-height:1.25;letter-spacing:.15em;color:#fff}
 .ferry-card .ferry-caption{font-size:11px;color:#a6b8ce;margin-left:auto}
 .ferry-card #flow-total{font:600 12.5px var(--mono);color:#ffcf92;background:none;border:0;padding:0}
 #sankey{position:relative;display:flex;flex:auto;flex-direction:column;min-width:0}
@@ -348,7 +347,6 @@ button.hm-level-5 { --hm-bg: var(--hm-5); }
 @media(max-width:570px){
 .ferry-field{min-height:260px}
 .ferry-card header{padding:10px 11px 0;gap:6px}
-.ferry-card .ferry-title{font-size:17px}
 .ferry-card h2,.ferry-card #flow-total{font-size:11px}
 .ferry-controls{gap:4px;margin-inline:10px;font-size:11px}
 .ferry-info time{font-size:12px}
@@ -361,7 +359,6 @@ button.hm-level-5 { --hm-bg: var(--hm-5); }
 }
 [data-theme="light"] .ferry-card header {padding:12px 14px 0;gap:8px}
 [data-theme="light"] .ferry-card h2 {font:inherit;font-size:15px;font-weight:680;color:var(--text);letter-spacing:.012em}
-[data-theme="light"] .ferry-card .ferry-title,
 [data-theme="light"] .ferry-card .ferry-caption {display:none}
 [data-theme="light"] .ferry-card #flow-total {
   margin-left:auto;padding:2px 7px;border-radius:5px;border:1px solid var(--line);
@@ -570,8 +567,6 @@ main.shell { padding: 0 0 22px; }
 .note p { color: var(--muted); margin: 4px 0; }
 #trail .undo { margin-left: auto; }
 #analysis { scroll-margin-top: 10px; }
-#analysis .ferry-title { display: block; }
-[data-theme="light"] #analysis .ferry-title { color: var(--text); }
 #analysis .ferry-card { background: var(--panel); border-color: var(--line); }
 #trend svg { min-width: 0; }
 #calendar .heatmap-head { flex-wrap: wrap; }

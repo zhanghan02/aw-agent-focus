@@ -2,6 +2,8 @@
 
 const $ = id => document.getElementById(id);
 const icons = {
+  fold: "m6 9 6 6 6-6",
+  unfold: "m9 6 6 6-6 6",
   focus: "M2 12h4l2-5 4 10 3-8 2 3h5",
   rose: "M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Zm13 0a3 3 0 1 0-6 0 3 3 0 0 0 6 0Z",
   purple: "M12 3v4m0 10v4M3 12h4m10 0h4m-9-5 5 5-5 5-5-5Z",
@@ -1575,7 +1577,7 @@ const AGENT_INK = {
   DSH: ["#8051bd", "#c6a1ff"],
 };
 function assistantName(turn) {
-  const name = turn.assistant || turn.agent;
+  const name = turn.assistant || turn.agent || "未知助手";
   return Object.keys(AGENT_INK).find((k) => k.toLowerCase() === name?.toLowerCase()) || name;
 }
 
@@ -1657,6 +1659,7 @@ function trajectoryData(day, goals, palette) {
       outcome: turn.outcome,
       key: turn.id,
       child: Boolean(turn.is_subagent),
+      role: typeof turn.agent_role === "string" ? turn.agent_role.trim() : "",
       parentKey: turn.parent_round_id,
       goal: roundGoal(turn),
       individual: turn.goal_source || day.mode === "demo" ? turn.goal : null,
@@ -1868,6 +1871,48 @@ function trackSessions(row, display, left, right) {
   return [...parts.values()].sort((a, b) => a.first - b.first);
 }
 
+// Use the whole day's assistant identities even when the visible time window is quiet.
+// A child inherits the submitting assistant's group, never the foreground window's.
+function assistantGroups(turns) {
+  const groups = new Map();
+  const group = (name) => {
+    if (!groups.has(name)) groups.set(name, { name, children: new Map() });
+    return groups.get(name);
+  };
+  for (const turn of turns) {
+    const parent = turns[turn.parent];
+    const owner = turn.child ? parent?.app || "上级未记录" : turn.app;
+    turn.owner = owner;
+    const g = group(owner);
+    if (turn.child) {
+      const label = turn.role ? turn.role + " · " + turn.app : turn.app + " 子代理";
+      if (!g.children.has(label)) g.children.set(label, []);
+      g.children.get(label).push(turn);
+    }
+  }
+  const order = ["Codex", "Claude", "Gemini"];
+  const rank = (name) => order.includes(name) ? order.indexOf(name) : order.length;
+  return [...groups.values()].sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
+}
+
+function assistantIcon(name) {
+  const svg = graphic("svg", { viewBox: "0 0 24 24", "aria-hidden": "true", class: "assistant-icon" });
+  if (name === "Claude") {
+    for (let i = 0; i < 12; i++) {
+      svg.append(graphic("path", { fill: "currentColor", d: "M11 12 10 1h3l.2 11Z", transform: `rotate(${30 * i} 12 12)` }));
+    }
+  } else if (name === "Gemini") {
+    svg.append(graphic("path", { fill: "currentColor", d: "M12 0Q13 11 24 12Q13 13 12 24Q11 13 0 12Q11 11 12 0" }));
+  } else {
+    svg.append(graphic("rect", { x: 1, y: 1, width: 22, height: 22, rx: 6, fill: "currentColor" }));
+    svg.append(graphic("path", {
+      d: name === "Codex" ? "m9 8-4 4 4 4m6-8 4 4-4 4" : "M7 9h10M7 14h6",
+      stroke: "var(--panel)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round", fill: "none",
+    }));
+  }
+  return svg;
+}
+
 function mountTrajectory(day, goals, previous, palette) {
   const D = trajectoryData(day, goals, palette);
   const focused = goals && timelineMode === "focus";
@@ -1948,18 +1993,23 @@ function mountTrajectory(day, goals, previous, palette) {
     density = (t, times = T) => lb(times, t + 0.00001) - lb(times, t - period + 0.00001),
     maxT = T.reduce((a, b) => (density(a) >= density(b) ? a : b), T[0] ?? begin),
     active = (t) => A.filter((a) => a.s <= t && t < a.e);
-  let busy = null,
-    concurrent = 0;
+  const parallel = [];
+  let parallelIndex = 0;
   A.forEach((a, i) => {
     a.id = i;
-    if (a.e > a.s) {
-      const count = active(a.s).length;
-      if (count > concurrent) {
-        busy = a;
-        concurrent = count;
-      }
-    }
+    if (!(a.e > a.s) || parallel.at(-1)?.time === a.s) return;
+    const live = active(a.s);
+    if (live.length < 2) return;
+    // If all prior turns are still running, this is the same rising peak.
+    if (parallel.at(-1)?.firstEnd > a.s) parallel.pop();
+    parallel.push({
+      time: a.s,
+      count: live.length,
+      firstEnd: mi(...live.map(turn => turn.e)),
+      turn: live.find(turn => turn.child) || a,
+    });
   });
+  parallel.sort((a, b) => b.count - a.count || a.time - b.time);
   const init = () => ({
     l: begin,
     r: end,
@@ -2016,7 +2066,6 @@ function mountTrajectory(day, goals, previous, palette) {
     drag = null,
     hot = null,
     pending = 0,
-    moving = null,
     base = document.createElement("canvas"),
     baseCtx = base.getContext("2d"),
     rawDots = [];
@@ -2125,6 +2174,54 @@ function mountTrajectory(day, goals, previous, palette) {
     toggleAI = $("ai-overlay");
   const bars = new Map();
   const tracks = new Map();
+  const assistants = assistantGroups(A);
+  const parents = assistants.filter(a => a.children.size);
+  const expandedWorkers = new Set(restoreView?.expandedWorkers);
+  const foldWorkers = $("fold-workers");
+  const counters = new Map();
+  function expandRelevant(q) {
+    const turn = A[q.ai];
+    if (turn) expandedWorkers.add(turn.owner);
+    if (q.cluster) {
+      for (const a of A) if (a.child && a.goal === q.cluster) expandedWorkers.add(a.owner);
+    }
+  }
+  function toggleWorkers(name) {
+    const restore = name && lanes.querySelector(".assistant-toggle:focus");
+    const group = name ? [name] : parents.map(a => a.name);
+    const close = group.some(id => expandedWorkers.has(id));
+    for (const id of group) {
+      if (close) expandedWorkers.delete(id);
+      else expandedWorkers.add(id);
+    }
+    const running = !!frame;
+    redraw();
+    if (running) startPlay();
+    if (restore) {
+      Array.from(lanes.querySelectorAll(".assistant-toggle"))
+        .find(node => node.dataset.owner === name)?.focus({ preventScroll: true });
+    }
+  }
+  foldWorkers.onclick = () => toggleWorkers();
+
+  function updateWorkerCounts(turns) {
+    for (const [owner, counter] of counters) {
+      const active = turns.filter(a => a.child && a.owner === owner).length;
+      const text = active ? active + " 执行中" : "";
+      if (counter.textContent !== text) counter.textContent = text;
+    }
+  }
+  // Use the same observed return for stepping, the trajectory and the detail panel.
+  const returns = new Map();
+  function returnPoint(a) {
+    if (!a.goal || a.e == null || at(a.e)?.[9] === a.goal) return;
+    if (!returns.has(a)) {
+      let i = lb(st, a.e);
+      while (i < O.length && O[i][9] !== a.goal) i++;
+      returns.set(a, O[i]);
+    }
+    return returns.get(a);
+  }
   let viewRows,
     grain,
     activeBar = null;
@@ -2142,6 +2239,7 @@ function mountTrajectory(day, goals, previous, palette) {
   }
   function appFilter(key) {
     if (S.app === key) key = null;
+    fold("app-toolbar-toggle", true);
     isolate({ app: key, cat: null, cluster: null, ai: null, scene: null, pin: null, pinApp: null });
     for (const el of appKey.children) if (el.getAttribute("aria-pressed") === "true") el.focus({ preventScroll: true });
   }
@@ -2169,7 +2267,12 @@ function mountTrajectory(day, goals, previous, palette) {
     toggleAI.setAttribute("aria-checked", String(S.showAI));
     toggleAI.disabled = !A.length;
     root.classList.toggle("without-ai", !S.showAI);
-    $("app-toolbar").hidden = empty;
+    const appToggle = $("app-toolbar-toggle");
+    const appText = S.app ? "筛选 · " + appLabel(S.app) : S.showAI ? "应用与轨迹" : "应用 · AI 已隐藏";
+    appToggle.querySelector("span").textContent = appText;
+    appToggle.setAttribute("aria-label", appText);
+    appToggle.classList.toggle("filtered", !!S.app || !S.showAI);
+    $("app-toolbar").hidden = appToggle.getAttribute("aria-expanded") !== "true";
   }
   toggleAI.onclick = () => {
     change({ showAI: !S.showAI, ai: null, scene: null });
@@ -2177,7 +2280,6 @@ function mountTrajectory(day, goals, previous, palette) {
   };
   function rowButton(row) {
     const label = button(null, "label-hit", () => {
-      moving?.finish();
       pause();
       openCatalog("row", row);
     });
@@ -2239,6 +2341,8 @@ function mountTrajectory(day, goals, previous, palette) {
     spanPosition(node, start, finish);
     if (color) node.style.backgroundColor = color;
     if (item === A[S.ai]) node.classList.add("chosen");
+    node.setAttribute("role", "button");
+    node.tabIndex = track.childElementCount ? -1 : 0;
     bars.set(item, node);
     track.append(node);
     return node;
@@ -2265,6 +2369,7 @@ function mountTrajectory(day, goals, previous, palette) {
       const color = foregroundColor(z);
       const match = relevant(z);
       const mark = bar(track, z, z[0], z[1], "foreground" + (match ? "" : " dimmed"), color);
+      mark.setAttribute("aria-label", [z[2], z[9] ? goalTitle(z[9]) : looseNames[z[4]], range(z[0], z[1], true)].join("，"));
       if (z[4] === "distraction" && S.layout === "apps") mark.classList.add("interruption");
       const name =
         showName && z[9]
@@ -2286,19 +2391,163 @@ function mountTrajectory(day, goals, previous, palette) {
   }
   function trackFor(row) {
     const track = element("div", "track-band");
-    track.setAttribute("aria-hidden", "true");
+    track.setAttribute("role", "group");
+    if (row.name) track.setAttribute("aria-label", row.name);
     tracks.set(track, row);
-    foregroundBars(track, row);
-    if (S.showAI) {
-      for (const a of row.rounds) {
-        const kind = a.child ? "worker" : "primary";
-        const el = bar(track, a, a.s, a.e, kind + (a.e == null ? " unknown-end" : ""));
-        if (a.goal) el.style.setProperty("--turn-ink", goalColor(a.goal));
-        if (a.status === "blocked_waiting" && a.e != null && a.e <= S.r) el.classList.add("blocked");
-      }
-    }
+    if (row.front.length) foregroundBars(track, row);
     return track;
   }
+  // Keep the full assistant name in the lane and accessible label. Shorten
+  // only the text inside a bar, leaving room for both endpoint markers.
+  function assistantCaption(turn, width) {
+    const name = turn.app;
+    const available = width - 24;
+    if (available < 14) return "";
+    const compact = name.replace(/\s+(?:Code|CLI|Desktop)$/i, "");
+    const initials = Array.from(compact);
+    const labels = [name, compact, initials.slice(0, 3).join("") + "…", initials.slice(0, 1).join("") + "…"];
+    return labels.find(label => g.measureText(label).width <= available) || "";
+  }
+  function renderAssistants(fragment) {
+    counters.clear();
+    foldWorkers.hidden = !parents.length || !S.showAI;
+    if (!S.showAI) return;
+    const open = parents.some(g => expandedWorkers.has(g.name));
+    const action = open ? "收起所有子代理" : "展开所有子代理";
+    foldWorkers.replaceChildren(icon(open ? "fold" : "unfold"), element("span", "", open ? "收起子代理" : "展开子代理"));
+    foldWorkers.title = action;
+    foldWorkers.setAttribute("aria-label", action);
+    foldWorkers.setAttribute("aria-expanded", String(open));
+
+    font(11, 600);
+    const visible = new Set(aiRows);
+    const available = aiRows.filter(a => !a.child);
+    function add(group, turns, worker, last = false) {
+      const owner = group.name;
+      const label = worker || owner;
+      const rail = element("div", "track-row agent-rail " + (worker ? "child-rail" : "main-rail"));
+      if (last) rail.classList.add("last-child-rail");
+      const toggle = !worker && group.children.size;
+      const tag = toggle ? button("", "execution-title assistant-toggle", () => toggleWorkers(owner)) : element("div", "execution-title");
+      tag.dataset.owner = owner;
+      tag.style.color = agentInk(worker ? turns[0].app : owner);
+      if (!worker) tag.append(assistantIcon(owner));
+      const name = element("span", "assistant-name", label);
+      name.title = label;
+      tag.append(name);
+      if (toggle) {
+        const hidden = !expandedWorkers.has(owner);
+        const n = aiRows.filter(a => a.child && a.owner === owner).length;
+        tag.setAttribute("aria-expanded", String(!hidden));
+        tag.title = (hidden ? "展开" : "收起") + owner + " 的子代理 · 当前时段 " + n + " 轮";
+        if (hidden) {
+          const counter = element("span", "worker-active");
+          tag.append(element("span", "worker-total", "+" + n), counter);
+          counters.set(owner, counter);
+        }
+        tag.append(icon(hidden ? "unfold" : "fold"));
+      }
+      // Never move a turn to a different assistant. Only overlapping turns
+      // inside this row need separate slots.
+      const ends = [];
+      for (const a of turns) {
+        const free = ends.findIndex(t => t <= a.s);
+        a.row = free < 0 ? ends.length : free;
+        ends[a.row] = a.e ?? a.s + 20;
+      }
+      const pitch = clip(108 / ma(1, ends.length), 10, 16);
+      const height = ma(worker ? 28 : 38, ends.length * pitch + 10);
+      const offset = (height - ends.length * pitch) / 2;
+      const row = { kind: "execution", front: [], rounds: turns, pitch, offset };
+      const track = trackFor(row);
+      track.style.height = height + "px";
+      track.setAttribute("aria-label", worker ? owner + " 委派的 " + label : label);
+      for (const a of turns) {
+        const kind = a.child ? "worker" : "primary";
+        const el = bar(track, a, a.s, a.e, kind + " execution" + (a.e == null ? " unknown-end" : ""));
+        el.style.setProperty("--turn-ink", agentInk(a.app));
+        el.style.top = offset + (a.row + 0.5) * pitch + "px";
+        el.setAttribute("aria-label", [roundLabel(a), tm(a.s, true), a.e ? tm(a.e, true) + " " + roundEnd(a) : "结束未知"].join("，"));
+        if (a.s < S.l || a.continued) el.classList.add("started-earlier");
+        if (a.e > S.r) el.classList.add("ends-later");
+        if (a.status === "blocked_waiting" && a.e != null && a.e <= S.r) el.classList.add("blocked");
+        const width = mi(x1, X(a.e ?? a.s)) - ma(x0, X(a.s));
+        const caption = pitch >= 14 ? assistantCaption(a, width) : "";
+        if (caption) el.append(element("span", "execution-caption", caption));
+      }
+      rail.append(tag, track);
+      fragment.append(rail);
+    }
+    for (const group of assistants) {
+      add(group, available.filter(a => a.owner === group.name));
+      if (!expandedWorkers.has(group.name)) continue;
+      const rows = [...group.children].map(([name, turns]) => [name, turns.filter(a => visible.has(a))])
+        .filter(([, turns]) => turns.length);
+      rows.forEach(([label, turns], i) => add(group, turns, label, i === rows.length - 1));
+    }
+  }
+
+  // Use the rendered bar coordinates. Overlap slots, a catalog expanded inside
+  // the timeline, and stacked labels all change the vertical positions.
+  function drawLinks() {
+    const old = lanes.querySelector(".turn-links");
+    if (!S.showAI || !lanes.clientWidth || !lanes.clientHeight) {
+      old?.remove();
+      return;
+    }
+    const rect = lanes.getBoundingClientRect();
+    const svg = graphic("svg", {
+      class: "turn-links", width: rect.width, height: rect.height, "aria-hidden": "true",
+    });
+    const positions = new Map();
+    function pointOf(turn) {
+      if (!positions.has(turn)) {
+        const box = bars.get(turn)?.getBoundingClientRect();
+        if (!box) return null;
+        positions.set(turn, { x: box.left - rect.left, y: box.top + box.height / 2 - rect.top });
+      }
+      return positions.get(turn);
+    }
+    const path = (d, color, type) => svg.append(graphic("path", { d, stroke: color, class: type }));
+    for (const a of aiRows) {
+      const p = pointOf(a);
+      if (!p) continue;
+      const parent = A[a.parent];
+      if (a.child) {
+        if (!parent || a.s < S.l || a.continued) continue;
+        const from = pointOf(parent);
+        if (!from) continue;
+        // Start on the parent interval near delegation, not on the preceding worker.
+        const x = ma(from.x, mi(p.x - 7, X(parent.e ?? parent.s)));
+        const y = from.y;
+        const bend = mi(4, ma(0, p.x - x), Math.abs(p.y - y) / 2);
+        const dy = Math.sign(p.y - y) * bend;
+        path(`M${x} ${y}V${p.y - dy}q0 ${dy} ${bend} ${dy}H${p.x}`, agentInk(a.app), "delegation");
+        continue;
+      }
+      if (!S.cluster || a.goal !== S.cluster || a.single) continue;
+      const color = goalColor(a.goal);
+      const start = at(a.s);
+      const submit = !a.continued && a.s >= S.l && start?.[9] === a.goal && bars.get(start);
+      if (submit) {
+        const y = submit.getBoundingClientRect().bottom - rect.top;
+        path(`M${p.x} ${y}V${p.y}`, color, "submission");
+        svg.append(graphic("circle", { cx: p.x, cy: y, r: 3, fill: color, class: "submit-point" }));
+      }
+      if (a.e == null || a.e < S.l || a.e >= S.r || a.status === "blocked_waiting") continue;
+      const back = returnPoint(a);
+      if (!back || back[0] >= S.r || !bars.has(back)) continue;
+      const endX = X(a.e), backX = X(back[0]), backY = bars.get(back).getBoundingClientRect().bottom - rect.top;
+      path(`M${endX} ${p.y}Q${backX} ${p.y} ${backX} ${p.y - 14}V${backY + 4}`, color, "resume");
+      svg.append(graphic("path", { d: `M${backX} ${backY}l-4 6h8Z`, fill: color, class: "return-arrow" }));
+    }
+    if (old) old.replaceWith(svg);
+    else lanes.append(svg);
+  }
+  const linkObserver = new ResizeObserver(drawLinks);
+  linkObserver.observe(lanes);
+  controller.signal.addEventListener("abort", () => linkObserver.disconnect(), { once: true });
+
   function renderTracks() {
     const was = catalogMode && catalogState();
     const focusedLane = document.activeElement?.dataset.lane;
@@ -2308,15 +2557,14 @@ function mountTrajectory(day, goals, previous, palette) {
     activeBar = null;
     const fragment = document.createDocumentFragment();
     function add(row) {
-      const hasAI = S.showAI && row.rounds.length;
+      const selectedTurn = S.showAI && row.rounds.includes(A[S.ai]);
       const lane = element("div", "track-row");
       lane.classList.toggle("compact", !!row.rest || row.kind === "loose");
       if (row.kind === "goals" && row.id) lane.classList.add("named-goal");
       lane.classList.toggle("merged", !!row.rest);
-      lane.classList.toggle("with-ai", !!hasAI);
       lane.classList.toggle(
         "selected",
-        !!(row.id && row.id === S.cluster) || !!(hasAI && row.rounds.includes(A[S.ai])),
+        !!(row.id && row.id === S.cluster) || selectedTurn,
       );
       lane.append(rowButton(row), trackFor(row));
       fragment.append(lane);
@@ -2344,7 +2592,7 @@ function mountTrajectory(day, goals, previous, palette) {
         }
         header.append(categories);
       } else if (block === viewRows.blocks[0]) {
-        header.append(element("span", "track-instruction", "点时间片放大 · 拖选时段 · Esc 返回"));
+        header.append(element("span", "track-instruction", "点时间片追踪 · 拖选放大 · Esc 返回"));
       }
       fragment.append(header);
       for (const row of block.shown) add(row);
@@ -2361,47 +2609,10 @@ function mountTrajectory(day, goals, previous, palette) {
           ),
         );
     }
-    // Show unassigned turns separately on selection, or when the time range
-    // has no foreground samples at all. They have no foreground duration.
-    if (S.showAI && byGoal() && (!viewRows.all.length || (A[S.ai] && !A[S.ai].goal)) && viewRows.unowned.length) {
-      add({ kind: "unowned", id: "ai", name: "未归属的 AI", front: [], seconds: 0, rounds: viewRows.unowned });
-    }
-    if (S.showAI && !byGoal() && aiRows.length) {
-      const rail = element("div", "track-row agent-rail");
-      const merged = { id: "all", kind: "execution", front: [], rounds: aiRows };
-      const track = trackFor(merged);
-      // Pack only visible executions. A busy hour elsewhere in the day
-      // must not reserve empty rows in a zoomed-in view.
-      const ends = [];
-      for (const a of aiRows) {
-        const slot = ends.findIndex((t) => t <= a.s);
-        a.row = slot < 0 ? ends.length : slot;
-        ends[a.row] = a.e ?? a.s + 20;
-      }
-      const rows = ends.length;
-      merged.pitch = clip(132 / rows, 9, 16);
-      track.style.height = ma(32, rows * merged.pitch + 10) + "px";
-      for (const a of aiRows) {
-        const el = bars.get(a);
-        el.style.setProperty("--turn-ink", agentInk(a.app));
-        el.style.top = 5 + (a.row + 0.5) * merged.pitch + "px";
-        el.classList.add("execution");
-        if (a.s < S.l) el.classList.add("started-earlier");
-        if (a.e > S.r) el.classList.add("ends-later");
-        const width = mi(x1, X(a.e ?? a.s)) - ma(x0, X(a.s));
-        if (merged.pitch >= 14 && width > ma(68, (a.app || "").length * 7 + 10)) el.textContent = a.app;
-      }
-      rail.append(
-        button("AI 执行 · " + aiRows.length + (day.task_book ? " 轮" : " 个事件"), "execution-title", () => {
-          setCues("all");
-          toggleDrawer(true);
-        }),
-        track,
-      );
-      fragment.append(rail);
-    }
+    renderAssistants(fragment);
     lanes.replaceChildren(fragment);
     if (was) restoreCatalog(was);
+    drawLinks();
     if (focusedLane)
       Array.from(lanes.querySelectorAll(".label-hit"))
         .find((el) => el.dataset.lane === focusedLane)
@@ -2410,9 +2621,14 @@ function mountTrajectory(day, goals, previous, palette) {
   function syncRows() {
     $("organize").hidden = !byGoal() || empty;
     if (empty) {
+      foldWorkers.hidden = true;
       lanes.replaceChildren();
       appKey.replaceChildren();
-      $("app-toolbar").hidden = true;
+      fold("app-toolbar-toggle", false);
+      const toggle = $("app-toolbar-toggle");
+      toggle.classList.remove("filtered");
+      toggle.querySelector("span").textContent = "应用与轨迹";
+      toggle.setAttribute("aria-label", "应用与轨迹");
       return;
     }
     renderKey();
@@ -2433,12 +2649,19 @@ function mountTrajectory(day, goals, previous, palette) {
   function selectRound(a, t = a.s) {
     const span = S.r - S.l;
     const left = t < S.l || t >= S.r ? clip(t - span / 2, begin, end - span) : S.l;
-    change({ ai: a.id, l: left, r: left + span, mark: t, cluster: null, cat: null, app: null });
+    change({ ai: a.id, l: left, r: left + span, mark: t, cat: null, app: null });
+  }
+  function selectForeground(z, t) {
+    if (z?.[9]) {
+      change({ mark: t, cluster: z[9], app: null, cat: null, ai: null, scene: null });
+    } else if (S.ai != null || S.scene || (z && S.cluster)) {
+      change({ mark: t, ai: null, scene: null, cluster: z ? null : S.cluster });
+    } else seekTo(t);
   }
 
   function showFamily(a) {
     const panel = $("family");
-    panel.hidden = !a || !byGoal();
+    panel.hidden = !a || !S.showAI || (!byGoal() && !a.child);
     if (panel.hidden) return;
     const source = a.child ? A[a.parent] : a;
     const children = source ? A.filter((other) => other.parent === source.id) : [];
@@ -2485,8 +2708,12 @@ function mountTrajectory(day, goals, previous, palette) {
 
     const facts = $("facts");
     facts.replaceChildren();
+    if (a.child) {
+      const from = source ? "由 " + source.app + "「" + roundTitle(source) + "」委派" : "未记录上级回合";
+      facts.append(element("span", "delegated-by", from));
+    }
     if (a.e == null) {
-      facts.textContent = "只记录到开始时间，未计入并行时长。";
+      facts.append("只记录到开始时间，未计入并行时长。");
       return;
     }
     facts.append((a.child ? "子代理" : "本轮") + "历时 " + dur(a.e - a.s));
@@ -2498,7 +2725,7 @@ function mountTrajectory(day, goals, previous, palette) {
     // agents must never add extra human time, including on brief returns.
     const inside = concentration(a.s, a.e, { cluster: a.goal }).seconds;
     const after = at(a.e);
-    const back = O.find((z) => z[9] === a.goal && z[0] >= a.e);
+    const back = returnPoint(a);
     function point(text, t) {
       const node = button(text, "visit", () => selectRound(a, t));
       node.title = tm(t, true);
@@ -2578,6 +2805,44 @@ function mountTrajectory(day, goals, previous, palette) {
   const cues = new Map([...allCues, ...lagCues].map((row) => [row.id, row]));
   const sets = { all: allCues, lag: lagCues, child: allCues.filter((o) => o.turn.child) };
   const lagByTurn = new Map(lagCues.filter((o) => o.turn).map((o) => [o.turn.key, o]));
+  // Seek on the day's event times, independent of the current zoom. Multiple
+  // records at exactly the same time must never trap the step buttons.
+  let stepTimes = [], stepView;
+  const stepRounds = new Map();
+  function buildSteps() {
+    if (stepView && stepView.cluster === S.cluster && stepView.app === S.app &&
+        stepView.cat === S.cat && stepView.showAI === S.showAI) return;
+    stepView = S;
+    const times = new Set();
+    stepRounds.clear();
+    let lastStage;
+    for (const z of O) {
+      if (!relevant(z) || (z[7] && z[7] === lastStage)) continue;
+      times.add(z[0]);
+      lastStage = z[7];
+    }
+    function add(t, a) {
+      if (t == null || t < begin || t > end) return;
+      if (S.cluster && a?.goal !== S.cluster) return;
+      if ((S.app || S.cat) && !relevant(at(t))) return;
+      const time = mi(t, end - 0.001);
+      times.add(time);
+      if (a && !stepRounds.has(time)) stepRounds.set(time, a);
+    }
+    if (S.showAI) {
+      for (const a of A) {
+        if (!a.continued) add(a.s, a);
+        add(a.e, a);
+        add(returnPoint(a)?.[0], a);
+      }
+      for (const cue of lagCues) {
+        add(cue.time, cue.turn);
+        // A return to a work app can belong to a different goal.
+        if (!S.cluster || (cue.returned != null && at(cue.returned)?.[9] === S.cluster)) add(cue.returned, cue.turn);
+      }
+    }
+    stepTimes = [...times].sort((a, b) => a - b);
+  }
   const cueRows = new Map();
   function setCues(kind) {
     cueKind = kind;
@@ -2726,24 +2991,10 @@ function mountTrajectory(day, goals, previous, palette) {
     syncCue();
     const tr = $("trail");
     tr.replaceChildren();
-    const levels = [];
-    for (const [i, q] of history.entries()) {
-      const same = q.l === S.l && q.r === S.r;
-      if (same || levels.some((v) => q.l === v.q.l && q.r === v.q.r)) continue;
-      levels.push({ i, q });
-    }
-    const daily = S.l === begin && S.r === end;
-    if (!daily) {
-      const first = button("全天", "crumb", restore);
-      tr.append(first);
-      for (const { i, q } of levels.filter(({ q }) => q.l !== begin || q.r !== end).slice(-2)) {
-        tr.append(
-          element("span", "", "›"),
-          button(range(q.l, q.r), "crumb", () => back(i)),
-        );
-      }
-    }
-    if (history.length && (!daily || S.cluster || S.cat || S.app)) {
+    $("earlier").hidden = $("later").hidden = S.l === begin && S.r === end;
+    $("earlier").disabled = S.l <= begin;
+    $("later").disabled = S.r >= end;
+    if (history.length) {
       const last = button("↶ 返回", "undo", () => back());
       last.title = "返回上一步（Esc）";
       last.setAttribute("aria-label", "返回上一步");
@@ -3078,6 +3329,7 @@ function mountTrajectory(day, goals, previous, palette) {
 
   function setup() {
     useUnit(S.r - S.l);
+    buildSteps();
     aiRows = A.filter((a) => a.s < S.r && (a.e == null ? a.s >= S.l : a.e > S.l));
     activeT = matching(S);
     viewRows = trackRows(O, aiRows, S, D.clusterNames, applications);
@@ -3094,11 +3346,14 @@ function mountTrajectory(day, goals, previous, palette) {
       else toggleHost.append(toggleAI);
     }
     // All layouts use the same plot edges so switching keeps the time axis aligned.
-    x0 = stacked ? 5 : clip(Math.round(W * 0.215), 242, 258);
+    x0 = stacked ? 5 : tiny ? 162 : clip(Math.round(W * 0.15), 188, 204);
     x1 = W - (tiny ? 29 : 36);
     y0 = 27;
     y1 = y0 + (stacked ? 92 : tiny ? 104 : W < 970 ? 114 : 132);
     H = y1 + 34;
+    const inset = C.getBoundingClientRect().left - C.closest("article").getBoundingClientRect().left;
+    root.style.setProperty("--axis-left", inset + x0 + "px");
+    root.style.setProperty("--axis-right", inset + W - x1 + "px");
     topY = y1 + (overview() ? 16 : 24);
     stage.classList.toggle("stacked", stacked);
     stage.style.setProperty("--label-width", x0 + "px");
@@ -3202,7 +3457,7 @@ function mountTrajectory(day, goals, previous, palette) {
   function focusWave() {
     const filter = selection();
     const warning = S.cat === "distraction";
-    const step = (r - l) / mi(moving ? 640 : 1900, ma(420, x1 - x0));
+    const step = (r - l) / mi(1900, ma(420, x1 - x0));
     hitPeaks = [];
     rawDots = [];
     field(x0, y0 - 3, x1, y1 + 1);
@@ -3545,6 +3800,7 @@ function mountTrajectory(day, goals, previous, palette) {
       als = active(t),
       a = selected || als.at(-1);
     $("clock").textContent = tm(t, true);
+    updateWorkerCounts(als);
     $("point-time").textContent = reading(t);
     $("density").textContent = "近 " + shortName() + (focused ? (selection() ? "占比" : "集中度") : "切换");
     const scrub = $("scrub");
@@ -3554,7 +3810,6 @@ function mountTrajectory(day, goals, previous, palette) {
     scrub.style.setProperty("--played", progress * 100 + "%");
     if (S.scene) updateStory(t);
 
-    let n = index(t);
     const info = $("task");
     info.textContent = z ? "" : "无前台采样";
     if (z) {
@@ -3608,12 +3863,8 @@ function mountTrajectory(day, goals, previous, palette) {
           .join(" · ");
       }
     }
-    let prev = n - (z ? 1 : 0),
-      next = n + 1;
-    while (prev >= 0 && !relevant(O[prev])) prev--;
-    while (next < O.length && !relevant(O[next])) next++;
-    $("prev").disabled = prev < 0;
-    $("next").disabled = next >= O.length;
+    $("prev").disabled = !stepTimes.length || S.mark <= stepTimes[0];
+    $("next").disabled = !stepTimes.length || S.mark >= stepTimes.at(-1);
   }
   function overlay() {
     if (!W || !rawDots.length) return;
@@ -3638,16 +3889,14 @@ function mountTrajectory(day, goals, previous, palette) {
     if (drag && Math.abs(drag.x - drag.at) > 4) {
       let a = mi(drag.x, drag.at),
         b = ma(drag.x, drag.at),
-        veil = darkMode ? "#0d1c2fbc" : "#f7f9fbd4";
+        edge = darkMode ? "#b6a3ff" : "#6754d0";
       brush.hidden = false;
       brush.style.left = a + "px";
       brush.style.width = b - a + "px";
       brush.style.top = H + "px";
-      box(x0, 23, a - x0, H - 25, veil);
-      box(b, 23, x1 - b, H - 25, veil);
-      box(a, 23, b - a, H - 25, "#21588c12");
-      line(a, 22, a, H - 2, blue);
-      line(b, 22, b, H - 2, blue);
+      box(a, 23, b - a, H - 23, edge + "26");
+      line(a, 22, a, H, edge);
+      line(b, 22, b, H, edge);
       write(
         range(time(a), time(b), true) + " · " + dur(time(b) - time(a)),
         clip((a + b) / 2, 110, W - 110),
@@ -3697,7 +3946,6 @@ function mountTrajectory(day, goals, previous, palette) {
   }
 
   function seekTo(t) {
-    moving?.finish();
     pause();
     hot = null;
     $("tip").textContent = "";
@@ -3714,14 +3962,13 @@ function mountTrajectory(day, goals, previous, palette) {
     }
   };
   function startPlay() {
-    moving?.finish();
     if (frame) return;
     hot = null;
     $("tip").textContent = "";
     const duration = S.r - S.l;
     const atLatest = !S.scene && S.l === begin && S.r === end && S.mark === init().mark;
     if (atLatest || S.mark > S.r - mi(1, 0.02 * duration)) S.mark = S.l;
-    const automatic = duration / (S.scene ? 12 : duration <= 900 ? 18 : duration <= 3600 ? 26 : 48);
+    const automatic = ma(1, duration / (S.scene ? 12 : 48));
     let last = performance.now();
     playLabel(true);
     function tick(now) {
@@ -3729,7 +3976,7 @@ function mountTrajectory(day, goals, previous, palette) {
       if (ms >= 25) {
         last = now;
         const speed = $("speed").value;
-        mark = S.mark = mi(S.r - 0.001, S.mark + (ms / 1000) * (speed === "real" ? 1 : automatic * Number(speed)));
+        mark = S.mark = mi(S.r - 0.001, S.mark + (ms / 1000) * (speed === "real" ? 1 : Number(speed) || automatic));
         overlay();
         if (S.mark >= S.r - 0.001) return pause();
       }
@@ -3747,162 +3994,29 @@ function mountTrajectory(day, goals, previous, palette) {
     opts,
   );
   function halt() {
-    moving?.cancel();
-    moving = null;
     pause();
     cancelAnimationFrame(pending);
     pending = 0;
     hot = null;
     $("tip").textContent = "";
   }
-  // Read all positions together, including any frames already in motion.
-  function captureLayout() {
-    if (moving) return moving.capture();
-    const rect = lanes.getBoundingClientRect();
-    const positions = new Map();
-    for (const [item, node] of bars) {
-      const box = node.getBoundingClientRect();
-      positions.set(item, {
-        top: box.top - rect.top,
-        height: box.height,
-        color: node.style.backgroundColor || node.style.getPropertyValue("--turn-ink") || gray,
-        alpha: node.classList.contains("dimmed") ? 0.19 : 1,
-      });
-    }
-    return { l, r, mark, height: rect.height, positions };
-  }
-  // Interpolate the time window and moving rows on a single canvas.
-  // This keeps the waveform and the bars on the same clock and avoids
-  // per-frame layout work for thousands of foreground records.
-  function animateTracks(from, resume) {
-    const to = captureLayout();
-    const layer = element("canvas", "zoom-layer");
-    layer.setAttribute("aria-hidden", "true");
-    const scale = mi(devicePixelRatio || 1, 2);
-    const height = ma(from.height, to.height);
-    layer.width = Math.ceil(W * scale);
-    layer.height = Math.ceil(height * scale);
-    layer.style.height = height + "px";
-    const ctx = layer.getContext("2d");
-    ctx.scale(scale, scale);
-    const routes = [];
-    for (const item of new Set([...from.positions.keys(), ...to.positions.keys()])) {
-      const a = from.positions.get(item),
-        b = to.positions.get(item);
-      const foreground = Array.isArray(item);
-      routes.push({
-        item,
-        start: foreground ? item[0] : item.s,
-        end: foreground ? item[1] : (item.e ?? item.s),
-        a: a || { ...b, alpha: 0 },
-        b: b || { ...a, alpha: 0 },
-        foreground,
-      });
-    }
-    const before = from.r - from.l,
-      after = to.r - to.l;
-    const zooming = from.l !== to.l || from.r !== to.r;
-    const duration = zooming ? clip(230 + 42 * Math.abs(Math.log(after / before)), 260, 420) : 360;
-    for (const node of lanes.querySelectorAll(".label-hit,.track-heading")) {
-      node.animate([{ opacity: 0.25 }, { opacity: 1 }], { duration: 200, easing: "ease-out" });
-    }
-    let tick = 0,
-      k = 0,
-      h = from.height;
-    function cancel() {
-      cancelAnimationFrame(tick);
-      layer.remove();
-      lanes.classList.remove("zooming");
-      lanes.style.removeProperty("height");
-      moving = null;
-    }
-    function finish() {
-      cancel();
-      l = to.l;
-      r = to.r;
-      mark = to.mark;
-      baseRender();
-      if (resume) startPlay();
-    }
-    const transition = {
-      cancel,
-      finish,
-      resume,
-      capture() {
-        const positions = new Map();
-        for (const { item, a, b, start, end } of routes) {
-          if (end < l || start > r) continue;
-          positions.set(item, {
-            top: mix(a.top, b.top, k),
-            height: mix(a.height, b.height, k),
-            color: k < 0.5 ? a.color : b.color,
-            alpha: mix(a.alpha, b.alpha, k),
-          });
-        }
-        return { l, r, mark, height: h, positions };
-      },
-    };
-    moving = transition;
-    lanes.classList.add("zooming");
-    lanes.append(layer);
-    const started = performance.now();
-    function draw(now) {
-      if (moving !== transition) return;
-      const p = clip((now - started) / duration);
-      if (p >= 1) return finish();
-      k = p * p * (3 - 2 * p);
-      const span = before * Math.pow(after / before, k);
-      // An instant common to the two ranges stays anchored to its relative
-      // screen position. For a pure pan just slide the window.
-      const fraction = Math.abs(before - after) < 0.01 ? k : (span - before) / (after - before);
-      l = mix(from.l, to.l, fraction);
-      r = l + span;
-      mark = mix(from.mark, to.mark, fraction);
-      h = mix(from.height, to.height, k);
-      lanes.style.height = h + "px";
-      if (zooming) baseRender();
-      ctx.clearRect(0, 0, W, height);
-      for (const { start, end, a, b, foreground } of routes) {
-        if (start > r || end < l) continue;
-        const x = ma(x0, X(start));
-        const opacity = mix(a.alpha, b.alpha, k) * (foreground ? 1 : 0.72);
-        const y = mix(a.top, b.top, k);
-        const w = ma(1.4, mi(x1, X(end)) - x),
-          bh = mix(a.height, b.height, k);
-        ctx.globalAlpha = opacity;
-        ctx.fillStyle = a.color;
-        ctx.fillRect(x, y, w, bh);
-        if (a.color !== b.color) {
-          ctx.globalAlpha = opacity * k;
-          ctx.fillStyle = b.color;
-          ctx.fillRect(x, y, w, bh);
-        }
-      }
-      tick = requestAnimationFrame(draw);
-    }
-    draw(started);
-  }
-
   function change(q, save = true) {
     const sameExtent = (q.l ?? S.l) === S.l && (q.r ?? S.r) === S.r;
     const rearrange = ["layout", "pin", "pinApp", "app", "showAI"].some((k) => k in q && q[k] !== S[k]);
-    const animate = !instantMotion && !reduce.matches && W && !empty;
-    const tweenFrom = animate && (!sameExtent || moving || rearrange) ? captureLayout() : null;
-    const playing = !!frame || !!moving?.resume;
+    const resume = !!frame && rearrange && sameExtent;
     if (save) {
       history.push({ ...S });
       if (history.length > 60) history.shift();
     }
     const keepScene = q.scene !== undefined || !("l" in q || "ai" in q || ("cluster" in q && q.cluster !== null));
+    expandRelevant(q);
     S = { ...S, ...q, scene: keepScene ? (q.scene === undefined ? S.scene : q.scene) : null };
     if (q.ai != null) S.showAI = true;
     if (!sameExtent && save) S.pin = S.pinApp = null;
     if (!sameExtent || rearrange || q.ai != null) closeCatalog();
     S.mark = clip(S.mark, S.l, S.r - 0.0001);
     redraw();
-    const resume = playing && rearrange && sameExtent;
-    if (tweenFrom) animateTracks(tweenFrom, resume);
-    else if (resume) startPlay();
+    if (resume) startPlay();
   }
   function back(i = history.length - 1) {
     if (i < 0) return;
@@ -3912,19 +4026,25 @@ function mountTrajectory(day, goals, previous, palette) {
   }
   function restore() {
     history = [];
-    change({ ...init(), layout: S.layout, mark: S.mark, ai: S.ai, app: S.app, showAI: S.showAI }, false);
+    change({ l: begin, r: end, scene: null, pin: null, pinApp: null }, false);
   }
-  function zoom(a, b, t, which = null) {
+  function zoom(a, b, t) {
     const w = clip(b - a, 12, end - begin),
       left = clip((a + b - w) / 2, begin, end - w);
     const picked = A[S.ai];
-    if (which == null && picked && picked.s < left + w && (picked.e ?? picked.s) >= left) which = picked.id;
-    const focus = which != null ? { app: null, cat: null, cluster: null } : {};
-    change({ l: left, r: left + w, mark: t, ...focus, ai: which });
+    const ai = picked && picked.s < left + w && (picked.e ?? picked.s) >= left ? picked.id : null;
+    change({ l: left, r: left + w, mark: t, ai });
   }
   function around(t, d) {
     zoom(t - d / 2, t + d / 2, t);
   }
+  function shiftRange(direction) {
+    const width = S.r - S.l;
+    const left = clip(S.l + direction * width, begin, end - width);
+    change({ l: left, r: left + width, mark: left + (S.mark - S.l), ai: null });
+  }
+  $("earlier").onclick = () => shiftRange(-1);
+  $("later").onclick = () => shiftRange(1);
   function isolate(update) {
     let q = { ...S, ...update },
       z = at(q.mark);
@@ -3958,9 +4078,9 @@ function mountTrajectory(day, goals, previous, palette) {
     const height = p.target.clientHeight;
     const yInLane = p.y + C.getBoundingClientRect().top - p.target.getBoundingClientRect().top;
     const execution = row.kind === "execution";
-    if (S.showAI && row.rounds.length && (execution || !row.front.length || yInLane > height / 2 + 1)) {
+    if (execution) {
       const candidates = row.rounds.filter((a) => {
-        if (execution && Math.abs(yInLane - 5 - (a.row + 0.5) * row.pitch) > row.pitch / 2) return false;
+        if (Math.abs(yInLane - row.offset - (a.row + 0.5) * row.pitch) > row.pitch / 2) return false;
         return X(a.s) - 3 <= p.x && X(a.e ?? a.s) + 3 >= p.x;
       });
       const ongoing = candidates.filter((a) => a.s <= t && t < a.e);
@@ -3984,7 +4104,7 @@ function mountTrajectory(day, goals, previous, palette) {
     return { t: record ? middleOf(record) : t, record };
   }
   function hover(e) {
-    if (empty || frame || moving || !e.isPrimary) return;
+    if (empty || frame || !e.isPrimary) return;
     const p = point(e),
       tip = $("tip");
     if (drag) {
@@ -4027,7 +4147,7 @@ function mountTrajectory(day, goals, previous, palette) {
       });
   }
   function leave() {
-    if (drag || moving) return;
+    if (drag) return;
     hot = null;
     mark = S.mark;
     $("tip").textContent = "";
@@ -4038,7 +4158,6 @@ function mountTrajectory(day, goals, previous, palette) {
     if (e.button || !e.isPrimary || empty) return;
     const p = point(e);
     if (e.target !== C && !p.row) return;
-    moving?.finish();
     pause();
     C.focus({ preventScroll: true });
     stage.setPointerCapture(e.pointerId);
@@ -4076,20 +4195,7 @@ function mountTrajectory(day, goals, previous, palette) {
       change({ l: clip(t - w + 0.001, begin, end - w), r: clip(t + 0.001, begin + w, end), mark: t, ai: null });
       return;
     }
-    if (start.row || record) {
-      if (record && S.r - S.l > 3600) {
-        mark = t;
-        around(t, 900);
-        return;
-      }
-      if (S.ai != null || S.scene) change({ mark: t, ai: null, scene: null });
-      else seekTo(t);
-      return;
-    }
-    if (start.left) return;
-    if (S.r - S.l > 3600) around(t, 900);
-    else if (S.r - S.l > 300) around(t, 240);
-    else seekTo(t);
+    if (!start.left) selectForeground(record, t);
   };
   stage.onpointerleave = leave;
   stage.onpointercancel = () => {
@@ -4102,9 +4208,10 @@ function mountTrajectory(day, goals, previous, palette) {
     zoom(z[1] - 1800, z[1], (z[0] + z[1]) / 2);
   };
   $("parallel").onclick = () => {
-    const best = busy.s;
-    const child = active(best).find((a) => a.child);
-    zoom(best - 450, best + 450, best, child?.id ?? busy.id);
+    if (!parallel.length) return;
+    let point = parallel[parallelIndex++ % parallel.length];
+    if (parallel.length > 1 && point.time === S.mark) point = parallel[parallelIndex++ % parallel.length];
+    selectRound(point.turn, point.time);
   };
   $("peak").onclick = () => {
     if (focused && longest) {
@@ -4113,14 +4220,15 @@ function mountTrajectory(day, goals, previous, palette) {
       zoom(a, b, (a + b) / 2);
     } else zoom(maxT - 240, maxT + 0.001, maxT);
   };
-  $("close").onclick = () => $("help").close();
-  $("info").onclick = () => $("help").showModal();
+  $("period-stats").ontoggle = () => {
+    if (!$("period-stats").open && !details.hidden) subtaskButton.click();
+  };
   root.querySelectorAll("[data-size]").forEach(
     (b) =>
       (b.onclick = () => {
         let d = +b.dataset.size;
         if (d) around(S.mark, d);
-        else restore();
+        else if (S.l !== begin || S.r !== end || S.scene) zoom(begin, end, S.mark);
       }),
   );
   root
@@ -4131,34 +4239,73 @@ function mountTrajectory(day, goals, previous, palette) {
     );
   function step(dir) {
     pause();
-    let i = index(S.mark),
-      j = dir === 1 ? i + 1 : i - (at(S.mark) ? 1 : 0);
-    while (j >= 0 && j < O.length && !relevant(O[j])) j += dir;
-    let z = O[j];
-    if (!z) return;
-    let t = (z[0] + z[1]) / 2;
+    const i = lb(stepTimes, S.mark);
+    const t = stepTimes[dir < 0 ? i - 1 : i + (stepTimes[i] === S.mark ? 1 : 0)];
+    if (t == null) return;
+    const ai = stepRounds.get(t)?.id ?? null;
     if (t < S.l || t >= S.r) {
       let w = S.r - S.l,
         left = clip(t - w / 2, begin, end - w);
-      change({ l: left, r: left + w, mark: t, ai: null });
-    } else {
-      seekTo(t);
-    }
+      change({ l: left, r: left + w, mark: t, ai });
+    } else if (ai !== S.ai || S.scene) change({ mark: t, ai });
+    else seekTo(t);
   }
   $("prev").onclick = () => step(-1);
   $("next").onclick = () => step(1);
+  function focusedRecord(node = document.activeElement) {
+    if (!node?.matches(".record-bar")) return;
+    for (const [item, bar] of bars) if (bar === node) return item;
+  }
+  function recordKey(item) {
+    return Array.isArray(item) ? "op:" + (item[6] ?? item[0]) : "turn:" + item.key;
+  }
+  // One Tab stop per lane. Left/right and Home/End move within that lane,
+  // skipping over captions. Activation follows the same rules as a click.
+  lanes.addEventListener("focusin", (e) => {
+    if (!e.target.matches(".record-bar")) return;
+    const previous = e.target.parentElement.querySelector('.record-bar[tabindex="0"]');
+    if (previous && previous !== e.target) previous.tabIndex = -1;
+    e.target.tabIndex = 0;
+  }, opts);
+  function handleRecordKey(e) {
+    const node = e.target;
+    if (!node.matches(".record-bar")) return false;
+    if (!["ArrowLeft", "ArrowRight", "Home", "End", "Enter", " "].includes(e.key)) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Enter" || e.key === " ") {
+      const item = focusedRecord(node);
+      if (item && !e.repeat) {
+        if (Array.isArray(item)) selectForeground(item, middleOf(item));
+        else selectRound(item, ma(S.l, item.s));
+      }
+    } else {
+      const siblings = Array.from(node.parentElement.querySelectorAll(".record-bar"));
+      const i = siblings.indexOf(node);
+      const next = e.key === "Home" ? siblings[0] : e.key === "End" ? siblings.at(-1)
+        : siblings[i + (e.key === "ArrowLeft" ? -1 : 1)];
+      next?.focus();
+    }
+    return true;
+  }
+  function handleStepKey(e) {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    e.stopPropagation();
+    step(e.key === "ArrowLeft" ? -1 : 1);
+  }
   root.addEventListener(
     "keydown",
     (e) => {
-      if (e.key === "Escape" && (!$("calendar").hidden || !$("score-notes").hidden)) return;
+      if (e.key === "Escape" && (!$("calendar").hidden || !$("score-notes").hidden || !$("help").hidden)) return;
       if (
         empty ||
         e.altKey ||
         e.ctrlKey ||
         e.metaKey ||
-        $("help").open ||
+        $("help").contains(e.target) ||
         $("stage-detail").open ||
-        e.target.matches("input,select")
+        (e.key !== "Escape" && e.target.matches("input,select"))
       )
         return;
       if (e.key === "Escape" && catalogMode) {
@@ -4177,17 +4324,17 @@ function mountTrajectory(day, goals, previous, palette) {
         else if (!details.hidden) subtaskButton.click();
         else back();
       }
-      if (["ArrowLeft", "ArrowRight"].includes(e.key)) {
-        e.preventDefault();
-        e.stopPropagation();
-        step(e.key === "ArrowLeft" ? -1 : 1);
-      }
+      if (handleRecordKey(e)) return;
+      handleStepKey(e);
       if (e.target === C && e.key === "Enter") around(mark, 900);
     },
     opts,
   );
   function redraw() {
     if (empty) return;
+    const control = document.activeElement;
+    const focus = focusedRecord(control);
+    const inside = root.contains(control);
     halt();
     l = S.l;
     r = S.r;
@@ -4196,10 +4343,14 @@ function mountTrajectory(day, goals, previous, palette) {
     bounds();
     summary();
     baseRender();
+    if (focus) (bars.get(focus) || C).focus({ preventScroll: true });
+    else if (inside && document.activeElement === document.body) C.focus({ preventScroll: true });
   }
   $("goal-key").addEventListener(
     "keydown",
     (e) => {
+      if (empty || e.altKey || e.ctrlKey || e.metaKey) return;
+      handleStepKey(e);
       if (e.key === "Escape" && S.cluster) back();
     },
     opts,
@@ -4219,18 +4370,26 @@ function mountTrajectory(day, goals, previous, palette) {
       ? "当前服务按连续片段内的操作边界估算切换时刻，全天总数取自窗口记录。"
       : "";
   $("objective-summary").hidden = !focused || empty;
-  $("peak").lastChild.textContent = focused
+  const peakText = focused
     ? "最长专注" + (longest ? " " + duration(longest.seconds) : "")
     : "切换最密";
-  $("peak").title = focused && longest ? longest.title + " · " + longest.start_label + " – " + longest.end_label : "";
+  $("peak").querySelector("span").textContent = peakText;
+  $("peak").setAttribute("aria-label", peakText);
+  $("peak").title = focused && longest ? longest.title + " · " + longest.start_label + " – " + longest.end_label : peakText;
   $("peak").disabled = focused ? !longest : !T.length;
-  $("parallel").disabled = concurrent < 2;
-  $("parallel").title = busy ? "最多 " + concurrent + " 个 AI 回合同时执行" : "没有已配对的 AI 回合";
+  $("parallel").disabled = !parallel.length;
+  $("parallel").title = parallel.length ? "最多 " + parallel[0].count + " 个 AI 回合同时执行，重复点击定位下一处并行" : "没有并行的 AI 回合";
   $("latest").disabled = !O.length;
   $("track-pick").hidden = !day.task_book;
   $("track-pick").onclick = () => showStage(at(S.mark), day.task_book);
   $("stage").hidden = empty;
   $("track-empty").hidden = !empty;
+  $("app-toolbar-toggle").disabled = empty;
+  if (!restoreView) {
+    $("period-stats").open = false;
+    fold("app-toolbar-toggle", false);
+    fold("info", false);
+  }
   if (restoreView && !empty) {
     const roundByKey = new Map(A.map((a) => [a.key, a.id]));
     const adapt = (q) => ({
@@ -4254,6 +4413,7 @@ function mountTrajectory(day, goals, previous, palette) {
   }
   if (empty) {
     $("task").textContent = "暂无前台采样";
+    $("earlier").hidden = $("later").hidden = true;
     $("story").hidden = $("subtasks").hidden = true;
     $("trail").replaceChildren();
     $("family").hidden = $("range").hidden = true;
@@ -4289,21 +4449,26 @@ function mountTrajectory(day, goals, previous, palette) {
     if (restoreView) {
       $("queue").scrollTop = restoreView.queueTop;
       restoreCatalog(restoreView.catalog);
+      if (restoreView.focusKey) {
+        const item = Array.from(bars.keys()).find((record) => recordKey(record) === restoreView.focusKey);
+        (bars.get(item) || C).focus({ preventScroll: true });
+      }
       if (restoreView.playing) startPlay();
     } else {
-      $("speed").value = "1";
+      $("speed").value = "0";
     }
   }
   return {
     get busy() {
-      return Boolean(frame || moving || drag);
+      return Boolean(frame || drag);
     },
     toggleCluster(clusterId) {
       if (empty) return;
       isolate({ cluster: S.cluster === clusterId ? null : clusterId, cat: null, app: null });
     },
     dispose() {
-      const playing = !!frame || !!moving?.resume;
+      const playing = !!frame;
+      const focus = focusedRecord();
       const catalog = catalogState();
       closeCatalog();
       halt();
@@ -4311,8 +4476,10 @@ function mountTrajectory(day, goals, previous, palette) {
       drag = null;
       return {
         date: day.date,
+        focusKey: focus && recordKey(focus),
         view: S,
         history,
+        expandedWorkers: [...expandedWorkers],
         begin,
         end,
         latest: init().mark,
@@ -4436,6 +4603,7 @@ function fold(buttonId, open) {
   const control = $(buttonId);
   $(control.getAttribute("aria-controls")).hidden = !open;
   control.setAttribute("aria-expanded", String(open));
+  if (!open && buttonId === "info") $("help").querySelector("details").open = false;
   if (buttonId !== "choose") return;
   hideTooltip();
   if (open) {
@@ -4468,9 +4636,13 @@ function stepDate(step, inCalendar = false) {
   if (next && next !== days[current]) selectDate(next.date, inCalendar);
 }
 
-for (const id of ["choose", "score-toggle"]) {
+for (const id of ["choose", "score-toggle", "app-toolbar-toggle", "info"]) {
   $(id).onclick = () => fold(id, $(id).getAttribute("aria-expanded") !== "true");
 }
+$("close").onclick = () => {
+  fold("info", false);
+  $("info").focus();
+};
 $("day-prev").onclick = () => stepDate(-1);
 $("day-next").onclick = () => stepDate(1);
 $("recent").onclick = () => selectDate(state.dates?.selected_date);
@@ -4516,10 +4688,10 @@ $("dates").addEventListener("focusin", event => {
 $("dates").addEventListener("focusout", hideTooltip);
 document.addEventListener("keydown", event => {
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
-      $("stage-detail").open || $("help").open) return;
+      $("stage-detail").open) return;
   if (event.key === "Escape") {
     hideTooltip();
-    for (const id of ["choose", "score-toggle", "cue-open"]) {
+    for (const id of ["choose", "score-toggle", "info", "cue-open"]) {
       if ($(id).getAttribute("aria-expanded") !== "true") continue;
       if (id === "cue-open") toggleDrawer(false);
       else fold(id, false);
@@ -4527,7 +4699,7 @@ document.addEventListener("keydown", event => {
       return;
     }
   }
-  if (event.target.closest("input,select,textarea,[contenteditable]")) return;
+  if (event.target.closest("input,select,textarea,[contenteditable],#help")) return;
   if (event.code === "Space" && trajectory && (event.target === document.body || event.target === $("plot"))) {
     event.preventDefault();
     $("play").click();
@@ -4545,7 +4717,7 @@ document.addEventListener("keydown", event => {
 
 function maybeAutoRefresh() {
   if (instantMotion || document.hidden || state.loading || state.saving || state.refreshing ||
-      trajectory?.busy || $("help").open || $("stage-detail").open ||
+      trajectory?.busy || !$("help").hidden || $("stage-detail").open ||
       !$("catalog-panel").hidden || !$("calendar").hidden) return;
   if (state.dates?.mode === "live" && Date.now() - state.loadedAt > 5000) load(state.day?.date, true);
 }

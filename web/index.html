@@ -169,7 +169,15 @@
           <header>
             <div class="track-brand group">
               <h2>全天工作轨迹</h2>
-              <span id="range"></span>
+              <div class="group shift">
+                <button type="button" id="earlier" hidden title="前一时段" aria-label="前一时段">
+                  <svg viewBox="0 0 18 18" aria-hidden="true"><path d="m14 4-5 5 5 5m-6-10L3 9l5 5" /></svg>
+                </button>
+                <span id="range"></span>
+                <button type="button" id="later" hidden title="后一时段" aria-label="后一时段">
+                  <svg viewBox="0 0 18 18" aria-hidden="true"><path d="m4 4 5 5-5 5m6-10 5 5-5 5" /></svg>
+                </button>
+              </div>
             </div>
             <div id="views" role="group" aria-label="轨迹展开方式">
               <button data-view="overview" type="button">
@@ -219,30 +227,101 @@
                   <button type="button" data-mode="goals">目标切换</button>
                   <button type="button" data-mode="windows">窗口切换</button>
                 </div>
-                <div id="trail" aria-label="放大记录"></div>
+                <div id="trail" aria-label="返回上一步"></div>
                 <nav aria-label="定位时段">
                   <button id="peak">
                     <svg viewBox="0 0 20 20"><path d="M1 11h4l2-7 4 13 3-10 1.5 4H19" /></svg>
-                    切换最密
+                    <span>切换最密</span>
                   </button>
-                  <button id="parallel">
+                  <button id="parallel" aria-label="定位并行时段">
                     <svg viewBox="0 0 20 20">
                       <path d="M2 5h10m-6 5h12M3 15h12" />
                       <circle cx="14" cy="5" r="1.5" />
                       <circle cx="4" cy="10" r="1.5" />
                       <circle cx="16.5" cy="15" r="1.5" />
                     </svg>
-                    AI 并行
+                    <span>定位并行</span>
                   </button>
-                  <button id="latest">
+                  <button id="latest" title="最近 30 分钟" aria-label="最近 30 分钟">
                     <svg viewBox="0 0 20 20">
                       <circle cx="10" cy="10" r="7.5" />
                       <path d="M10 5v5l3 2" />
                     </svg>
-                    最近 30 分钟
+                    <span>最近 30 分钟</span>
+                  </button>
+                  <button id="app-toolbar-toggle" aria-expanded="false" aria-controls="app-toolbar" title="查看应用用时、筛选应用及显示或隐藏 AI 轨迹">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h16l-6 7v5l-4 2v-7Z" /></svg>
+                    <span>应用与轨迹</span>
+                  </button>
+                  <button id="fold-workers" type="button" aria-expanded="false" aria-controls="row-hits" hidden></button>
+                  <button id="info" aria-controls="help" aria-expanded="false" title="数据与操作说明" aria-label="数据与操作说明">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11v5m0-9v.4" />
+                    </svg>
                   </button>
                 </nav>
               </div>
+              <section id="help" hidden aria-label="数据与操作说明">
+                <button id="close" type="button">收起说明</button>
+                <p>
+                  点前台时间片追踪目标，未识别的片段只定位。点曲线定位，点标出的切换峰值或拖选时段放大，拖动播放条定位。Esc 返回。
+                  追踪时，连线标出提交和切回目标的时刻。双击 AI 回合可回放，也可在「AI 事件」里选中记录后点播放。
+                </p>
+                <p>
+                  空格播放或暂停。左右键跳到相邻工作阶段或 AI 事件，追踪时仅在本目标内跳转。
+                  Tab 进入轨道后，左右键切换时间块，Home 和 End 跳到首尾，回车或空格选中。
+                </p>
+                <details>
+                  <summary>查看统计口径与操作细节</summary>
+                  <p id="coverage"></p>
+                  <p>
+                    自动速度按可视时段约 48 秒、单个事件约 12 秒播放，最低为实时。手动倍速以真实时间为准。
+                    渐变按一天内的时间着色，曲线纵轴表示当前选择的指标。
+                  </p>
+                  <p>
+                    返回记录表示结束或请求授权后回到工作应用的间隔，普通切屏记录扣除离席时间。按目标查看的切回表示该目标再次出现在前台。
+                  </p>
+                  <p>
+                    总览、按应用和按目标共用时间轴，切换时保留所选时刻和范围。总览和按目标用颜色区分工作目标，红色表示疑似干扰。按应用和曲线下的细带用颜色区分应用。AI 轨迹中实线表示主代理，虚线表示子代理，菱形表示等待确认。每个回合只计一次，后台执行不增加前台投入。
+                  </p>
+                  <p>
+                    点回合查看发起目标和委派关系。点助手名可展开或收起它的子代理，工具栏可统一展开或收起子代理。点击时间可以定位到结束或切回目标的时刻。切回只表示前台再次出现该目标。重复点选同一行内重叠的时段可以切换回合。
+                  </p>
+                  <p>
+                    按目标优先列出前台投入最多的六个目标。其余目标的时间片仍在汇总行中。未归入目标的活动先列出用时最多的两个应用，点汇总行可以查看其余应用。
+                    展开「应用与轨迹」可查看各应用用时、筛选应用和显示或隐藏 AI 轨迹。展开应用行可单独筛选该应用，展开目标行可查前台记录、AI 回合和会话来源。只在后台运行的目标和未归属的 AI 可从下方列表查看。
+                  </p>
+                  <p>
+                    时间轴把有明确接续关系的分叉、与同一产出匹配的会话及唯一对应的同任务记录归为一个展示目标。点「来源」对照各个会话的时间段和明细。前台按实际记录计时一次，回合数包含子代理。曲线、专注时长、切换次数和稳态分数沿用原始统计。
+                  </p>
+                  <p>
+                    看板根据前台活动自动识别任务。无法判断的记录显示为“未识别”，无需补录或确认。选中时间轴上的记录后，点“查看阶段”可核对这段时间的构成。
+                  </p>
+                  <p>
+                    目标集中度按最近 4 分钟内，投入最多的单一目标占有效前台时间的比例绘制。高处表示工作集中在同一目标。采样不足
+                    2 分钟或记录中断时留白。展开「时段统计」查看所选时段汇总，点目标、应用或类别可查看其占比。
+                  </p>
+                  <p>
+                    点「查看构成」核对所选时段内的子任务和窗口。T3
+                    会话改名后沿用原身份。计算连续专注时，分叉还需要共同文件或配套文档等证据。仅凭同名
+                    README、同一工作区或频繁往返不会合并。
+                  </p>
+                  <p>
+                    同一目标的子任务可以跨应用连续计时。15 秒内返回可接续，每段累计最多容许 60
+                    秒短暂离开。仅累计该目标的实际前台时间，满 20
+                    分钟计入深度专注。离席和采样中断会截断。红线表示疑似干扰，不代表一定分心。
+                  </p>
+                  <p>
+                    目标切换只计识别到的目标变化，窗口切换保留原始操作。
+                    <span id="switch-estimate"></span>
+                    切换曲线在全天统计近 4 分钟，30 分钟内看近 30 秒，90 秒内看近 5 秒。选择图例后，浅灰线保留整体作为对照。
+                  </p>
+                  <p>
+                    总览中的前台活动沿一条时间轴排列，空白处没有前台记录。AI 助手分行显示，时间重叠的回合在各自行内分开排列。空心圆表示结束时间未知。
+                    点回合查看执行期间的前台活动。应用旁的时长只统计当前时段。最近 30 分钟以最后一条前台记录为终点。
+                  </p>
+                </details>
+              </section>
               <div id="app-toolbar" hidden>
                 <div id="app-key" role="group" aria-label="按前台应用筛选，再点一次恢复全部"></div>
               </div>
@@ -260,7 +339,7 @@
                 <canvas
                   id="plot"
                   tabindex="0"
-                  aria-label="工作轨迹。点击前台时间片放大，拖选查看时段内的主要目标和投入占比，切换总览、按应用或按目标。点行名查看各应用的前台记录、AI 回合和会话来源。点选 AI 回合查看任务，方向键逐条查看，Esc 返回。"
+                  aria-label="工作轨迹。点前台时间片追踪目标，点曲线定位，拖选放大。点前台行名查看明细，点 AI 回合查看任务，左右键逐项跳转，Esc 返回。"
                 ></canvas>
                 <div id="track-body">
                   <button id="ai-overlay" role="switch" aria-checked="true" title="显示或隐藏 AI 轨迹，前台用时不变">
@@ -271,29 +350,6 @@
                 <div id="track-selection" hidden></div>
                 <div id="tip" role="tooltip"></div>
               </div>
-              <div class="transport">
-                <div class="group step">
-                  <button id="prev" aria-label="上条前台记录">
-                    <svg viewBox="0 0 18 18"><path d="m11 3-6 6 6 6" /></svg>
-                  </button>
-                  <button type="button" aria-label="回放选中时段" id="play">
-                    <svg viewBox="0 0 18 18"><path d="M5 3.5L14 9 5 14.5Z" /></svg>
-                  </button>
-                  <button id="next" aria-label="下条前台记录">
-                    <svg viewBox="0 0 18 18"><path d="m7 3 6 6-6 6" /></svg>
-                  </button>
-                </div>
-                <time id="clock"></time>
-                <input id="scrub" type="range" step="any" min="0" max="1" value="0" aria-label="拖动回放位置" />
-                <select id="speed" title="回放速度，相对于自动速度" aria-label="回放速度">
-                  <option value="1">自动速度</option>
-                  <option value=".25">¼ 速</option>
-                  <option value=".5">半速</option>
-                  <option value="2">2 倍速</option>
-                  <option value="4">4 倍速</option>
-                  <option value="real">实时</option>
-                </select>
-              </div>
               <div class="row">
                 <div id="organize" hidden>
                   <button id="catalog-toggle" aria-expanded="false" aria-controls="catalog-panel">
@@ -301,21 +357,6 @@
                     <span id="more-count"></span>
                   </button>
                   <button id="unowned-toggle" aria-expanded="false" aria-controls="catalog-panel"></button>
-                </div>
-                <div id="railsKey">
-                  <span>
-                    <i class="person"></i>
-                    我的操作
-                  </span>
-                  <span>
-                    <i class="mainAI"></i>
-                    主代理
-                  </span>
-                  <span>
-                    <i class="worker"></i>
-                    子代理
-                  </span>
-                  <span class="hint">AI 用时不计入前台</span>
                 </div>
                 <div class="legend">
                   <button data-cat="work">
@@ -328,24 +369,42 @@
                     其他
                   </button>
                   <span id="agent-key" aria-label="AI 助手图例"></span>
-                  <span class="symbols">
-                    <b>▲</b>
-                    提交
-                    <b>●</b>
-                    结束
-                    <b>◆</b>
-                    阻塞
+                  <span class="symbols" aria-label="AI 轨迹图例">
+                    <span><i class="start"></i>提交</span>
+                    <span><i class="end"></i>完成</span>
+                    <span><i class="blocked"></i>等待确认</span>
+                    <span><i class="child"></i>子代理</span>
+                    <span><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3 3v8q0 3 3 3h9m-3-3 3 3-3 3" /></svg>委派</span>
                   </span>
                 </div>
                 <div class="small-tools">
                   <button id="track-pick" aria-haspopup="dialog" aria-controls="stage-detail">查看阶段</button>
                   <button id="delegated" hidden>定位子代理</button>
-                  <button id="info" title="数据与操作说明" aria-label="数据与操作说明">
-                    <svg viewBox="0 0 24 24" width="18" height="18" class="ui" aria-hidden="true">
-                      <path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11v5m0-9v.4" />
-                    </svg>
+                  <span class="track-guide">点时间片追踪 · 拖选放大 · Esc 返回</span>
+                </div>
+              </div>
+              <div class="transport">
+                <div class="group step">
+                  <button id="prev" title="上一事件" aria-label="上一事件">
+                    <svg viewBox="0 0 18 18"><path d="m11 3-6 6 6 6" /></svg>
+                  </button>
+                  <button type="button" aria-label="回放选中时段" id="play">
+                    <svg viewBox="0 0 18 18"><path d="M5 3.5L14 9 5 14.5Z" /></svg>
+                  </button>
+                  <button id="next" title="下一事件" aria-label="下一事件">
+                    <svg viewBox="0 0 18 18"><path d="m7 3 6 6-6 6" /></svg>
                   </button>
                 </div>
+                <time id="clock"></time>
+                <input id="scrub" type="range" step="any" min="0" max="1" value="0" aria-label="拖动回放位置" />
+                <select id="speed" title="回放速度，倍速以真实时间为准" aria-label="回放速度">
+                  <option value="0">自动</option>
+                  <option value="real">实时</option>
+                  <option value="10">10×</option>
+                  <option value="60">60×</option>
+                  <option value="300">300×</option>
+                  <option value="600">600×</option>
+                </select>
               </div>
               <section id="catalog-panel" hidden aria-labelledby="catalog-title">
                 <div class="catalog-head">
@@ -395,42 +454,45 @@
                 </div>
                 <div id="facts"></div>
               </section>
-              <div class="section">
-                <div class="numbers group">
-                  <div id="objective-summary" hidden>
-                    <span id="scope-label">主要目标</span>
-                    <strong id="objective-name"></strong>
-                    <span id="objective-share"></span>
-                    <small id="objective-time"></small>
-                    <button id="subtasks-toggle" type="button" aria-expanded="false" aria-controls="subtasks" hidden>
-                      查看构成
-                    </button>
-                  </div>
-                  <div class="num">
-                    <span id="switches">0</span>
-                    <small>次窗口切换</small>
-                  </div>
-                  <div class="num aiNum">
-                    <span id="aiCount">0</span>
-                    <small>个 AI 回合</small>
-                    <small id="childCount" title="子代理已包含在 AI 回合总数内"></small>
+              <details id="period-stats">
+                <summary>时段统计</summary>
+                <div class="section">
+                  <div class="numbers group">
+                    <div id="objective-summary" hidden>
+                      <span id="scope-label">主要目标</span>
+                      <strong id="objective-name"></strong>
+                      <span id="objective-share"></span>
+                      <small id="objective-time"></small>
+                      <button id="subtasks-toggle" type="button" aria-expanded="false" aria-controls="subtasks" hidden>
+                        查看构成
+                      </button>
+                    </div>
+                    <div class="num">
+                      <span id="switches">0</span>
+                      <small>次窗口切换</small>
+                    </div>
+                    <div class="num aiNum">
+                      <span id="aiCount">0</span>
+                      <small>个 AI 回合</small>
+                      <small id="childCount" title="子代理已包含在 AI 回合总数内"></small>
+                    </div>
                   </div>
                 </div>
-              </div>
-              <div id="subtasks" hidden>
-                <table aria-label="所选时段的目标构成">
-                  <thead>
-                    <tr>
-                      <th>子任务</th>
-                      <th>前台窗口</th>
-                      <th>归组依据</th>
-                      <th>实际投入</th>
-                    </tr>
-                  </thead>
-                  <tbody id="subtask-list"></tbody>
-                </table>
-                <p id="subtask-unconfirmed" hidden></p>
-              </div>
+                <div id="subtasks" hidden>
+                  <table aria-label="所选时段的目标构成">
+                    <thead>
+                      <tr>
+                        <th>子任务</th>
+                        <th>前台窗口</th>
+                        <th>归组依据</th>
+                        <th>实际投入</th>
+                      </tr>
+                    </thead>
+                    <tbody id="subtask-list"></tbody>
+                  </table>
+                  <p id="subtask-unconfirmed" hidden></p>
+                </div>
+              </details>
             </article>
             <aside id="drawer" aria-label="全天 AI 事件" hidden>
               <header>
@@ -478,57 +540,6 @@
               </table>
             </div>
           </dialog>
-          <dialog id="help">
-            <button id="close">关闭</button>
-            <h2>数据说明</h2>
-            <p id="coverage"></p>
-            <p>
-              跨度超过一小时时，点击前台时间片放大至附近 15 分钟。也可拖选放大，拖动播放条定位。空格暂停或播放，左右键逐条查看，Esc 返回。双击 AI 回合回放，或在「AI
-              事件」里选中记录后点播放。渐变按一天内的时间着色，曲线纵轴表示当前选择的指标。
-            </p>
-            <p>
-              返回记录表示结束或请求授权后回到工作应用的间隔，普通切屏记录扣除离席时间。按目标查看的切回表示该目标再次出现在前台。
-            </p>
-            <p>
-              总览、按应用和按目标共用时间轴，切换时保留所选时刻和范围。总览和按目标用颜色区分工作目标，红色表示疑似干扰。按应用和曲线下的细带用颜色区分应用。斜纹表示主代理，虚线表示子代理，菱形表示等待确认。每个回合只计一次，后台执行不增加前台投入。
-            </p>
-            <p>
-              点回合查看发起目标和委派关系。点击时间可以定位到结束或切回目标的时刻。切回只表示前台再次出现该目标。重复点选同一行内重叠的时段可以切换回合。
-            </p>
-            <p>
-              按目标优先列出前台投入最多的六个目标。其余目标的时间片仍在汇总行中。未归入目标的活动先列出用时最多的两个应用，点汇总行可以查看其余应用。
-              点上方应用名筛选。展开应用行可单独筛选该应用，展开目标行可查前台记录、AI 回合和会话来源。只在后台运行的目标和未归属的 AI 可从下方列表查看。
-            </p>
-            <p>
-              时间轴把有明确接续关系的分叉、与同一产出匹配的会话及唯一对应的同任务记录归为一个展示目标。点「来源」对照各个会话的时间段和明细。前台按实际记录计时一次，回合数包含子代理。曲线、专注时长、切换次数和稳态分数沿用原始统计。
-            </p>
-            <p>
-              看板根据前台活动自动识别任务。无法判断的记录显示为“未识别”，无需补录或确认。选中时间轴上的记录后，点“查看阶段”可核对这段时间的构成。
-            </p>
-            <p>
-              目标集中度按最近 4 分钟内，投入最多的单一目标占有效前台时间的比例绘制。高处表示工作集中在同一目标。采样不足
-              2 分钟或记录中断时留白。轨迹汇总按所选时段计算，点图例可看指定目标、应用或类别的占比。
-            </p>
-            <p>
-              点「查看构成」核对所选时段内的子任务和窗口。T3
-              会话改名后沿用原身份。计算连续专注时，分叉还需要共同文件或配套文档等证据。仅凭同名
-              README、同一工作区或频繁往返不会合并。
-            </p>
-            <p>
-              同一目标的子任务可以跨应用连续计时。15 秒内返回可接续，每段累计最多容许 60
-              秒短暂离开。仅累计该目标的实际前台时间，满 20
-              分钟计入深度专注。离席和采样中断会截断。红线表示疑似干扰，不代表一定分心。
-            </p>
-            <p>
-              目标切换只计识别到的目标变化，窗口切换保留原始操作。
-              <span id="switch-estimate"></span>
-              切换曲线在全天统计近 4 分钟，30 分钟内看近 30 秒，90 秒内看近 5 秒。选择图例后，浅灰线保留整体作为对照。
-            </p>
-            <p>
-              总览中的前台活动沿一条时间轴排列，空白处没有前台记录。总览和按应用中的 AI 回合按时间重叠分行，空心圆表示结束时间未知。
-              点回合查看执行期间的前台活动。应用旁的时长只统计当前时段。最近 30 分钟以最后一条前台记录为终点。
-            </p>
-          </dialog>
         </div>
         <div class="key" id="goal-key" hidden></div>
       </section>
@@ -536,7 +547,6 @@
     <div class="grid analysis" id="analysis">
       <section class="ferry-card" aria-labelledby="flow-heading">
         <header>
-          <span class="ferry-title">夜渡</span>
           <h2 id="flow-heading">干扰流向</h2>
           <span class="ferry-caption" id="ferry-caption"></span>
           <span id="flow-total"></span>
